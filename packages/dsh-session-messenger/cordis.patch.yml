@@ -1,0 +1,4 @@
+- insert:
+    - id: workspace-session-messenger
+      name: '@local/dsh-session-messenger'
+      config: {}

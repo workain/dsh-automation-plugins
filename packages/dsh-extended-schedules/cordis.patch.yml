@@ -1,0 +1,20 @@
+# A supported provider replacement, not a rename or a live-instance monkeypatch.
+# Original data and native RPC remain owned by exactly one schedule service.
+- id: schedule
+  name: '@deepseek-ai/dsh-schedule'
+  disabled: true
+- insert:
+    - id: extended-schedule-clock
+      name: '@local/dsh-extended-schedules/clock-v030'
+    - id: extended-schedules
+      name: '@local/dsh-extended-schedules'
+    - id: preset-extended-schedule-worker
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: extended-schedule-worker
+        name: Scheduled worker (restricted)
+        description: Execution-only preset; permanently limited to scoped scheduled helpers, including after cold resume.
+        order: 100
+        plugins:
+          - id: extended-schedule-worker-policy
+            name: '@local/dsh-extended-schedules/worker-policy'

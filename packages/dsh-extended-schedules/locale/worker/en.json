@@ -1,0 +1,1 @@
+{"meta":{"title":"Scheduled worker boundary","description":"Permanent least-privilege policy of the execution-only scheduled worker preset. Only the two task-scoped context/action helpers can execute; outside an authorized run no helpers activate. The restriction survives normal completion and cold resume so an old reviewer never silently acquires unrestricted tools."}}

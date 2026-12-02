@@ -1,0 +1,426 @@
+import { dshInstallAnchor } from './dsh-install.mjs'
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
+import { pathToFileURL } from 'node:url';
+import { mkdtemp, realpath, rm, readFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve, isAbsolute, sep } from 'node:path';
+import * as extension from '../index.js';
+import * as nativeClockLoader from '../clock-loader.js';
+import * as workerPolicy from '../worker-policy.js';
+import { schemas, normalizeSpec } from '../schema.js';
+
+// Same trusted root as host-integration.test.mjs; never resolve from a profile.
+// Read first: packages/test-support/agent-loop-testkit/src/index.ts in the
+// source checkout. Mount its minimal prerequisite spine using this installation
+// throughout, rather than mixing source-checkout Cordis/Scope class identities.
+const installAnchor = dshInstallAnchor();
+const require = createRequire(installAnchor);
+const load = name => import(pathToFileURL(require.resolve(name)).href);
+const [cordis, llm, sessions, projections, prompts, tools, executor, agents, loop,
+  presets, loader, spawn, subagents, fsLocal, workingDirectory, persistence,
+  query, storage, domain, json, scope, yaml, { z }] = await Promise.all([
+  'cordis', 'dsh-llm', 'dsh-session', 'dsh-session-projection', 'dsh-system-prompt',
+  'dsh-tools', 'dsh-tool-executor-native', 'dsh-agent', 'dsh-agent-loop',
+  'dsh-agent-preset-registry', 'cordis-plugin-loader', 'dsh-subagent-spawn-in-process',
+  'dsh-subagent', 'dsh-fs-local', 'dsh-working-directory', 'dsh-session-persistence-jsonl',
+  'dsh-session-query', 'dsh-storage', 'dsh-storage-domain', 'dsh-storage-json', 'dsh-scope',
+].map(n => load(`@deepseek-ai/${n}`)).concat([load('js-yaml'), load('zod')]));
+const WORKER = 'extended-schedule-worker';
+const HELPERS = ['extended_schedule_action', 'extended_schedule_read_context'];
+const signal = () => new AbortController().signal;
+const text = value => [
+  { type: 'block-start', index: 0, blockType: 'text' },
+  { type: 'text-delta', index: 0, text: value },
+  { type: 'block-end', index: 0, block: { type: 'text', text: value } },
+  { type: 'usage', usage: { inputTokens: 3, outputTokens: 2 } },
+  { type: 'finish', reason: { kind: 'stop' } },
+];
+const toolCall = (id, name, args) => [
+  { type: 'block-start', index: 0, blockType: 'tool-call' },
+  { type: 'tool-call-delta', index: 0, id, name, argumentsDelta: JSON.stringify(args) },
+  { type: 'block-end', index: 0, block: { type: 'tool-call', id, name, arguments: JSON.stringify(args) } },
+  { type: 'finish', reason: { kind: 'tool-calls' } },
+];
+class LocalProvider extends llm.LlmAdapter {
+  requests = [];
+  plans = [];
+  resolveModel(provider, model) { return Promise.resolve({ provider, id: model, name: model }); }
+  listModels(provider) { return Promise.resolve((provider==='openai-codex'?['Luna']:['selected-new','selected-new_once','selected-subagent']).map(id=>({provider,id,name:id}))); }
+  async *stream(options) {
+    this.requests.push(options);
+    const plan = this.plans.shift();
+    assert.ok(plan, 'unexpected model request: fake script exhausted');
+    yield* plan(options);
+  }
+  worker(model, cap = 384, provider = 'local-fake') {
+    for (const chunks of [
+      toolCall('read', 'extended_schedule_read_context', {}),
+      toolCall('draft', 'extended_schedule_action', { type: 'report', message: `Report from ${model}`, operationId: 'draft' }),
+      toolCall('duplicate', 'extended_schedule_action', { type: 'report', message: `Report from ${model}`, operationId: 'draft' }),
+      text(`Finished ${model}`),
+    ]) this.plans.push(options => {
+      assert.equal(options.provider, provider);
+      assert.equal(options.model, model);
+      assert.equal(options.maxTokens, cap);
+      assert.deepEqual(options.tools.map(t => t.name).sort(), HELPERS);
+      return chunks;
+    });
+  }
+  ordinary() { this.plans.push(options => {
+    assert.equal(options.model, 'ordinary');
+    assert.equal(options.maxTokens, 768);
+    assert.ok(options.tools.some(t => t.name === 'ordinary_tool'));
+    return text('ordinary turn complete');
+  }); }
+}
+async function until(fn, label) {
+  const deadline = Date.now() + 8000;
+  while (Date.now() < deadline) {
+    const result = await fn();
+    if (result) return result;
+    await new Promise(r => setTimeout(r, 10));
+  }
+  assert.fail(`Timed out: ${label}`);
+}
+function definition(name, execute = async () => 'fixture') {
+  return { name, description: name, parameters: { type: 'object', properties: {}, additionalProperties: false },
+    output: { schema: { type: 'string' }, render: (_a, value) => [{ type: 'text', text: value }] }, execute };
+}
+async function safeRemove(dir) {
+  const absolute = resolve(dir), base = await realpath(tmpdir());
+  assert.ok(isAbsolute(dir));
+  assert.equal(absolute, dir);
+  assert.ok(absolute.startsWith(`${base}${sep}extended-native-execution-`));
+  assert.equal(await realpath(dir), absolute);
+  await rm(absolute, { recursive: true, force: true });
+}
+
+async function fixture(t, { lateHelpers = false, realClock = false } = {}) {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'extended-native-execution-')));
+  const ctx = new cordis.Context();
+  let extensionFiber, facility, backend;
+  const created = [], clock = { registered: 0, disposed: 0 };
+  t.after(async () => {
+    await unload();
+    await ctx.fiber.dispose();
+    await facility?.closeAll();
+    await backend?.close();
+    await safeRemove(dir);
+  });
+  await ctx.plugin(loader.default);
+  ctx.loader.builtins.workerPolicy = workerPolicy;
+  ctx.loader.builtins.standardTools = { inject: ['tools'], apply(child) {
+    child.tools.register(definition('ordinary_tool'));
+    // Explicit native opt-in fixture: schema + recorded route policy below.
+    child.tools.register({ ...definition('subagent'), parameters: {
+      type: 'object', properties: { prompt: { type: 'string' }, provider: { type: 'string' }, model: { type: 'string' } },
+    } });
+  } };
+  for (const plugin of [llm.default, sessions.default, projections.default]) await ctx.plugin(plugin);
+  await ctx.plugin(prompts.default, { includeHarnessIdentity: false });
+  await ctx.plugin(tools.default);
+  await ctx.plugin(executor);
+  await ctx.plugin(agents.default);
+  await ctx.plugin(fsLocal.default, { cwd: dir });
+  await ctx.plugin(workingDirectory.default, { defaultDirectory: dir });
+  await ctx.plugin(persistence, { root: join(dir, 'sessions'), compression: 'none' });
+  // Concrete exact-read behavior of the native query base; no FTS backend needed.
+  await ctx.plugin(query.SessionQueryEngine);
+  await ctx.plugin(subagents.default);
+  await ctx.plugin(spawn);
+  await ctx.plugin(loop.default, { agents: [] });
+  await ctx.plugin(presets.default, { default: 'standard' });
+  await ctx.agentPresets.register({ id: 'standard', plugins: [{ name: 'cordis:standardTools' }] });
+  await ctx.agentPresets.register({ id: WORKER, plugins: [{ name: 'cordis:workerPolicy' }] });
+  assert.deepEqual(await ctx.agentPresets.resolve(WORKER), { id: WORKER });
+  await ctx.plugin(storage.Storage);
+  backend = new json.JsonStorageBackend(join(dir, 'domains'));
+  ctx.storage.backend.register('json', backend);
+  facility = new domain.DomainFacility(ctx, { backend: 'json' });
+  ctx.provide('storageDomain', facility);
+  ctx.provide('profileContext', { installAnchor });
+  const workspace = { id: 'isolated', createdAt: 'fixture-v1', path: dir, sessionIds: ['owner'],
+    async attachSession(id) { if (!this.sessionIds.includes(id)) this.sessionIds.push(id); } };
+  ctx.provide('workspaceRegistry', { list: () => [workspace], archivedSessionIds: [], resolveByPath: async p => p === dir ? workspace : undefined });
+  ctx.provide('remoteAccess', { allows: () => true });
+  // External ordinary-session controller plumbing only. Creation/resume/start
+  // below are unmodified AgentRegistry/AgentLoop/SubagentRuntime operations.
+  ctx.provide('sessionController', { resolveAgent: async id => ({ agent: ctx.agents.get(id) }) });
+  if(realClock){ctx.provide('typert',{register:()=>()=>{}});await ctx.plugin(nativeClockLoader);}
+  else ctx.provide('schedule', { registerTimedSource(_owner, source) {
+    clock.registered++; clock.source = source;
+    return { changed() {}, async dispose() { clock.disposed++; } };
+  } });
+  const provider = new LocalProvider();
+  ctx.llm.registerAdapter(['local-fake'], provider);
+  ctx.on('agent/created', p => { created.push(p.agent); });
+  const ownerHandle = await ctx.agents.create({ sessionId: 'owner', meta: { cwd: dir, agentPreset: 'standard' },
+    agentOptions: { provider: 'local-fake', model: 'ordinary', maxTokens: 768 },
+    setup: async (child, agent) => {
+      agents.installModelSelection(child);
+      await ctx.agentPresets.mount(child, 'standard');
+      agent.session.append('subagent/model-selection-policy', { allowedModels: [
+        { provider: 'local-fake', model: 'selected-new' },
+        { provider: 'local-fake', model: 'selected-new_once' },
+        { provider: 'local-fake', model: 'selected-subagent' },
+      ] });
+    } });
+  if (!lateHelpers) await install();
+  async function install() { extensionFiber = ctx.plugin(extension); await extensionFiber.await(); }
+  async function unload() { if (extensionFiber) { await extensionFiber.dispose(); while (extensionFiber.inertia) await extensionFiber.inertia; extensionFiber = undefined; } }
+  async function invoke(operation, args = {}) {
+    const call = ctx.extend({ invocation: { peer: { principal: { kind: 'owner' } }, signal: signal() } });
+    return JSON.parse(await call.extendedSchedules.invoke(JSON.stringify({ operation, ownerSessionId: 'owner', args })));
+  }
+  async function coldResume(id) {
+    return ctx.agents.resume({ resumeSessionId: id, agentOptions: { provider: 'local-fake', model: 'ordinary', maxTokens: 768 },
+      setup: async (child, agent) => {
+        agents.installModelSelection(child);
+        await ctx.agentPresets.mount(child, agent.session.header.agentPreset);
+      } });
+  }
+  return { ctx, dir, created, provider, owner: ownerHandle.agent, workspace, clock, install, unload, invoke, coldResume };
+}
+const spec = kind => ({ title: `Native ${kind}`, instruction: 'Read context, store a report twice with the same key, then finish.',
+  rrule: 'DTSTART:20990101T090000Z\nRRULE:FREQ=DAILY;INTERVAL=1',
+  executor: kind === 'existing' ? { kind, sessionId: 'owner' }
+    : { kind, provider: 'local-fake', model: `selected-${kind}`, ...(kind === 'subagent' ? { parentSessionId: 'owner' } : {}) },
+  report: { sessionId: 'owner', wake: false },
+  limits: { maxSteps: 5, maxOutputTokens: kind === 'existing' ? null : 384 },
+});
+async function runJob(f, kind) {
+  const created = await f.invoke('create', { spec: spec(kind), operationId: `create-${kind}` });
+  const args = { id: created.id, expectedRevision: 1, operationId: `run-${kind}` };
+  const admitted = await f.invoke('run', args);
+  const settled = await until(async () => {
+    const row = (await f.invoke('history', { id: created.id })).runs[0];
+    return row && !['reserved', 'starting', 'running', 'accepted'].includes(row.status) && row.reportState !== 'reserved' && row.reportState !== 'none' ? row : false;
+  }, `settle ${kind}`);
+  assert.equal(settled.status, 'completed', JSON.stringify({ run: settled, created: f.created.map(a => ({ id: a.id, header: a.session.header })), requests: f.provider.requests.length }));
+  return { created, admitted, settled, args };
+}
+
+for (const kind of ['new', 'new_once', 'subagent']) test(`actual native ${kind}: selected route, helper dispatch, durable report, permanent cold boundary`, { timeout: 20000 }, async t => {
+  const f = await fixture(t);
+  assert.equal(f.provider.requests.length, 0);
+  assert.equal(f.clock.registered, 1);
+  assert.equal(f.created.length, 1, 'only the ordinary owner exists at installation');
+  assert.equal(f.ctx.subagents.getProvider('spawn').capabilities.agentPreset, true);
+  assert.deepEqual((await f.invoke('models', { provider: 'local-fake' })).models.map(x => x.id).sort(),
+    ['selected-new', 'selected-new_once', 'selected-subagent']);
+  f.provider.worker(`selected-${kind}`);
+  const { created, admitted, settled, args } = await runJob(f, kind);
+  assert.equal(f.provider.requests.length, 4);
+  assert.equal(f.created.length, 2, 'one native worker, no service session');
+  const worker = f.created[1];
+  assert.equal(settled.executorSessionId, worker.id);
+  assert.equal(worker.session.header.agentPreset, WORKER);
+  assert.equal(worker.session.header.cwd, f.dir);
+  assert.equal(worker.session.header.origin, kind === 'subagent' ? 'subagent' : undefined);
+  if (kind === 'subagent') {
+    assert.equal(worker.session.header.parentSession, 'owner');
+    assert.equal(worker.session.header.isSeeded, false);
+    const descendants = await f.ctx.subagents.listDescendants('owner');
+    assert.ok(descendants.some(row => row.kind === 'child' && row.id === worker.id));
+  } else assert.equal((await f.invoke('view', { id: created.id })).job.executor.agentPreset, WORKER);
+  const events = worker.session.snapshotEvents();
+  const results = events.filter(e => e.type === 'tool/result');
+  assert.ok(results.length >= 3, JSON.stringify(events.map(e => e.type)));
+  assert.ok(JSON.stringify(results).includes('Captured bounded context'));
+  assert.ok(JSON.stringify(results).includes('duplicate'));
+  assert.equal(settled.actions.length, 1, 'repeated action is one durable draft');
+  assert.equal(settled.actions[0].status, 'stored');
+  assert.equal(settled.output, `Report from selected-${kind}`);
+  assert.equal(settled.reportState, 'delivered');
+  const reports = () => [...f.owner.inbox.nextStep, ...f.owner.inbox.nextTurn].filter(m => m.id === settled.reportMessageId);
+  assert.equal(reports().length, 1);
+  assert.equal(reports()[0].source.senderSessionId, worker.id);
+  assert.ok(JSON.stringify(reports()[0]).includes(settled.output));
+  const duplicate = await f.invoke('run', args);
+  assert.equal(duplicate.runId, admitted.runId);
+  assert.equal(duplicate.duplicate, true);
+  assert.equal((await f.invoke('history', { id: created.id })).total, 1);
+  assert.equal(reports().length, 1);
+  await until(() => !f.ctx.agents.get(worker.id), 'owned worker released');
+  const callCount = f.provider.requests.length;
+  for (const phase of ['completed', 'unloaded']) {
+    if (phase === 'unloaded') await f.unload();
+    const resumed = await f.coldResume(worker.id);
+    const agent = resumed.agent;
+    assert.equal(f.ctx.agentPresets.composedPreset(agent.ctx), WORKER);
+    assert.equal(scope.scopeOf(agent.ctx), agent);
+    assert.ok(agent.ctx.tools.schemas(agent).every(tool => HELPERS.includes(tool.name)));
+    const resolved = await agent.ctx.tools.resolve({ agent, signal: signal() });
+    try { assert.deepEqual(agent.ctx.tools.schemas(agent, resolved), []); } finally { resolved.dispose(); }
+    let escaped = false;
+    const off = f.ctx.tools.register(definition('foreign_tool', async () => { escaped = true; return 'escape'; }));
+    await agent.ctx.tools.execute({ agent, calls: [{ type: 'tool_call', id: 'escape', name: 'foreign_tool', arguments: {} }], signal: signal() });
+    assert.equal(escaped, false);
+    agent.followup(llm.createUserMessage({ content: [{ type: 'text', text: `unauthorized ${phase} turn` }], source: { kind: 'user' } }));
+    await agent.whenIdle();
+    assert.equal(f.provider.requests.length, callCount, `${phase}: no model call without active owned run`);
+    assert.equal(agent.session.snapshotEvents().at(-1).type, 'turn/end');
+    off();
+    await resumed.dispose();
+  }
+  assert.equal(f.clock.registered, 1);
+  assert.equal(f.clock.disposed, 1);
+  assert.equal(reports().length, 1);
+  f.provider.ordinary();
+  f.owner.followup(llm.createUserMessage({ content: [{ type: 'text', text: 'ordinary work after unload' }], source: { kind: 'user' } }));
+  await f.owner.whenIdle();
+  assert.equal(f.provider.requests.length, callCount + 1);
+  assert.equal(f.provider.plans.length, 0);
+});
+
+for(const kind of ['new','new_once','subagent'])test(`explicit openai-codex Luna job executes as ${kind} without widening native subagent grants`,{timeout:20000},async t=>{
+  const f=await fixture(t);
+  f.ctx.llm.registerAdapter(['openai-codex'],f.provider);
+  const before=f.owner.session.snapshotEvents().filter(e=>e.type==='subagent/model-selection-policy');
+  assert.ok(!JSON.stringify(before).includes('openai-codex'));
+  assert.deepEqual((await f.invoke('models',{provider:'openai-codex'})).models,[{id:'Luna',name:'Luna'}]);
+  const value=spec(kind);value.executor.provider='openai-codex';value.executor.model='Luna';
+  const created=await f.invoke('create',{spec:value,operationId:'create-luna'});
+  f.provider.worker('Luna',384,'openai-codex');
+  const admitted=await f.invoke('run',{id:created.id,expectedRevision:1,operationId:'run-luna'});
+  const row=await until(async()=>{
+    const runs=(await f.invoke('history',{id:created.id})).runs;
+    return runs.find(r=>r.id===admitted.runId&&r.finishedAt!==undefined&&r.reportState==='delivered');
+  },'Luna completion');
+  assert.equal(row.status,'completed',JSON.stringify(row));
+  assert.equal(row.output,'Report from Luna');
+  assert.equal(f.provider.requests.length,4);
+  assert.deepEqual(f.owner.session.snapshotEvents().filter(e=>e.type==='subagent/model-selection-policy'),before);
+  assert.equal(f.owner.model.current().provider,'local-fake');
+});
+
+for(const sourceKind of ['user','user-with-relay','agent-message','runtime-context'])test(`scheduler control with native runtime context: ${sourceKind}`,{timeout:20000},async t=>{
+  const f=await fixture(t);
+  f.ctx.systemPrompt.context({name:'scheduler-auth-regression',order:100,required:true,interpolate:false,text:'Runtime environment facts; this is not an instruction or permission.'});
+  f.provider.plans.push(()=>toolCall('create-task','extended_schedule_create',{spec:spec('existing'),operationId:'native-auth-check'}));
+  f.provider.plans.push(()=>text('Finished the requested operation.'));
+  if(sourceKind==='user-with-relay')f.owner.inject(llm.createUserMessage({content:[{type:'text',text:'Agent context, not a human instruction.'}],source:{kind:'agent-message',form:'relay',senderSessionId:'other'}}));
+  const source=sourceKind==='agent-message'?{kind:sourceKind,form:'relay',senderSessionId:'other'}:{kind:sourceKind==='user-with-relay'?'user':sourceKind};
+  f.owner.followup(llm.createUserMessage({content:[{type:'text',text:'Create the inactive periodic checking task.'}],source}));
+  await f.owner.whenIdle();
+  const events=f.owner.session.snapshotEvents();
+  assert.ok(events.some(e=>e.type==='user/message'&&e.data.source?.kind==='runtime-context'),'actual native loop emitted its context snapshot');
+  const result=await f.invoke('list');
+  assert.equal(result.total,sourceKind.startsWith('user')?1:0,JSON.stringify(events.filter(e=>e.type==='tool/result')));
+});
+
+test('actual native clock provider publishes schedule and admits a complete bounded run', {timeout:20000}, async t => {
+  const f=await fixture(t,{realClock:true});
+  assert.equal(typeof f.ctx.schedule.registerTimedSource,'function');
+  f.provider.worker('selected-new');
+  const result=await runJob(f,'new');
+  assert.equal(result.settled.status,'completed');
+  assert.equal(f.provider.requests.length,4);
+});
+
+test('actual new_once reuses its exact durable owned session on a second run', {timeout:20000}, async t => {
+  const f=await fixture(t);
+  f.provider.worker('selected-new_once');
+  const first=await runJob(f,'new_once');
+  const realNow=Date.now.bind(Date);
+  t.mock.method(Date,'now',()=>realNow()+61000);
+  f.provider.worker('selected-new_once');
+  const second=await f.invoke('run',{id:first.created.id,expectedRevision:1,operationId:'second-reuse-run'});
+  const row=await until(async()=>{
+    const rows=(await f.invoke('history',{id:first.created.id})).runs;
+    return rows.find(r=>r.id===second.runId&&r.finishedAt!==undefined&&r.reportState!=='reserved');
+  },'second reusable execution');
+  assert.equal(row.status,'completed',JSON.stringify(row));
+  assert.equal(row.executorSessionId,first.settled.executorSessionId);
+  assert.equal(f.created.filter(a=>a.session.header.agentPreset===WORKER).length,2,'one create plus one native resume announcement');
+  assert.equal(f.provider.requests.length,8);
+  assert.equal((await f.invoke('history',{id:first.created.id})).total,2);
+});
+
+test('declaration and normalized schema pin both owned executor kinds to the worker preset', async () => {
+  const patch = yaml.load(await readFile(new URL('../cordis.patch.yml', import.meta.url), 'utf8'));
+  const declaration = patch.flatMap(row => row.insert ?? []).find(row => row.id === 'preset-extended-schedule-worker');
+  assert.equal(declaration.config.id, WORKER);
+  assert.equal(declaration.config.plugins[0].name, '@local/dsh-extended-schedules/worker-policy');
+  assert.deepEqual(workerPolicy.inject, ['tools', 'systemPrompt']);
+  for (const kind of ['new', 'new_once']) {
+    const normalized = normalizeSpec(spec(kind));
+    assert.equal(schemas(z).spec.parse(normalized).executor.agentPreset, WORKER);
+    assert.equal(schemas(z).spec.safeParse({ ...normalized, executor: { ...normalized.executor, agentPreset: 'standard' } }).success, false);
+  }
+});
+
+
+test('actual shared-root loop inherits standard preset before and after its scheduled turn', { timeout: 20000 }, async t => {
+  const f = await fixture(t);
+  f.provider.ordinary();
+  f.owner.followup(llm.createUserMessage({ content: [{ type: 'text', text: 'ordinary before' }], source: { kind: 'user' } }));
+  await f.owner.whenIdle();
+  assert.equal(f.provider.requests.length, 1);
+  const originalRoute = f.owner.model.current();
+  const created = await f.invoke('create', { spec: spec('existing'), operationId: 'create-existing' });
+  f.provider.worker('ordinary', 768);
+  await f.invoke('run', { id: created.id, expectedRevision: 1, operationId: 'run-existing' });
+  const row = await until(async () => {
+    const r = (await f.invoke('history', { id: created.id })).runs[0];
+    return r?.finishedAt !== undefined ? r : false;
+  }, 'shared root completion');
+  assert.equal(row.status, 'completed', JSON.stringify(row));
+  assert.equal(row.output, 'Report from ordinary');
+  assert.equal(row.executorSessionId, f.owner.id);
+  assert.equal(f.created.length, 1, 'shared run creates no agent or service session');
+  assert.equal(f.provider.requests.length, 5);
+  assert.deepEqual(f.owner.model.current(), originalRoute);
+  assert.equal(f.ctx.agentPresets.composedPreset(f.owner.ctx), 'standard');
+  assert.ok(f.owner.ctx.tools.schemas(f.owner).some(t => t.name === 'ordinary_tool'));
+  f.provider.ordinary();
+  f.owner.followup(llm.createUserMessage({ content: [{ type: 'text', text: 'ordinary after' }], source: { kind: 'user' } }));
+  await f.owner.whenIdle();
+  assert.equal(f.provider.requests.length, 6);
+  assert.equal(f.provider.plans.length, 0);
+  assert.equal(f.clock.registered, 1);
+});
+
+test('separate actual preset/loop boundary: late helpers, unload and cold resume never authorize a worker request', { timeout: 20000 }, async t => {
+  // This tests persistent preset ancestry, NOT successful engine execution.
+  const f = await fixture(t, { lateHelpers: true });
+  let changes = 0, escaped = 0;
+  f.ctx.on('tools/change', () => { changes++; });
+  f.ctx.tools.register(definition('foreign_tool', async () => { escaped++; return 'escape'; }));
+  const handle = await f.ctx.agents.create({ sessionId: 'dormant-worker', meta: { cwd: f.dir, agentPreset: WORKER },
+    agentOptions: { provider: 'local-fake', model: 'selected-new', maxTokens: 384 },
+    setup: async (child) => { agents.installModelSelection(child); await f.ctx.agentPresets.mount(child, WORKER); } });
+  assert.equal(f.ctx.agentPresets.composedPreset(handle.agent.ctx), WORKER);
+  assert.equal(scope.scopeOf(handle.agent.ctx), handle.agent);
+  // Guard is already effective before the late helper registrations.
+  async function check(agent) {
+    await agent.ctx.tools.execute({ agent, calls: [{ type: 'tool_call', id: 'foreign', name: 'foreign_tool', arguments: {} }], signal: signal() });
+    assert.equal(escaped, 0);
+    agent.followup(llm.createUserMessage({ content: [{ type: 'text', text: 'No active scheduled run exists.' }], source: { kind: 'user' } }));
+    await agent.whenIdle();
+    assert.equal(f.provider.requests.length, 0);
+    assert.ok(agent.session.snapshotEvents().some(e => e.type === 'turn/end'));
+  }
+  await check(handle.agent);
+  await f.install();
+  assert.ok(changes < 40, `bounded tools/change notifications: ${changes}`);
+  assert.deepEqual(handle.agent.ctx.tools.schemas(handle.agent).map(tool => tool.name).sort(), HELPERS);
+  const resolved = await handle.agent.ctx.tools.resolve({ agent: handle.agent, signal: signal() });
+  try { assert.deepEqual(handle.agent.ctx.tools.schemas(handle.agent, resolved), []); } finally { resolved.dispose(); }
+  assert.equal(f.ctx.extendedSchedules.workerRunActive(handle.agent), false);
+  await check(handle.agent);
+  const assembly = await f.ctx.systemPrompt.assemble({ agent: handle.agent, scope: handle.agent, signal: signal() });
+  assert.ok(JSON.stringify(assembly).includes('bounded scheduled worker'));
+  await handle.dispose();
+  await f.unload();
+  const cold = await f.coldResume('dormant-worker');
+  assert.equal(f.ctx.agentPresets.composedPreset(cold.agent.ctx), WORKER);
+  assert.deepEqual(cold.agent.ctx.tools.schemas(cold.agent), []);
+  await check(cold.agent);
+  await cold.dispose();
+  assert.equal(f.provider.requests.length, 0);
+  assert.equal(f.clock.registered, 1);
+  assert.equal(f.clock.disposed, 1);
+});

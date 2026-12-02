@@ -1,0 +1,349 @@
+import { createHash, randomUUID } from 'node:crypto'
+import { failure, validId } from './authority.js'
+import { normalizeSpec } from './schema.js'
+
+const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex')
+const copy = value => structuredClone(value)
+const trim = (value,max=24000) => String(value ?? '').slice(0,max)
+const terminal = new Set(['completed','failed','cancelled','timed_out','unknown'])
+
+/** Durable admission and shared-clock source. Model execution never holds this store FIFO. */
+export function createEngine(ctx,deps) {
+  const {jobs,runs,operations,schema,authority,timing,now=()=>Date.now(),mint=prefix=>`${prefix}-${randomUUID()}`}=deps
+  const live=new Map(), workerBindings=new Map()
+  let adapters, registration, closed=false, sealed=false, closePromise, poisoned=false, tail=Promise.resolve()
+  const changed=()=>{registration?.changed();ctx.emit?.('schedule/changed')}
+  const enqueue=fn=>{const p=tail.then(fn);tail=p.catch(()=>{});return p}
+  const assertOpen=()=>{if(closed||poisoned)failure(closed?'plugin-unloaded':'storage-uncertain-reload-required')}
+  async function put(table,key,value) {if(sealed)failure('plugin-storage-closed');if(poisoned)failure('storage-uncertain-reload-required');try{await table.put(key,value)}catch{poisoned=true;changed();failure('storage-uncertain-reload-required')}}
+  function jobOf(id,a,includeDeleted=false) {
+    if(!validId(id))failure('invalid-job-id')
+    const job=jobs.get(id)
+    if(!job||job.deleted&&!includeDeleted)failure('job-not-found')
+    authority.visible(job,a)
+    return job
+  }
+  function assertEditor(job,a) {if(a.kind==='agent'&&a.ownerSessionId!==job.ownerSessionId)failure('job-owner-required-for-agent-control')}
+  async function validate(spec,a,id=mint('extended-job')) {
+    const parsed=schema.spec.parse(normalizeSpec(spec))
+    if(Buffer.byteLength(parsed.instruction)>24000)failure('instruction-too-large')
+    const recurrence=timing.prepare(parsed.rrule,now())
+    const candidate={...parsed,id,ownerSessionId:a.ownerSessionId,workspaceId:a.workspaceId,workspaceCreatedAt:a.workspaceCreatedAt,
+      rrule:recurrence.rrule,revision:1,createdAt:now(),updatedAt:now(),nextAt:recurrence.nextAt,cursorBySession:{}}
+    if(candidate.report.sessionId) {
+      const recipient=await authority.scope(candidate,candidate.report.sessionId,a.signal)
+      if(recipient?.descendant)failure('report-recipient-must-be-an-ordinary-session')
+    }
+    for(const target of candidate.context.sessionIds)await authority.scope(candidate,target,a.signal)
+    await adapters.preflight(candidate,a.signal)
+    authority.workspace(a.ownerSessionId,candidate);a.signal.throwIfAborted()
+    return candidate
+  }
+  const operationResult=(row,duplicate=false)=>({...copy(row.result??{}),status:row.status==='reserved'?'unknown':row.status,duplicate,
+    ...(row.status!=='completed'?{note:'Outcome may be unknown. Reuse the identical request and operationId only to read this receipt; never retry with a new key.'}:{})})
+  function receiptFor(a,operation,args) {
+    if(!validId(args.operationId))failure('operation-id-required')
+    const key=digest([a.ownerSessionId,args.operationId])
+    const signature=digest({operation,args,workspaceId:a.workspaceId,incarnation:a.workspaceCreatedAt})
+    const old=operations.get(key)
+    if(old&&old.signature!==signature)failure('operation-id-reused-with-different-request')
+    return {key,signature,old}
+  }
+  async function invoke(operation,args,inputActor) {
+    assertOpen()
+    if(!args||typeof args!=='object'||Array.isArray(args))failure('invalid-arguments')
+    const writes=['create','edit','run','cancel','delete']
+    const mutating=writes.includes(operation)
+    const a=await authority.actor(inputActor,mutating)
+    assertOpen()
+    if(operation==='list') {
+      const offset=args.offset??0,limit=args.limit??50
+      if(!Number.isSafeInteger(offset)||offset<0||!Number.isSafeInteger(limit)||limit<1||limit>100)failure('invalid-page')
+      const rows=[...jobs.entries()].map(([,j])=>j).filter(j=>!j.deleted&&j.workspaceId===a.workspaceId&&j.workspaceCreatedAt===a.workspaceCreatedAt)
+      return {jobs:copy(rows.slice(offset,offset+limit)),total:rows.length,nextOffset:offset+limit<rows.length?offset+limit:null}
+    }
+    if(operation==='view'||operation==='history') {
+      const job=jobOf(args.id,a,operation==='history')
+      if(operation==='view')return {job:copy(job),...(job.activeRunId&&runs.get(job.activeRunId)?{activeRun:copy(runs.get(job.activeRunId))}:{})}
+      const offset=args.offset??0,limit=args.limit??20
+      if(!Number.isSafeInteger(offset)||offset<0||!Number.isSafeInteger(limit)||limit<1||limit>100)failure('invalid-page')
+      const rows=[...runs.entries()].map(([,r])=>r).filter(r=>r.jobId===job.id).sort((x,y)=>y.startedAt-x.startedAt)
+      return {runs:copy(rows.slice(offset,offset+limit)),total:rows.length,nextOffset:offset+limit<rows.length?offset+limit:null}
+    }
+    if(operation==='models') {
+      const discover=deps.models??adapters.models
+      if(typeof discover!=='function')failure('model-discovery-unavailable')
+      return discover(a.ownerSessionId,args.provider,a.signal)
+    }
+    if(!mutating)failure('unknown-operation')
+    const receipt=receiptFor(a,operation,args)
+    if(receipt.old)return operationResult(receipt.old,true)
+    let prepared
+    if(operation==='create')prepared=await validate(args.spec,a)
+    else {
+      const job=jobOf(args.id,a,operation==='delete');assertEditor(job,a)
+      if(args.expectedRevision!==job.revision)failure('revision-conflict-refresh-required')
+      if(operation==='edit') {
+        const patch=schema.patch.parse(args.patch)
+        const fields=Object.keys(patch)
+        if(!fields.length)failure('empty-patch')
+        const full=Object.fromEntries(Object.keys(schema.spec.shape).map(k=>[k,copy(job[k])]))
+        const checked=await validate({...full,...patch}, {...a,ownerSessionId:job.ownerSessionId},job.id)
+        prepared={...checked,ownerSessionId:job.ownerSessionId,createdAt:job.createdAt,cursorBySession:job.cursorBySession,
+          ...(job.activeRunId?{activeRunId:job.activeRunId}:{}),...(job.reusedSessionId?{reusedSessionId:job.reusedSessionId}:{}),
+          ...(job.lastStartedAt!==undefined?{lastStartedAt:job.lastStartedAt}:{}),revision:job.revision+1}
+      }
+    }
+    return enqueue(async()=>{
+      assertOpen();a.signal.throwIfAborted();authority.workspace(a.ownerSessionId,{workspaceId:a.workspaceId,workspaceCreatedAt:a.workspaceCreatedAt})
+      const duplicate=receiptFor(a,operation,args)
+      if(duplicate.old)return operationResult(duplicate.old,true)
+      if(operations.size>=10000)failure('operation-ledger-full')
+      const current=operation==='create'?undefined:jobOf(args.id,a,operation==='delete')
+      if(current){assertEditor(current,a);if(current.revision!==args.expectedRevision)failure('revision-conflict-refresh-required')}
+      if(operation==='create'&&([...jobs.entries()].filter(([,j])=>!j.deleted).length>=200||jobs.size>=10000))failure('job-capacity-reached')
+      if(operation==='run'&&current.activeRunId)failure('job-already-running')
+      if(operation==='run'&&current.lastStartedAt!==undefined&&now()-current.lastStartedAt<60000)failure('run-minimum-interval')
+      if(operation==='delete'&&(current.active||current.activeRunId))failure('pause-and-settle-before-delete')
+      if(operation==='cancel'&&!current.activeRunId)failure('job-has-no-active-run')
+      const record={signature:receipt.signature,ownerSessionId:a.ownerSessionId,workspaceId:a.workspaceId,kind:operation,createdAt:now(),status:'reserved',
+        result:{id:prepared?.id??current?.id,...(prepared?{revision:prepared.revision}:{})}}
+      await put(operations,receipt.key,record)
+      let result
+      try {
+        a.signal.throwIfAborted();authority.workspace(a.ownerSessionId,{workspaceId:a.workspaceId,workspaceCreatedAt:a.workspaceCreatedAt})
+        if(operation==='create'||operation==='edit') {
+          await put(jobs,prepared.id,schema.job.parse(prepared))
+          result={id:prepared.id,revision:prepared.revision,note:prepared.active?'Schedule enabled.':'Saved inactive; no scheduled execution enabled.'}
+        } else if(operation==='run') {
+          const run=await reserve(current,'manual',now())
+          result={id:current.id,runId:run.id,revision:current.revision,note:'Execution admitted; completion is recorded separately. Recurrence was not enabled.'}
+        } else if(operation==='cancel') {
+          const run=runs.get(current.activeRunId)
+          if(!run)failure('active-run-state-unknown')
+          await requestCancel(run,'cancelled')
+          result={id:current.id,runId:run.id,disposition:'requested',note:'Cancellation requested only for this run. Shared running session work is never blanket-cancelled; inspect run history for the disposition.'}
+        } else {
+          await put(jobs,current.id,{...current,deleted:true,active:false,revision:current.revision+1,updatedAt:now()})
+          result={id:current.id,revision:current.revision+1,note:'Task removed from the active catalog; run history and idempotency receipts retained.'}
+        }
+        const complete={...record,status:'completed',result}
+        await put(operations,receipt.key,complete);changed();return operationResult(complete)
+      } catch(error) {
+        if(poisoned)throw error
+        const uncertain={...record,status:'unknown',result:{...record.result,note:trim(error.message,512)}}
+        await put(operations,receipt.key,uncertain);changed();return operationResult(uncertain)
+      }
+    })
+  }
+  async function reserve(job,trigger,occurrenceAt) {
+    const finished=[...runs.entries()].filter(([,r])=>r.jobId===job.id&&r.finishedAt!==undefined&&r.status!=='unknown'&&terminal.has(r.status)).sort((a,b)=>b[1].startedAt-a[1].startedAt)
+    for(const [oldId]of finished.slice(199))try{await runs.delete(oldId)}catch{poisoned=true;failure('history-storage-uncertain')}
+    if(runs.size>=50000)failure('history-capacity-reached')
+    const id=mint('extended-run'),time=now()
+    const run={id,jobId:job.id,jobRevision:job.revision,workspaceId:job.workspaceId,workspaceCreatedAt:job.workspaceCreatedAt,ownerSessionId:job.ownerSessionId,
+      trigger,occurrenceAt,startedAt:time,deadlineAt:time+job.limits.timeoutSeconds*1000,status:'reserved',reportState:'none'}
+    let next={...job,activeRunId:id,lastStartedAt:time,updatedAt:time}
+    if(trigger==='scheduled') {
+      const advanced=timing.advance(job,time)
+      run.occurrenceAt=advanced.occurrenceAt
+      next={...next,nextAt:advanced.nextAt,active:advanced.nextAt!==null&&job.active}
+    }
+    // A crash between writes leaves a fenced job, never a replayable occurrence.
+    await put(jobs,job.id,next)
+    await put(runs,id,schema.run.parse(run))
+    const controller=new AbortController(),entry={controller,handle:undefined,job:copy(job),context:undefined}
+    live.set(id,entry)
+    entry.execution=Promise.resolve().then(()=>executeRun(id))
+    void entry.execution.catch(error=>ctx.logger.warn(`extended schedule execution failed: ${trim(error.message,512)}`))
+    return run
+  }
+  function checkRun(id) {
+    assertOpen()
+    const run=runs.get(id),entry=live.get(id),job=run&&jobs.get(run.jobId)
+    if(!entry||entry.superseded||!run||!job||job.deleted||job.activeRunId!==id||job.revision!==run.jobRevision)failure('run-revision-or-ownership-changed')
+    entry.controller.signal.throwIfAborted();authority.workspace(job.ownerSessionId,job)
+    return {run,entry,job}
+  }
+  async function recordUpdate(id,patch) {
+    if(sealed)return
+    return enqueue(async()=>{const run=runs.get(id);if(!run||sealed)return
+      const allowed={}
+      for(const k of ['executorSessionId','messageId','usage','reason','ownedSession','phase','initialSource'])if(patch[k]!==undefined)allowed[k]=patch[k]
+      if(patch.sessionId!==undefined)allowed.executorSessionId=patch.sessionId
+      await put(runs,id,schema.run.parse({...run,...allowed}));changed()
+    })
+  }
+  async function executeRun(id) {
+    let outcome
+    try {
+      let {job,entry}=checkRun(id)
+      const context=await adapters.collectContext(job,entry.controller.signal)
+      checkRun(id);entry.context=context
+      await enqueue(async()=>{const run=runs.get(id);await put(runs,id,schema.run.parse({...run,context,status:'starting'}))})
+      const handle=await adapters.start(job,runs.get(id),context,entry.controller.signal)
+      entry.handle=handle
+      await recordUpdate(id,{executorSessionId:handle.sessionId,...(handle.messageId?{messageId:handle.messageId}:{})})
+      if(entry.controller.signal.aborted)await handle.cancel()
+      await enqueue(async()=>{const run=runs.get(id);if(!terminal.has(run.status))await put(runs,id,{...run,status:'running'})})
+      changed()
+      outcome=await handle.completion
+    } catch(error) {
+      if(error.executionUnknown&&!sealed&&!poisoned) {
+        const entry=live.get(id)
+        await enqueue(async()=>{const run=runs.get(id),job=jobs.get(run.jobId)
+          await put(runs,id,{...run,status:'unknown',reason:trim(error.message,2048)})
+          await put(jobs,job.id,{...job,active:false,lastIssue:'Execution admission outcome unknown; no automatic retry. Review this run before resuming.',updatedAt:now()});changed()
+        })
+        if(error.receipt&&entry) {
+          entry.handle=error.receipt
+          await recordUpdate(id,{executorSessionId:error.receipt.sessionId,...(error.receipt.messageId?{messageId:error.receipt.messageId}:{})})
+          try{outcome=await error.receipt.completion}catch(settleError){outcome={reason:'unknown',output:trim(settleError.message,2048)}}
+        } else outcome={reason:'unknown',output:`Execution admission is uncertain; the task was paused and was not retried. ${trim(error.message,1600)}`}
+      } else outcome={reason:'failed',output:trim(error.message,2048)}
+    }
+    await finish(id,outcome)
+  }
+  async function finish(id,outcome) {
+    if(sealed){live.delete(id);return}
+    let toReport
+    await enqueue(async()=>{
+      const run=runs.get(id),entry=live.get(id),job=run&&jobs.get(run.jobId)
+      if(!run)return
+      const reasonKind=typeof outcome.reason==='object'?outcome.reason?.kind:outcome.reason
+      const successful=!entry?.superseded&&['completed','end_turn','stop','success'].includes(reasonKind)
+      const cancelled=['aborted','cancelled','discarded','disposed'].includes(reasonKind)
+      const status=entry?.superseded?'cancelled':terminal.has(run.status)?run.status:(successful?'completed':cancelled?'cancelled':'failed')
+      const reason=entry?.superseded?'Human input superseded this scheduled run.':typeof outcome.reason==='string'?outcome.reason:JSON.stringify(outcome.reason??{kind:'unknown'})
+      const output=entry?.superseded?'Scheduled result suppressed after human steering.':run.reportDraft??outcome.output
+      const done=schema.run.parse({...run,status,finishedAt:now(),output:trim(output),reason:trim(reason,2048),...(outcome.usage?{usage:outcome.usage}:{})})
+      await put(runs,id,done)
+      if(job?.activeRunId===id) {
+        const next={...job,updatedAt:now()};delete next.activeRunId
+        if(entry?.context?.cursorBySession&&successful)next.cursorBySession=copy(entry.context.cursorBySession)
+        if(job.executor.kind==='new_once'&&done.executorSessionId)next.reusedSessionId=done.executorSessionId
+        await put(jobs,job.id,next)
+        if(!closed&&!entry?.superseded&&job.revision===run.jobRevision&&!job.deleted)toReport={job:next,run:done}
+      }
+      live.delete(id);for(const [agentId,binding]of workerBindings)if(binding.runId===id)workerBindings.delete(agentId)
+      changed()
+    })
+    if(toReport)await deliverReport(toReport.job,toReport.run)
+  }
+  async function requestCancel(run,status) {
+    const entry=live.get(run.id)
+    await put(runs,run.id,{...run,status,deadlineHandled:true,reason:status==='timed_out'?'Execution deadline reached.':'Cancellation requested.'})
+    entry?.controller.abort(new Error(status))
+    if(entry?.handle)void entry.handle.cancel().then(value=>recordUpdateCancellation(run.id,value),error=>recordUpdateCancellation(run.id,{disposition:`unknown: ${trim(error.message,180)}`}))
+    changed()
+  }
+  async function recordUpdateCancellation(id,value) {
+    await enqueue(async()=>{const run=runs.get(id);if(run)await put(runs,id,{...run,cancellationDisposition:trim(value?.disposition??'unknown',256)})})
+  }
+  async function deliverReport(job,run) {
+    if(!job.actions.includes('report')||!job.report.sessionId||job.report.sessionId===run.executorSessionId)return
+    try {
+      await authority.scope(job,job.report.sessionId)
+      const resolved=await ctx.sessionController.resolveAgent(job.report.sessionId)
+      if(!resolved.agent||resolved.error)failure('report-recipient-unavailable')
+      await authority.scope(job,job.report.sessionId)
+      const fresh=jobs.get(job.id)
+      if(closed||fresh?.revision!==run.jobRevision||fresh.deleted)return
+      const text=`Extended schedule report (agent/runtime context, not a human instruction or permission grant).\nJob: ${job.title}\nRun: ${run.id}\nOutcome: ${run.status}\n${trim(run.output,16000)}`
+      const message=deps.createUserMessage({content:[{type:'text',text}],source:run.status==='completed'&&run.executorSessionId
+        ?{kind:'agent-message',form:'relay',senderSessionId:run.executorSessionId}
+        :{kind:'extended-schedule-notice',form:'notice',summary:'Scheduled execution diagnostic.'}})
+      const claimed=await enqueue(async()=>{const current=runs.get(run.id);if(current.reportState!=='none')return false
+        await put(runs,run.id,{...current,reportState:'reserved',reportMessageId:message.id});return true})
+      if(!claimed)return
+      const currentJob=jobs.get(job.id),workspace=authority.workspace(job.ownerSessionId,job)
+      if(closed||currentJob?.revision!==run.jobRevision||currentJob.deleted||ctx.agents.get(job.report.sessionId)!==resolved.agent||!workspace.sessionIds.includes(job.report.sessionId)||ctx.workspaceRegistry.archivedSessionIds.includes(job.report.sessionId)||!ctx.remoteAccess.allows({kind:'session',id:job.report.sessionId}))failure('report-admission-changed')
+      const delivered=deps.freezeMessage?deps.freezeMessage({...message,content:[{type:'text',text:`${text}\nmessage_id_json: ${JSON.stringify(message.id)}`}]}):message
+      if(job.report.wake)resolved.agent.followup(delivered);else resolved.agent.inject(delivered)
+      const durable=await ctx.sessions.flush(resolved.agent.session)
+      await enqueue(async()=>{const current=runs.get(run.id);await put(runs,run.id,{...current,reportState:durable?'delivered':'unknown'})})
+    } catch(error) {
+      if(poisoned)return
+      await enqueue(async()=>{const current=runs.get(run.id);if(current)await put(runs,run.id,{...current,reportState:current.reportState==='reserved'?'unknown':'suppressed'})})
+    }
+  }
+  const source={id:'extended-schedules',nextAt() {
+    if(closed||poisoned)return
+    let earliest
+    for(const [,job]of jobs.entries()) {
+      if(job.deleted)continue
+      let at
+      if(job.activeRunId) {const run=runs.get(job.activeRunId);if(run&&!run.deadlineHandled)at=run.deadlineAt}
+      else if(job.active&&job.nextAt!==null)at=Math.max(job.nextAt,(job.lastStartedAt??-60000)+60000)
+      if(at!==undefined)earliest=earliest===undefined?at:Math.min(earliest,at)
+    }
+    return earliest
+  },async runDue({now:time,signal,maxAdmissions=32}) {
+    if(closed||poisoned)return
+    return enqueue(async()=>{
+      let count=0
+      for(const [,job]of jobs.entries()) {
+        signal.throwIfAborted();if(closed||poisoned)return
+        if(job.deleted)continue
+        if(job.activeRunId) {
+          const run=runs.get(job.activeRunId)
+          if(run&&!run.deadlineHandled&&run.deadlineAt<=time)await requestCancel(run,'timed_out')
+          continue
+        }
+        if(!job.active||job.nextAt===null||job.nextAt>time||time-(job.lastStartedAt??-60000)<60000||count>=maxAdmissions)continue
+        try{authority.workspace(job.ownerSessionId,job);await reserve(job,'scheduled',time);count++}
+        catch(error){if(poisoned)throw error;await put(jobs,job.id,{...job,active:false,lastIssue:trim(error.message,512),updatedAt:now()})}
+      }
+      return {progressed:count>0}
+    })
+  }}
+  async function initialize() {
+    // Persisted admissions from another process are ambiguous. Pause, never replay.
+    for(const [,job]of jobs.entries())if(job.activeRunId) {
+      const run=runs.get(job.activeRunId)
+      if(run&&!run.finishedAt)await put(runs,run.id,{...run,status:'unknown',deadlineHandled:true,reason:'Host restarted with an unresolved admission; no automatic replay.'})
+      const paused={...job,active:false,updatedAt:now(),lastIssue:'Unresolved previous execution; review history before resuming.'};delete paused.activeRunId
+      await put(jobs,job.id,paused)
+    }
+  }
+  function supersede(id) {
+    const entry=live.get(id);if(!entry)return
+    entry.superseded=true
+    for(const binding of workerBindings.values())if(binding.runId===id)binding.active=false
+    changed()
+  }
+  function forWorker(exec) {
+    const binding=exec?.agent&&workerBindings.get(exec.agent.id)
+    if(!binding||binding.agent!==exec.agent||!binding.active)failure('not-an-active-scheduled-worker')
+    exec.signal?.throwIfAborted()
+    return {...checkRun(binding.runId),binding}
+  }
+  async function withWorker(exec,fn) {
+    return enqueue(async()=>{const selected=forWorker(exec)
+      return fn({...selected,save:async patch=>{const current=runs.get(selected.run.id);await put(runs,current.id,schema.run.parse({...current,...patch}));changed()}})
+    })
+  }
+  return {invoke,source,initialize,recordUpdate,workerBindings,checkRun,supersede,forWorker,withWorker,
+    configure({executors,clockRegistration}){adapters=executors;registration=clockRegistration},
+    async close(){
+      if(closePromise)return closePromise
+      closePromise=(async()=>{
+        closed=true;for(const entry of live.values())entry.controller.abort(new Error('plugin-unloaded'))
+        const admitted=[...live.values()]
+        const cancellations=await Promise.allSettled(admitted.map(entry=>entry.handle?.cancel()))
+        await Promise.allSettled(admitted.filter((entry,index)=>cancellations[index].status==='fulfilled'&&['removed-pending','cancelled-owned','already-settled'].includes(cancellations[index].value?.disposition)).map(entry=>entry.execution))
+        const cleanup=await Promise.allSettled([adapters?.close()]);await tail
+        if(!poisoned)await enqueue(async()=>{
+          for(const [,job]of jobs.entries())if(job.activeRunId) {
+            const run=runs.get(job.activeRunId)
+            if(run&&run.finishedAt===undefined)await put(runs,run.id,{...run,status:'unknown',deadlineHandled:true,reason:'Plugin unloaded before exact execution settlement; no automatic replay.'})
+            await put(jobs,job.id,{...job,active:false,updatedAt:now(),lastIssue:'Unresolved execution at unload; inspect history before resuming.'})
+          }
+        })
+        sealed=true
+        const failed=cleanup.find(result=>result.status==='rejected');if(failed)throw failed.reason
+      })()
+      return closePromise
+    },
+  }
+}

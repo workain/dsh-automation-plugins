@@ -1,0 +1,17 @@
+{
+  "name": "@local/dsh-extended-schedules",
+  "version": "0.3.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "description": "Extended scheduled executions with explicit models, bounded session context, controlled actions and durable run receipts.",
+  "engines": {"node": ">=24.9.0", "dsh": "0.2.2-rc.5"},
+  "exports": {
+    ".": "./runtime-v030/index.js", "./clock": "./runtime-v030/clock-loader.js", "./clock-v030": "./runtime-v030/clock-loader.js", "./client": "./runtime-v030/client.js", "./worker-policy": "./runtime-v030/worker-policy.js",
+    "./clock-types": "./clock-types.d.ts", "./locale/*.json": "./locale/*.json", "./icon": "./icon.svg",
+    "./clock/locale/*.json": "./locale/clock/*.json", "./clock/icon": "./icon.svg", "./clock-v030/locale/*.json": "./locale/clock/*.json", "./clock-v030/icon": "./icon.svg", "./worker-policy/locale/*.json": "./locale/worker/*.json", "./worker-policy/icon": "./icon.svg", "./package.json": "./package.json"
+  },
+  "files": ["runtime-v030", "*.js", "build-clock.mjs", "clock-types.d.ts", "cordis.patch.yml", "locale", "icon.svg", "LICENSE.upstream", "README.md", "UPSTREAM.md", "EXECUTORS.md", "WORKERHOST.md", "UI.md", "tests"],
+  "scripts": {"test": "node --test --test-isolation=none tests/*.test.mjs"},
+  "dsh": {"bundle": {"patch": "./cordis.patch.yml"}, "client": {"platform": "web", "immediately": true}}
+}

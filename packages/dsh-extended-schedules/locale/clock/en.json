@@ -1,0 +1,1 @@
+{"meta":{"title":"Shared schedule clock","description":"Checksum-pinned local extension of the native DSH 0.2.2-rc.5 scheduler provider. Preserves native task/storage/RPC contracts and admits companion timed sources through the same single timer. Install and remove with the Extended schedules bundle; do not enable alongside the original schedule provider."}}
