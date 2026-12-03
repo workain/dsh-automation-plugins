@@ -1,6 +1,9 @@
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 export const NATIVE_VERSION = '0.2.2-rc.5';
+// Our own DSH build (workain) versions the same rc.5 sources 0.2.2-rc.5-workain.N.
+// The artifact fingerprints below, not the version string, decide compatibility.
+export const isNativeVersion = version => version === NATIVE_VERSION || /^0\.2\.2-rc\.5-workain\.(?:0|[1-9]\d*)$/.test(version);
 export const NATIVE_HASH = 'f06a57f6fd5d7b0d2666b4d1b1a27d96aa3035a66de40ad2fc9cef3eba580040';
 export const sha256 = value => createHash('sha256').update(value).digest('hex');
 export const snapshot = () => readFileSync(new URL('./clock-source.js', import.meta.url), 'utf8');

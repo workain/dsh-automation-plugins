@@ -2,7 +2,7 @@ import { createRequire } from 'node:module';
 import { readFileSync, realpathSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { buildClock, NATIVE_HASH, NATIVE_VERSION, sha256 } from './build-clock.mjs';
+import { buildClock, NATIVE_HASH, isNativeVersion, sha256 } from './build-clock.mjs';
 
 // Entry fingerprints from the actual rc.5 installation, not a local dependency tree.
 const DEPENDENCIES = {
@@ -67,7 +67,7 @@ export function clockModuleSource(installAnchor, { test = false } = {}) {
   if (typeof installAnchor !== 'string' || !installAnchor) throw new Error('Missing trusted profile installAnchor');
   const require = createRequire(realpathSync(installAnchor));
   const manifest = JSON.parse(readFileSync(require.resolve('@deepseek-ai/dsh-schedule/package.json'), 'utf8'));
-  if (manifest.version !== NATIVE_VERSION) throw new Error('Unsupported native schedule version');
+  if (!isNativeVersion(manifest.version)) throw new Error('Unsupported native schedule version');
   // Resolve from the original importer, including any package-local dependencies.
   const nativeRequire = createRequire(esmEntry(require, '@deepseek-ai/dsh-schedule'));
   const imports = new Map();

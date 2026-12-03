@@ -5,7 +5,7 @@
   "type": "module",
   "license": "MIT",
   "description": "Extended scheduled executions with explicit models, bounded session context, controlled actions and durable run receipts.",
-  "engines": {"node": ">=24.9.0", "dsh": "0.2.2-rc.5"},
+  "engines": {"node": ">=24.9.0", "dsh": ">=0.2.2-rc.5 <0.2.3-0"},
   "exports": {
     ".": "./runtime-v030/index.js", "./clock": "./runtime-v030/clock-loader.js", "./clock-v030": "./runtime-v030/clock-loader.js", "./client": "./runtime-v030/client.js", "./worker-policy": "./runtime-v030/worker-policy.js",
     "./clock-types": "./clock-types.d.ts", "./locale/*.json": "./locale/*.json", "./icon": "./icon.svg",
