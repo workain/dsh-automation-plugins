@@ -7,8 +7,9 @@
   "license": "MIT",
   "exports": { ".": "./runtime-v031/index.js", "./locale/*.json": "./locale/*.json", "./icon": "./icon.svg", "./package.json": "./package.json" },
   "files": ["runtime-v031", "index.js", "service.js", "turn-state.js", "lifecycle.js", "naming.js", "group-grammar.js", "cordis.patch.yml", "locale", "icon.svg", "README.md"],
-  "engines": { "node": ">=24.9.0", "dsh": ">=0.2.2-rc.5 <0.2.3" },
-  "dependencies": { "@deepseek-ai/dsh-llm": "0.2.2-rc.5", "zod": "4.6.7" },
+  "engines": { "node": ">=24.9.0", "dsh": ">=0.2.2-rc.5 <0.2.3-0" },
+  "dependencies": { "zod": "4.6.7" },
+  "peerDependencies": { "@deepseek-ai/dsh-llm": ">=0.2.2-rc.5 <0.2.3-0" },
   "dsh": { "bundle": { "patch": "./cordis.patch.yml" } },
   "scripts": { "test": "node --test tests/*.test.mjs" }
 }
