@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { createRequire } from 'node:module'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { createMessagingService } from '../service.js'
+import { createMessagingService } from '../runtime-v031/service.js'
 import { turnStateDefinition } from '../turn-state.js'
 
 // Prefer the installed immutable message implementation. Only a missing module
@@ -237,12 +237,35 @@ test('cold target activates once, but activation failure never reserves or enque
 for (const args of [null, [], 'bad', {}, { sessionId: 'target', operationId: 'x', message: ' ' },
   { sessionId: '../bad', operationId: 'x', message: 'a' }, { sessionId: 'target', operationId: '', message: 'a' },
   { sessionId: 'target', operationId: 'x', message: 'a', extra: true },
-  { sessionId: 'target', operationId: 'x', message: 'a', replyTo: null },
+  { sessionId: 'target', operationId: 'x', message: 'a', replyTo: 123 },
   { sessionId: 'target', operationId: 'x', message: 'a'.repeat(8001) },
   { sessionId: 'target', operationId: 'x', message: 123 }]) test(`malformed send arguments ${JSON.stringify(args)?.slice(0, 100)}`, async () => {
   const f = fixture()
   await assert.rejects(async () => f.service.send(args, f.exec()), /Session messenger:/)
   assert.deepEqual(f.calls.lookup, []); assert.deepEqual(f.calls.activate, [])
+})
+
+test('blank reply placeholders are equivalent to omission for durable sends', async () => {
+  for (const replyTo of [null, '', ' ', '\t\n']) {
+    const f = fixture()
+    const request = { sessionId: 'target', operationId: 'same-op', message: 'dispatch' }
+    const first = await f.service.send({ ...request, replyTo }, f.exec())
+    const duplicate = await f.service.send(request, f.exec())
+    assert.equal(first.status, 'accepted')
+    assert.equal(first.depth, 0)
+    assert.equal(Object.hasOwn(first, 'replyTo'), false)
+    assert.deepEqual(duplicate, { ...first, duplicate: true })
+    assert.equal(f.calls.followup.length, 1)
+  }
+})
+
+test('nonblank malformed reply IDs are rejected before delivery', async () => {
+  const f = fixture()
+  for (const replyTo of [' padded ', 'has space', ' '.repeat(129)]) {
+    await assert.rejects(async () => f.send({ replyTo }), /invalid-reply-to: omit it or use null/)
+  }
+  assert.deepEqual(f.calls.lookup, [])
+  assert.equal(f.rows.size, 0)
 })
 
 test('character and UTF-8 byte boundary: 8000 three-byte characters accepted; 8001 rejected', async () => {
@@ -318,7 +341,7 @@ function relayTurn(agent, messageId) {
 test('relay-triggered active turn cannot omit replyTo or cite unrelated id', async () => {
   const f = fixture(), first = await f.send()
   relayTurn(f.target, first.messageId)
-  for (const replyTo of [undefined, 'unrelated']) await fails(() => f.send({ sessionId: 'sender', replyTo }, f.target), 'agent-triggered-turn-requires-replyTo-from-this-turn')
+  for (const replyTo of [undefined, null, '', ' \t', 'unrelated']) await fails(() => f.send({ sessionId: 'sender', replyTo }, f.target), 'agent-triggered-turn-requires-replyTo-from-this-turn')
   const reply = await f.send({ sessionId: 'sender', replyTo: first.messageId }, f.target)
   assert.equal(reply.depth, 1); assert.equal(reply.replyTo, first.messageId)
 })

@@ -13,6 +13,8 @@ Host-only плагин DSH 0.2.2-rc.5. Отдельные сессии одно�
 
 Получатель видит реальный ID отправителя и `replyTo`. Ответ, только если он полезен задаче: `send_session_message({sessionId:"session-отправителя",message:"…",operationId:"checks-answer-1",replyTo:"полученный-messageId"})`.
 
+For a new message, omit `replyTo` or pass `null` if the provider requires the field. Blank strings are treated as omission. A relay-only turn still requires the exact message ID from that turn.
+
 ## Необязательное имя и группа при создании
 
 Если пользователь указал имя/место, передавайте их в одном вызове создания, не откладывайте на потом:

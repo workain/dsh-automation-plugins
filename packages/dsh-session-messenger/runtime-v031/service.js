@@ -17,7 +17,8 @@ function argumentsOf(args, sending) {
   if (sending) {
     if (!textId(a.sessionId) || !textId(a.operationId)) fail('session-and-operation-id-required')
     if (typeof a.message !== 'string' || !a.message.trim() || a.message.length > 8000 || Buffer.byteLength(a.message) > 24000) fail('message-must-be-1-to-8000-characters')
-    if (a.replyTo !== undefined && !textId(a.replyTo)) fail('invalid-reply-to')
+    if (a.replyTo == null || (typeof a.replyTo === 'string' && a.replyTo.length <= 128 && !a.replyTo.trim())) delete a.replyTo
+    else if (!textId(a.replyTo)) fail('invalid-reply-to: omit it or use null for a new message; use the exact received messageId for a reply')
   } else {
     a.offset ??= 0; a.limit ??= 50
     if (!Number.isSafeInteger(a.offset) || a.offset < 0 || !Number.isSafeInteger(a.limit) || a.limit < 1 || a.limit > 100) fail('invalid-page')
