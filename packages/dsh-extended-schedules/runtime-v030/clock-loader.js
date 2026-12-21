@@ -5,12 +5,22 @@ import { pathToFileURL } from 'node:url';
 import { buildClock, NATIVE_HASH, isNativeVersion, sha256 } from './build-clock.mjs';
 
 // Entry fingerprints from the actual rc.5 installation, not a local dependency tree.
+// A value is one exact artifact hash, or the closed list of exact artifacts accepted for that entry:
+// upstream rc.5 first, then our 0.2.2-rc.5-workain.N build where its compiled entry differs
+// (harness-control#2588 WS-D/D3: workain/deepseek-harness 75cd4f3e95 changed dsh-llm, 3420699868 dsh-subagent;
+// both hashes measured on the installed workain.47 and workain.48 trees). Never a pattern or a prefix.
 const DEPENDENCIES = {
   '@deepseek-ai/schemastery': 'cfcbe46c7416bdb35ce891c252152bbf519e08199bede5930dd7cb880c65f1ef',
   '@deepseek-ai/cordis': '627409afa06a265f7253200d3bc4648e88805c39fd3768568eb9b9518a31fe8f',
-  '@deepseek-ai/dsh-llm': '1ed664800193b1ee9906fdb6fb79971a5a2817c20b939d151bc0ec596c5827d2',
+  '@deepseek-ai/dsh-llm': [
+    '1ed664800193b1ee9906fdb6fb79971a5a2817c20b939d151bc0ec596c5827d2',
+    '8a9ba1e09f50ff4dfca6ae730ec72efbd0bac220f51991d85f661162f81dde1d',
+  ],
   '@deepseek-ai/dsh-typert-protocol': '8d48ddbb4bbc62585ce5a4d3a7f53b39f55581b5320c1cae681766edd15ff8af',
-  '@deepseek-ai/dsh-subagent': '47837c0cd3cd8259fbdd14b7a477f3df3f928946c5b9e261f35a883411ba3697',
+  '@deepseek-ai/dsh-subagent': [
+    '47837c0cd3cd8259fbdd14b7a477f3df3f928946c5b9e261f35a883411ba3697',
+    'a6844658d22399281c53d6312c675e47fea41f1d54d1195e983f1bc66b410641',
+  ],
   '@deepseek-ai/dsh-session': 'd9911b5e1585bcb142d03ce46eb2990b3fc7c254de5a76d3ffb124bd2469216c',
   '@deepseek-ai/dsh-session-persistence': 'cc0b6d3a224133af611b428d5a49020e300f86c3b4ba28037aeb219029bde3eb',
   '@js-temporal/polyfill': '21f067c54fa5f532f20a8e85e3d2401a3ae1cf60d85fafea6502f621dc93b167',
@@ -73,7 +83,8 @@ export function clockModuleSource(installAnchor, { test = false } = {}) {
   const imports = new Map();
   for (const [specifier, expected] of Object.entries(DEPENDENCIES)) {
     const file = esmEntry(nativeRequire, specifier);
-    if (sha256(readFileSync(file)) !== expected) throw new Error('Unsupported installed dependency artifact: ' + specifier);
+    const accepted = typeof expected === 'string' ? [expected] : expected;
+    if (!accepted.includes(sha256(readFileSync(file)))) throw new Error('Unsupported installed dependency artifact: ' + specifier);
     imports.set(specifier, pathToFileURL(file).href);
   }
   return buildClock(undefined, { test }).replace(/from "([^"]+)"/g, (full, specifier) => {

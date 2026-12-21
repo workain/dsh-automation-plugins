@@ -2,7 +2,7 @@ import { dshInstallAnchor } from './dsh-install.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
-import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { NATIVE_VERSION, isNativeVersion } from '../build-clock.mjs';
@@ -41,5 +41,43 @@ test('clock loader accepts a workain-versioned rc.5 install and still fingerprin
 test('shipped runtime-v030 clock loader is the tested copy', () => {
   for (const file of ['build-clock.mjs', 'clock-loader.js']) {
     assert.equal(readFileSync(new URL('runtime-v030/' + file, here), 'utf8'), readFileSync(new URL(file, here), 'utf8'), file);
+  }
+});
+
+// harness-control#2588 WS-D/D3: an overlay install where every package resolves to the real install except
+// one entry, whose compiled file is a copy with one byte appended. The closed allowlist must still refuse it.
+function withTamperedEntry(specifier, check) {
+  const realRequire = createRequire(realpathSync(anchor));
+  const scheduleDir = dirname(realRequire.resolve('@deepseek-ai/dsh-schedule/package.json'));
+  const nativeRequire = createRequire(join(scheduleDir, 'lib/index.js'));
+  const targetDir = dirname(nativeRequire.resolve(specifier + '/package.json'));
+  const realModules = dirname(dirname(targetDir));
+  const root = mkdtempSync(join(tmpdir(), 'clock-tamper-'));
+  try {
+    writeFileSync(join(root, 'package.json'), '{"private":true}');
+    const modules = join(root, 'node_modules');
+    // dsh-schedule is copied (its realpath decides where its dependencies resolve from); everything else is linked.
+    cpSync(scheduleDir, join(modules, '@deepseek-ai/dsh-schedule'), { recursive: true });
+    for (const scope of ['@deepseek-ai', '@js-temporal']) {
+      mkdirSync(join(modules, scope), { recursive: true });
+      for (const name of readdirSync(join(realModules, scope))) {
+        const at = join(modules, scope, name);
+        if (name === 'dsh-schedule' || existsSync(at)) continue;
+        if (scope + '/' + name === specifier) cpSync(realpathSync(targetDir), at, { recursive: true, dereference: true });
+        else symlinkSync(realpathSync(join(realModules, scope, name)), at, 'dir');
+      }
+    }
+    const entry = createRequire(join(modules, '@deepseek-ai/dsh-schedule/lib/index.js')).resolve(specifier);
+    const file = join(dirname(entry), '..', JSON.parse(readFileSync(join(modules, specifier, 'package.json'), 'utf8')).exports['.'].default);
+    writeFileSync(file, readFileSync(file, 'utf8') + '\n');
+    return check(join(root, 'package.json'));
+  } finally { rmSync(root, { recursive: true, force: true }); }
+}
+
+test('clock loader accepts the installed build (upstream rc.5 or workain.N) and refuses a tampered dsh-llm and dsh-subagent', () => {
+  assert.ok(clockModuleSource(anchor).length > 0);
+  for (const specifier of ['@deepseek-ai/dsh-llm', '@deepseek-ai/dsh-subagent']) {
+    withTamperedEntry(specifier, overlay => assert.throws(() => clockModuleSource(overlay),
+      new RegExp('Unsupported installed dependency artifact: ' + specifier.replace('/', '\\/') + '$'), specifier));
   }
 });
