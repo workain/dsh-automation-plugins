@@ -381,3 +381,64 @@ test('on a single-owner Host the end of a job or a subagent acts for the owner, 
     await h.stop()
   }
 })
+
+/** A message that no ledger row explains: a subagent's own message to its parent, or one of another plugin. */
+const bare = { kind: 'agent-message', form: 'relay', senderSessionId: 'nobody-we-know' }
+const readOnly = h => async agent => { assert.deepEqual(await outcomes(h, agent, h.old), { list: 'ok', send: 'message-without-record', create: 'message-without-record', archive: 'message-without-record' }) }
+
+test('a message without a row in the turn of an end notice: read only, whichever came first', async (t) => {
+  const h = await ready(t), check = readOnly(h)
+  for (const kind of [JOB, SUBAGENT]) for (const first of [true, false]) {
+    h.turn(h.a, byPerson(admin))
+    const notice = kind.notice(h, h.a, kind.start(h, h.a))
+    h.turn(h.a, ...(first ? [bare, notice] : [notice, bare]))
+    await check(h.a)
+    h.turn(h.a, kind.notice(h, h.a, kind.start(h, h.a)))
+    await check(h.a)
+  }
+  h.turn(h.a, byPerson(admin)); through(h, h.a, SUBAGENT)
+  assert.deepEqual(await acts(h, h.a), ['ok', `person ${ADMIN}`, 'subagent'], 'the notice alone')
+})
+
+for (const kind of [JOB, SUBAGENT]) test(`${kind.name}: started in a turn with a message without a row, the turns after it are read only too`, async (t) => {
+  const h = await ready(t), check = readOnly(h)
+  h.turn(h.a, bare); await check(h.a)
+  through(h, h.a, kind); await check(h.a)
+  through(h, h.a, kind); await check(h.a)
+  h.turn(h.a, byPerson(admin)); assert.deepEqual(await acts(h, h.a), ['ok', 'a person wrote'], 'until a person writes')
+  // A person in the starting turn does not explain the message once they are gone.
+  h.turn(h.a, bare, byPerson(admin)); assert.deepEqual((await outcomes(h, h.a, h.old)).create, 'ok')
+  through(h, h.a, kind); await check(h.a)
+})
+
+test('a queued message whose cause is a turn with a message without a row is read only too', async (t) => {
+  const h = await ready(t), check = readOnly(h)
+  h.turn(h.a, bare)
+  const cause = agent => ({ sessionId: agent.id, turn: h.turns.get(agent.id) })
+  h.turn(h.c, queued(admin, cause(h.a))); await check(h.c)
+  h.turn(h.c, queued(admin, cause(h.c))); await check(h.c)
+  for (const kind of [JOB, SUBAGENT]) { through(h, h.c, kind); await check(h.c) }
+  h.turn(h.a, bare, byPerson(admin)); h.turn(h.c, queued(admin, cause(h.a))); await check(h.c)
+  h.turn(h.c, queued(admin, cause(h.c)), byPerson(admin)); assert.equal((await outcomes(h, h.c, h.old)).create, 'ok', 'a person also wrote')
+})
+
+test('a person who writes beside a message without a row: the owner still stands in, as a member at most', async (t) => {
+  const h = await ready(t)
+  for (const sources of [[bare, byPerson(admin)], [byPerson(admin), bare]]) {
+    h.turn(h.a, ...sources)
+    assert.deepEqual(await outcomes(h, h.a, h.old), { list: 'ok', send: 'ok', create: 'ok', archive: 'tenant-admin-required' })
+  }
+  // `b` is the member's session. Who writes in it now owns it from then on, so the member is not asked any more.
+  h.policy({ ...POLICY, stoppedPeople: [MEMBER] })
+  h.turn(h.b, bare); assert.equal((await outcomes(h, h.b, h.old)).create, 'person-stopped')
+  h.turn(h.b, bare, byPerson(admin))
+  assert.deepEqual(await outcomes(h, h.b, h.old), { list: 'ok', send: 'ok', create: 'ok', archive: 'tenant-admin-required' })
+})
+
+test('a message without a row on a single-owner Host: read only as well, and passed on', async (t) => {
+  const h = await ready(t, { tenancy: false }), check = readOnly(h)
+  h.turn(h.a, { kind: 'user' }); h.turn(h.a, bare); await check(h.a)
+  for (const kind of [JOB, SUBAGENT]) { through(h, h.a, kind); await check(h.a) }
+  h.turn(h.a, bare, { kind: 'user' })
+  assert.deepEqual(await outcomes(h, h.a, h.old), { list: 'ok', send: 'ok', create: 'ok', archive: 'ok' }, 'the owner also wrote')
+})
