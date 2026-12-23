@@ -388,6 +388,28 @@ test('a timer in a child, with and without a record of who set it', async (t) =>
   assert.deepEqual(await outcomes(h, c, b, { kind: 'schedule', setBy: [{ sessionId: 'gone', turn: 1 }] }), listOnly('timer-people-not-found'))
 })
 
+test('a timer in a child that names all its earlier turns goes on after 20 deliveries, a chain of timers does not', async (t) => {
+  const h = await organization(t, { limits: { createsPerMinute: 1000, createsPerRootTurn: 1000 } }), a = await h.session('a'), b = await h.session('b')
+  const members = { [ADMIN]: 'admin', [MEMBER]: 'member', [OTHER]: 'admin' }
+  h.request(OTHER, 'admin'); h.rules({ members })
+  // The colleague asked for the first timer. The member is the one for whom the children act.
+  h.play('b', 'done'); b.followup(message(byPerson(tenant(OTHER, 'tenant-admin')))); await until(() => h.events(b, 'turn/end').length === 1 && b.status === 'idle')
+  const works = { list: 'ok', send: 'accepted', create: 'depth-limit', archive: 'completed' }, first = h.timer(b).setBy
+  for (const [every, expected] of [[true, works], [false, listOnly('timer-people-not-found')]]) {
+    h.rules({ members })
+    const c = h.agents.get((await child(h, a, {}, byPerson(member))).sessionId)
+    let setBy = first
+    for (let delivery = 1; delivery <= 21; delivery++) {
+      h.play(c.id, 'done'); c.followup(message({ kind: 'schedule', setBy })); await until(() => h.events(c, 'turn/end').length === delivery && c.status === 'idle')
+      const { turn } = h.events(c, 'turn/start').at(-1).data
+      setBy = [...(every ? setBy : []), { sessionId: c.id, turn }]
+    }
+    assert.deepEqual(await outcomes(h, c, b, { kind: 'schedule', setBy }), expected)
+    if (!every) continue
+    h.rules({ members, stoppedPeople: [OTHER] }); assert.deepEqual(await outcomes(h, c, b, { kind: 'schedule', setBy }), all('person-stopped'))
+  }
+})
+
 /** A fork of an idle session, as dsh makes it. */
 async function forkOf(h, source, id = 'fork') {
   const events = source.session.snapshotEvents(), boundary = events.length - 1

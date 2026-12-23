@@ -182,7 +182,7 @@ async function withChild(t, { limits, ...options } = {}) {
   return { h, a, b, c: h.agents.get(sessionId), id: sessionId }
 }
 test('a child that lost its ledger row acts for nobody until a person writes there', async (t) => {
-  const { h, b, c } = await withChild(t)
+  const { h, a, b, c } = await withChild(t)
   const write = async () => { h.play('b', 'done'); b.followup(message(byPerson(admin))); await until(() => h.events(b, 'turn/end').length === 1 && b.status === 'idle') }
   await write()
   for (const [key, row] of h.table('operations').entries()) if (row.sessionId === c.id) await h.table('operations').deleteMany([key])
@@ -194,6 +194,10 @@ test('a child that lost its ledger row acts for nobody until a person writes the
   const queued = { ...byPerson(admin), via: 'x', cause: { sessionId: 'b', turn: 1 } }
   assert.equal((await use(h, c, SEND, { sessionId: 'a', message: 'x' }, queued)).status, 'accepted')
   assert.equal(reason(await timer()), 'no-identity', 'after a message that a plugin queued')
+  // Such a turn seen from another session, where a timer fires that it set. Its own timer is known, only its owner is not.
+  assert.equal(reason(await use(h, c, SEND, { sessionId: 'a', message: 'x' }, h.timer(a))), 'no-identity')
+  const [{ data: { turn: setting } }] = h.events(c, 'turn/start').slice(-1)
+  assert.equal(reason(await use(h, b, SEND, { sessionId: 'a', message: 'x' }, { kind: 'schedule', setBy: [{ sessionId: c.id, turn: setting }] })), 'timer-people-not-found')
   h.play(c.id, 'done'); c.followup(message({ kind: 'webhook', channel: 'x' })); await until(() => c.status === 'idle')
   assert.equal(reason(await timer()), 'no-identity', 'after a webhook')
   assert.equal((await use(h, c, SEND, { sessionId: 'a', message: 'x' }, byPerson(member))).status, 'accepted')
