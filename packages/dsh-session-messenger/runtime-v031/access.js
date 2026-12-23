@@ -22,6 +22,9 @@ const LOOKUPS = 1000
 /** Which limit of the queue a session has passed (turn-state.js). */
 const LIMITS = { waiting: 'more than 1000 messages waited in one queue', removed: 'more than 256 messages and end notices of subagents left the queue unread',
   taken: 'one turn took more than 1000 messages and end notices of subagents without reading them' }
+/** What helps if a person writes into a turn that also works for somebody who may not act any more. */
+const NEW_TURN = 'This turn also works for somebody who may not act any more. Once it has ended, a new message from a person starts a turn without them.'
+const GONE = new Set(['person-stopped', 'person-not-a-member', 'person-absent', 'person-without-role', 'no-identity'])
 const OPERATION = { list: 'read', send: 'send', create: 'create', archive: 'archive' }
 
 /**
@@ -129,7 +132,13 @@ export function createAccess(ctx, { hostType, policies, readTurnState, receivedB
       causeOf: cause => lookups.has(causeKey(cause)) ? lookups.get(causeKey(cause)).value : missing,
       oneTask: (child, at) => lookups.has(childKey(child, at)) ? lookups.get(childKey(child, at)).value ?? null : missing })
     const vetted = actor => about(actor, () => vet(actor, { policy, identity, now: now() }))
-    const behind = turn.behind.map(vetted)
+    const wrote = state.authors.filter(({ from }) => from === 'person').map(({ person }) => person.subjectId)
+    const behind = turn.behind.map((actor) => {
+      try { return vetted(actor) } catch (error) {
+        if (!(error instanceof Refusal) || !GONE.has(error.code) || wrote.length === 0 || wrote.includes(actor.subjectId)) throw error
+        throw Object.assign(new Refusal(error.code, NEW_TURN), { who: error.who })
+      }
+    })
     const people = turn.actors.map(vetted)
     return { ...turn, host, policy, people, behind }
   }
