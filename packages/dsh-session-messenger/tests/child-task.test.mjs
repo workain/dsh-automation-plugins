@@ -2,8 +2,12 @@
 // when something stops in between. dsh's own packages do the work (real-host.mjs).
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { writeFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { FOREVER, startRealHost, until } from './real-host.mjs'
-import { ADMIN, byPerson, createUserMessage, MEMBER, member, ORG } from './workain-host.mjs'
+import { ADMIN, byPerson, createUserMessage, load, MEMBER, member, messenger, ORG } from './workain-host.mjs'
+
+const { setApprovalPolicy } = await load('@deepseek-ai/dsh-user-approval')
 
 const RECORD = 'plugin:workain-session-messenger/origin'
 const OWNER = { kind: 'user' }, SCHEDULE = { kind: 'schedule' }, CREATE = 'create_workspace_session', SEND = 'send_session_message', ARCHIVE = 'archive_workspace_session'
@@ -120,6 +124,37 @@ for (const [what, [change, expected]] of Object.entries(CHANGES)) test(`no task 
   assert.equal(taskRow(h, made.taskMessageId).status, 'rejected')
 })
 
+for (const args of [{ child: true }, { child: false }]) test(`no task starts in a ${args.child ? 'child' : 'session'} whose permissions were not confirmed, also after a reload and after a stop`, async (t) => {
+  let change
+  const restrict = (h) => { const { session } = h.agents.get('a'); h.ctx.permissionPresets.set(session, 'read-only'); setApprovalPolicy(session, 'never') }
+  const h = await organization(t, { mount: (ctx) => { ctx.on('agent/created', ({ agent }) => agent.id === 'a' ? undefined : change?.()) } }), a = await h.session('a')
+  const unconfirmed = (host, id, taskId) => {
+    const c = host.agents.get(id)
+    assert.deepEqual([may(host, c), host.events(c, RECORD).length, asked(host, id), c.inbox.nextTurn.length], [['workspace-write', 'ask'], 0, 0, 0])
+    assert.equal(JSON.stringify(c.session.snapshotEvents()).includes(taskId), false, 'the task never came there')
+  }
+  h.ctx.permissionPresets.set(a.session, 'danger-full-access')
+  change = () => restrict(h)
+  const made = await child(h, a, args, byPerson(member))
+  assert.deepEqual([made.status, made.task, made.reason], ['unknown', 'not-sent', 'permissions-changed'])
+  await h.plugin.dispose(); h.plugin = h.ctx.plugin(messenger, {}); await h.plugin
+  unconfirmed(h, made.sessionId, made.taskMessageId)
+
+  // The same, but the Host is killed before the receipt says so.
+  h.ctx.permissionPresets.set(a.session, 'danger-full-access')
+  const reached = Promise.withResolvers(), released = Promise.withResolvers()
+  change = async () => { restrict(h); reached.resolve(); await released.promise }
+  h.play('a', [[CREATE, { title: 'x', task: TASK, operationId: 'cut-off', ...args }]], 'done'); a.followup(message(byPerson(member))); await reached.promise
+  const { sessionId, origin: { taskMessageId } } = rows(h).find(row => row.status === 'reserved'), { sessions } = h.ctx
+  for (const id of ['a', sessionId]) await sessions.flush(sessions.get(id))
+  const home = h.copy()
+  change = undefined; released.resolve(); await until(() => a.status === 'idle'); await h.stop()
+  const next = await organization(t, { home, attached: [sessionId, made.sessionId] }), again = await next.session('a', true)
+  await next.session(sessionId, true)
+  unconfirmed(next, sessionId, taskMessageId)
+  assert.equal(reason(await use(next, again, SEND, { sessionId, message: 'x' }, byPerson(member))), 'child-unfinished')
+})
+
 test('the policy for turns without a person is asked for the creation and for the message', async (t) => {
   const h = await organization(t), a = await h.session('a')
   assert.equal((await use(h, a, CREATE, {}, byPerson(member))).status, 'completed')
@@ -146,6 +181,17 @@ test('only so many sessions that agents created work at the same time on the Hos
   assert.equal(reason(await use(h, b, CREATE, {}, SCHEDULE)), 'running-limit')
   h.rules({ limits: { runningPerHost: 2, createsPerMinute: 100 } })
   assert.equal((await child(h, b, {}, byPerson(member))).task, 'sent')
+})
+
+test('a blank session that a person asked for counts once it works', async (t) => {
+  const h = await organization(t, { limits: { runningPerHost: 1, createsPerMinute: 100 } }), a = await h.session('a'), b = await h.session('b')
+  const blank = h.agents.get((await use(h, a, CREATE, {}, byPerson(member))).sessionId)
+  h.play(blank.id, [['bash', { command: 'until [ -e release ]; do sleep 0.02; done', description: 'x' }]], 'done')
+  blank.followup(message(byPerson(member)))
+  await until(() => h.events(blank, 'tool/call').length === 1)
+  assert.equal(reason(await child(h, b, {}, byPerson(member))), 'running-limit')
+  writeFileSync(join(h.own.path, 'release'), ''); await ended(h, blank)
+  assert.equal((await child(h, b, {}, byPerson(member))).task, 'sent', 'and no longer when it is done')
 })
 
 const withTask = [CREATE, { child: true, title: 'x', task: TASK }]

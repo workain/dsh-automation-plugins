@@ -22,7 +22,7 @@ const receiptSchema = z.object({
   depth: z.number().int().nonnegative(), replyTo: id.optional(),
   reason: z.enum(['admission-changed-before-enqueue', 'delivery-or-persistence-not-confirmed']).optional(), ...addedFields(z),
 }).strict()
-export const domainSpec = { name: 'workspace_session_messenger', version: LEDGER_VERSION, compatibleVersions: [1, 2], tables: { receipts: { valueSchema: receiptSchema } } }
+export const domainSpec = { name: 'workspace_session_messenger', version: LEDGER_VERSION, compatibleVersions: [1, 2, 3], tables: { receipts: { valueSchema: receiptSchema } } }
 const lifecycleSchema = z.object({
   kind: z.enum(['create', 'archive']), sender: id, sessionId: id, workspaceId: id,
   incarnation: z.string().min(1).max(128), signature: z.string().regex(/^[a-f0-9]{64}$/),
@@ -33,7 +33,7 @@ const lifecycleSchema = z.object({
   reason: z.enum(['admission-changed-before-operation', 'operation-or-persistence-not-confirmed', 'permissions-changed', 'stopped-during-creation', 'session-not-created', 'task-not-sent']).optional(),
   origin: madeSchema(z).optional(), task: z.enum(['sent', 'not-sent', 'unknown']).optional(), ...addedFields(z),
 }).strict()
-export const lifecycleDomainSpec = { name: 'workspace_session_lifecycle', version: LEDGER_VERSION, compatibleVersions: [1, 2], tables: { operations: { valueSchema: lifecycleSchema } } }
+export const lifecycleDomainSpec = { name: 'workspace_session_lifecycle', version: LEDGER_VERSION, compatibleVersions: [1, 2, 3], tables: { operations: { valueSchema: lifecycleSchema } } }
 
 const stringId = { type: 'string', minLength: 1, maxLength: 128 }
 const textOutput = { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] }
@@ -114,7 +114,7 @@ export async function apply(ctx, config, { maxDepth } = {}) {
         parameters: { type: 'object', additionalProperties: false, required: ['operationId'], properties: {
           operationId: { ...stringId, description: 'Unique sender-local durable idempotency key; never replace it to retry an unknown creation.' },
           child: { type: 'boolean', description: 'Optional: true makes the new session a child of this one, shown under it. It needs a title and gets the permission preset and the agent preset of this session; nothing else can be chosen. On an organization’s Host it never asks for approval: what would need one is refused.' },
-          task: { type: 'string', minLength: 1, maxLength: 8000, description: 'Optional: the first message of the new session, up to 8000 characters/24000 UTF-8 bytes. Write all it needs to know: it does not see this conversation. It counts as a message of this session. The receipt says task: sent, not-sent or unknown; sent is not an answer. The new session can answer with send_session_message.' },
+          task: { type: 'string', minLength: 1, maxLength: 8000, description: 'Optional: the first message of the new session, up to 8000 characters/24000 UTF-8 bytes. Write all it needs to know: it does not see this conversation. It counts as a message of this session. The receipt says task: sent, not-sent or unknown; sent means that it is in the inbox of the new session, not that it was read or answered. If the Host stops before the new session starts on it, it does not start by itself later; the next message there makes it read both. The new session can answer with send_session_message.' },
           title: {type:'string',description:'Optional session title, up to 4096 characters. With a group this is the leaf name; slashes are safely quoted.'},
           targetGroup: {type:'array',items:{type:'string'},description:'Optional exact group segments, max16 of up to256 characters each; [] explicitly means root. Use exact parsed segments from workspace_session_groups, not an invented path.'},
           inheritGroup: {type:'boolean',description:'Optional: true copies the calling session’s current user-title group. Use when asked for the same/own group; cannot combine true with targetGroup.'},
