@@ -108,6 +108,8 @@ export async function apply(ctx) {
     await engine.initialize()
     clock=ctx.schedule.registerTimedSource(ctx,engine.source)
     engine.configure({executors,clockRegistration:clock})
+    // Not awaited: opening a session must not hold up the start of the Host.
+    void engine.announce()
     for(const [operation,definition]of Object.entries(definitions)) {
       let properties=definition.properties,required=definition.required??[]
       if(operation==='create'){properties={spec:jsonSchema(native,schema.spec),operationId:opId};required=['spec','operationId']}

@@ -45,7 +45,12 @@ window.__ModuleLoader__.load({
       activeEdit: 'Recurrence state is changed with Pause / Resume after saving.', readError: 'Could not refresh authoritative state.',
       resolveFirst: 'Resolve or explicitly abandon the retained write first.', operation: 'Operation',
       retained: 'Receipt is retained while this plugin is mounted, including when this settings page is closed. Keep it open across reconnects; a full app reload loses this in-memory receipt.',
-      extended: 'Extended', associated: 'Associated extended tasks', manage: 'Manage owner’s tasks', dismiss: 'Close', paused: 'Paused', nativeUnknown: 'Native clock state is unavailable; the extended sidebar mark is hidden.',
+      extended: 'Extended', associated: 'Associated extended tasks', manage: 'Manage owner’s tasks', dismiss: 'Close', paused: 'Paused',
+      cut_continues: 'The previous run was interrupted, because the Host or the plugin stopped. It is not repeated; the task goes on at its next due time.',
+      cut_off: 'The previous run was interrupted, because the Host or the plugin stopped. It is not repeated; the task is off.',
+      cut_paused: 'Paused, because the Host or the plugin stopped during three runs in a row. Check the history before you resume the task.',
+      cut_older: 'Paused by an earlier version of the plugin, because the Host or the plugin stopped during a run. Check the history before you resume the task.',
+      nativeUnknown: 'Native clock state is unavailable; the extended sidebar mark is hidden.',
     };
     const ru = {
       title: 'Расширенные задачи', intro: 'Повторяющиеся инструкции в текущем рабочем пространстве. Здесь управляются расширенные задачи.',
@@ -86,7 +91,12 @@ window.__ModuleLoader__.load({
       activeEdit: 'Повторение меняется кнопками «Приостановить» / «Включить» после сохранения.', readError: 'Не удалось обновить актуальное состояние.',
       resolveFirst: 'Сначала проверьте сохранённую запись или явно откажитесь от проверки.', operation: 'Операция',
       retained: 'Запрос хранится в памяти, пока плагин подключён, в том числе после закрытия настроек. Сохраняйте страницу при переподключении; полная перезагрузка приложения теряет запрос.',
-      extended: 'Расширенные', associated: 'Связанные расширенные задачи', manage: 'Управлять задачами владельца', dismiss: 'Закрыть', paused: 'Приостановлена', nativeUnknown: 'Состояние штатных часов недоступно; расширенная отметка в дереве скрыта.',
+      extended: 'Расширенные', associated: 'Связанные расширенные задачи', manage: 'Управлять задачами владельца', dismiss: 'Закрыть', paused: 'Приостановлена',
+      cut_continues: 'Предыдущий запуск прерван: Host или плагин остановился. Он не повторяется; задание продолжится в следующий срок.',
+      cut_off: 'Предыдущий запуск прерван: Host или плагин остановился. Он не повторяется; задание выключено.',
+      cut_paused: 'Приостановлена: Host или плагин останавливался во время трёх запусков подряд. Перед включением проверьте историю.',
+      cut_older: 'Приостановлена прежней версией плагина: Host или плагин остановился во время запуска. Перед включением проверьте историю.',
+      nativeUnknown: 'Состояние штатных часов недоступно; расширенная отметка в дереве скрыта.',
     };
     // A Standard Schema string codec needs no schema library dependency.
     const stringSchema = { '~standard': { version: 1, vendor: NS, validate: value =>
@@ -324,11 +334,17 @@ window.__ModuleLoader__.load({
       return t('status') + ': ' + t(item.status) + ' · ' + t('model') + ': '
         + (item.model ? (item.provider ? item.provider + ' / ' : '') + item.model : t('existing')) + ' · ' + t('nextAt') + ': ' + next;
     }
+    /** The interruption in the reader's language; any other issue as the Host worded it. */
+    function issue(item, t) {
+      const cut = item.interruption, key = cut && 'cut_' + cut.kind;
+      if (!cut || !Object.hasOwn(en, key)) return item.lastIssue || null;
+      return t(key) + ' ' + cut.runId + ', ' + t('startedAt') + ': ' + new Date(cut.startedAt).toLocaleString();
+    }
     function AmbientTasks({ items, t, onOwner, locked }) {
       return E('div', null, ...items.map(item => E('div', { className: 'es-ambient-task', key: item.id },
         E('strong', null, item.title), E('small', null, taskSummary(item, t)),
         E('small', null, t('owner'), ': ', item.ownerSessionId),
-        item.lastIssue ? E('small', null, item.lastIssue) : null,
+        issue(item, t) ? E('small', null, issue(item, t)) : null,
         onOwner ? E('button', { type: 'button', disabled: locked, onClick: () => onOwner(item.ownerSessionId) }, t('manage')) : null)));
     }
     function ExtendedMark({ sessionId, ambient, locale, t: injectedT }) {
@@ -503,6 +519,7 @@ window.__ModuleLoader__.load({
       const jobCard = job => E('article', { className: 'es-card', key: job.id },
         E('h3', null, job.title), E('p', null, job.id, ' · ', t(job.active ? 'active' : 'inactive'), ' · ', t('revision'), ': ', String(job.revision)),
         E('p', null, t('nextAt'), ': ', timestamp(job.nextAt)), E('p', null, job.rrule),
+        issue(job, t) ? E('p', { role: 'note' }, issue(job, t)) : null,
         E('div', { className: 'es-row' },
           button('view', () => show(job, false), busy), button('edit', () => show(job, true), busy),
           button(job.active ? 'pause' : 'resume', () => mutate('edit', { id: job.id, expectedRevision: job.revision, patch: { active: !job.active } }), busy),

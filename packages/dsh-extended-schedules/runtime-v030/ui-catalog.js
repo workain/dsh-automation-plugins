@@ -1,3 +1,5 @@
+import {interruptionOf} from './interruptions.js'
+
 /** Owner-only UI summaries. No activation, writes, model calls or native-task impersonation. */
 export function uiCatalog({jobs,runs,authority},signal) {
   signal.throwIfAborted()
@@ -10,10 +12,11 @@ export function uiCatalog({jobs,runs,authority},signal) {
     const sessionIds=[job.ownerSessionId,job.report.sessionId,
       job.executor.kind==='existing'?job.executor.sessionId:job.executor.kind==='subagent'?job.executor.parentSessionId:undefined,
       job.reusedSessionId,latest?.executorSessionId].filter(id=>typeof id==='string')
+    const interruption=interruptionOf(runs,job)
     items.push({id:job.id,title:job.title,ownerSessionId:job.ownerSessionId,sessionIds:[...new Set(sessionIds)],
       active:job.active,nextAt:job.nextAt,revision:job.revision,executorKind:job.executor.kind,
       provider:job.executor.provider??null,model:job.executor.model??null,
-      status:job.activeRunId?'running':job.active?'active':'paused',lastIssue:job.lastIssue??null})
+      status:job.activeRunId?'running':job.active?'active':'paused',lastIssue:job.lastIssue??null,...(interruption?{interruption}:{})})
   }
   signal.throwIfAborted()
   return {items}

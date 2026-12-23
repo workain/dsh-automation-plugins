@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { failure, validId } from './authority.js'
+import { afterCut, afterFinished, CUT, interruptionOf, isCut, latestRun, noticeText } from './interruptions.js'
 import { normalizeSpec } from './schema.js'
 import { RECORDED_PREFIX, unrecorded } from './setters.js'
 
@@ -17,7 +18,7 @@ function refuseEdit() {
 export function createEngine(ctx,deps) {
   const {jobs,runs,operations,schema,authority,timing,setters=unrecorded,now=()=>Date.now(),mint=prefix=>`${prefix}-${randomUUID()}`}=deps
   const live=new Map(), workerBindings=new Map()
-  let adapters, registration, closed=false, sealed=false, closePromise, poisoned=false, tail=Promise.resolve()
+  let adapters, registration, closed=false, sealed=false, closePromise, poisoned=false, unannounced=[], tail=Promise.resolve()
   const changed=()=>{registration?.changed();ctx.emit?.('schedule/changed')}
   const enqueue=fn=>{const p=tail.then(fn);tail=p.catch(()=>{});return p}
   const assertOpen=()=>{if(closed||poisoned)failure(closed?'plugin-unloaded':'storage-uncertain-reload-required')}
@@ -55,6 +56,11 @@ export function createEngine(ctx,deps) {
     if(old&&old.signature!==signature)failure('operation-id-reused-with-different-request')
     return {key,signature,old}
   }
+  /** A stored job as the caller reads it. The page words an interruption in the reader's language; the tools have `lastIssue`. */
+  function shown(job,a) {
+    const interruption=a.kind==='human'?interruptionOf(runs,job):undefined
+    return {...copy(job),...(interruption?{interruption}:{})}
+  }
   async function invoke(operation,args,inputActor) {
     assertOpen()
     if(!args||typeof args!=='object'||Array.isArray(args))failure('invalid-arguments')
@@ -67,11 +73,11 @@ export function createEngine(ctx,deps) {
       const offset=args.offset??0,limit=args.limit??50
       if(!Number.isSafeInteger(offset)||offset<0||!Number.isSafeInteger(limit)||limit<1||limit>100)failure('invalid-page')
       const rows=[...jobs.entries()].map(([,j])=>j).filter(j=>!j.deleted&&j.workspaceId===a.workspaceId&&j.workspaceCreatedAt===a.workspaceCreatedAt)
-      return {jobs:copy(rows.slice(offset,offset+limit)),total:rows.length,nextOffset:offset+limit<rows.length?offset+limit:null}
+      return {jobs:rows.slice(offset,offset+limit).map(j=>shown(j,a)),total:rows.length,nextOffset:offset+limit<rows.length?offset+limit:null}
     }
     if(operation==='view'||operation==='history') {
       const job=jobOf(args.id,a,operation==='history')
-      if(operation==='view')return {job:copy(job),...(job.activeRunId&&runs.get(job.activeRunId)?{activeRun:copy(runs.get(job.activeRunId))}:{})}
+      if(operation==='view')return {job:shown(job,a),...(job.activeRunId&&runs.get(job.activeRunId)?{activeRun:copy(runs.get(job.activeRunId))}:{})}
       const offset=args.offset??0,limit=args.limit??20
       if(!Number.isSafeInteger(offset)||offset<0||!Number.isSafeInteger(limit)||limit<1||limit>100)failure('invalid-page')
       const rows=[...runs.entries()].map(([,r])=>r).filter(r=>r.jobId===job.id).sort((x,y)=>y.startedAt-x.startedAt)
@@ -228,13 +234,15 @@ export function createEngine(ctx,deps) {
       const reasonKind=typeof outcome.reason==='object'?outcome.reason?.kind:outcome.reason
       const successful=!entry?.superseded&&['completed','end_turn','stop','success'].includes(reasonKind)
       const cancelled=['aborted','cancelled','discarded','disposed'].includes(reasonKind)
-      const status=entry?.superseded?'cancelled':terminal.has(run.status)?run.status:(successful?'completed':cancelled?'cancelled':'failed')
-      const reason=entry?.superseded?'Human input superseded this scheduled run.':typeof outcome.reason==='string'?outcome.reason:JSON.stringify(outcome.reason??{kind:'unknown'})
+      // Unloading aborts every run. One that a person or its deadline had ended before keeps that status.
+      const cut=closed&&!entry?.superseded&&!successful&&!terminal.has(run.status)
+      const status=entry?.superseded||cut?'cancelled':terminal.has(run.status)?run.status:(successful?'completed':cancelled?'cancelled':'failed')
+      const reason=cut?CUT.cancelled:isCut(run)?run.reason:entry?.superseded?'Human input superseded this scheduled run.':typeof outcome.reason==='string'?outcome.reason:JSON.stringify(outcome.reason??{kind:'unknown'})
       const output=entry?.superseded?'Scheduled result suppressed after human steering.':run.reportDraft??outcome.output
       const done=schema.run.parse({...run,status,finishedAt:now(),output:trim(output),reason:trim(reason,2048),...(outcome.usage?{usage:outcome.usage}:{})})
       await put(runs,id,done)
       if(job?.activeRunId===id) {
-        const next={...job,updatedAt:now()};delete next.activeRunId
+        const next={...cut?job:afterFinished(job),updatedAt:now()};delete next.activeRunId
         if(entry?.context?.cursorBySession&&successful)next.cursorBySession=copy(entry.context.cursorBySession)
         if(job.executor.kind==='new_once'&&done.executorSessionId)next.reusedSessionId=done.executorSessionId
         await put(jobs,job.id,next)
@@ -312,14 +320,71 @@ export function createEngine(ctx,deps) {
       return {progressed:count>0}
     })
   }}
+  /** Take up jobs whose run was cut off, by this version or an older one. The run is never repeated. */
   async function initialize() {
-    // Persisted admissions from another process are ambiguous. Pause, never replay.
-    for(const [,job]of jobs.entries())if(job.activeRunId) {
-      const run=runs.get(job.activeRunId)
-      if(run&&!run.finishedAt)await put(runs,run.id,{...run,status:'unknown',deadlineHandled:true,reason:'Host restarted with an unresolved admission; no automatic replay.'})
-      const paused={...job,active:false,updatedAt:now(),lastIssue:'Unresolved previous execution; review history before resuming.'};delete paused.activeRunId
-      await put(jobs,job.id,paused)
+    const time=now()
+    for(const [,job]of jobs.entries()) {
+      if(job.deleted)continue
+      let run=job.activeRunId?runs.get(job.activeRunId):latestRun(runs,job)
+      if(job.activeRunId&&run&&run.finishedAt===undefined&&!isCut(run)&&!['cancelled','timed_out'].includes(run.status)) {
+        run={...run,status:'unknown',deadlineHandled:true,reason:CUT.unknown}
+        await put(runs,run.id,run)
+      }
+      const cut=run&&isCut(run)&&run.reportState==='none'
+      if(!job.activeRunId&&!cut)continue
+      let next={...job,updatedAt:time};delete next.activeRunId
+      if(cut)next=afterCut(runs,next,run)
+      // A due time that passed while the Host was off is not made up for.
+      if(next.active&&next.nextAt<=time) {
+        try{next.nextAt=timing.advance(next,time).nextAt;next.active=next.nextAt!==null}
+        catch(error){next.active=false;next.lastIssue=trim(error.message,512)}
+      }
+      if(cut&&!next.active&&job.active&&next.nextAt===null)next=afterCut(runs,next,run)
+      await put(jobs,job.id,next)
+      if(cut)unannounced.push({jobId:job.id,runId:run.id})
     }
+  }
+  /** Tell the sessions once about each job in `initialize`. What this Host does not get to is left for its next start. */
+  async function announce() {
+    for(const {jobId,runId}of unannounced.splice(0)) {
+      if(closed||poisoned)return
+      try{await announceOne(jobId,runId)}
+      catch(error){ctx.logger.warn(`extended schedules: the notice about interrupted run ${runId} was not sent: ${trim(error.message,512)}`)}
+    }
+  }
+  async function announceOne(jobId,runId) {
+    const setState=(from,to,more)=>enqueue(async()=>{const run=runs.get(runId)
+      if(closed||sealed||run?.reportState!==from)return false
+      await put(runs,runId,{...run,reportState:to,...more});return true})
+    const first=jobs.get(jobId),reported=first.actions.includes('report')?first.report.sessionId:undefined
+    // The owner session is asked if the report session is gone. If both are, nobody is told, now or later.
+    for(const target of new Set([reported,first.ownerSessionId].filter(Boolean))) {
+      let claimed=false
+      try {
+        await authority.scope(first,target)
+        const {agent,error}=await ctx.sessionController.resolveAgent(target)
+        if(!agent||error)failure('report-recipient-unavailable')
+        await authority.scope(first,target)
+        const job=jobs.get(jobId),kind=interruptionOf(runs,job)?.kind
+        if(closed)return
+        // Somebody has dealt with the job in the meantime.
+        if(job.deleted||!kind){await setState('none','suppressed');return}
+        const message=deps.createUserMessage({content:[{type:'text',text:noticeText(job,runs.get(runId),kind,target===job.ownerSessionId)}],
+          source:{kind:'extended-schedule-notice',form:'notice',summary:'Scheduled run interrupted / Запуск по расписанию прерван'}})
+        claimed=await setState('none','reserved',{reportMessageId:message.id})
+        if(!claimed)return
+        if(ctx.agents.get(target)!==agent||!authority.workspace(job.ownerSessionId,job).sessionIds.includes(target)||ctx.workspaceRegistry.archivedSessionIds.includes(target))failure('report-admission-changed')
+        const delivered=deps.freezeMessage?deps.freezeMessage(message):message
+        if(job.report.wake)agent.followup(delivered);else agent.inject(delivered)
+        await setState('reserved',await ctx.sessions.flush(agent.session)?'delivered':'unknown')
+        return
+      } catch(error) {
+        if(closed||poisoned)return
+        if(claimed){await setState('reserved','unknown');throw error}
+      }
+    }
+    await setState('none','suppressed')
+    ctx.logger.warn(`extended schedules: no session could be told that run ${runId} was interrupted`)
   }
   function supersede(id) {
     const entry=live.get(id);if(!entry)return
@@ -338,7 +403,7 @@ export function createEngine(ctx,deps) {
       return fn({...selected,save:async patch=>{const current=runs.get(selected.run.id);await put(runs,current.id,schema.run.parse({...current,...patch}));changed()}})
     })
   }
-  return {invoke,source,initialize,recordUpdate,workerBindings,checkRun,supersede,forWorker,withWorker,
+  return {invoke,source,initialize,announce,recordUpdate,workerBindings,checkRun,supersede,forWorker,withWorker,
     configure({executors,clockRegistration}){adapters=executors;registration=clockRegistration},
     async close(){
       if(closePromise)return closePromise
@@ -349,10 +414,10 @@ export function createEngine(ctx,deps) {
         await Promise.allSettled(admitted.filter((entry,index)=>cancellations[index].status==='fulfilled'&&['removed-pending','cancelled-owned','already-settled'].includes(cancellations[index].value?.disposition)).map(entry=>entry.execution))
         const cleanup=await Promise.allSettled([adapters?.close()]);await tail
         if(!poisoned)await enqueue(async()=>{
+          // The job keeps its run id, so that the next start takes it up like after a crash.
           for(const [,job]of jobs.entries())if(job.activeRunId) {
             const run=runs.get(job.activeRunId)
-            if(run&&run.finishedAt===undefined)await put(runs,run.id,{...run,status:'unknown',deadlineHandled:true,reason:'Plugin unloaded before exact execution settlement; no automatic replay.'})
-            await put(jobs,job.id,{...job,active:false,updatedAt:now(),lastIssue:'Unresolved execution at unload; inspect history before resuming.'})
+            if(run&&run.finishedAt===undefined&&!terminal.has(run.status))await put(runs,run.id,{...run,status:'unknown',deadlineHandled:true,reason:CUT.unknown})
           }
         })
         sealed=true
