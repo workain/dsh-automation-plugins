@@ -50,7 +50,7 @@ test('real DSH domain contract and JSON backend accept the production spec', asy
 })
 
 test('production apply registers four tools and prompt, and disposes both real domains', async () => {
-  const f = await fixture(), registered = new Map(), cleanups = [], sections = new Map(), units = [], events = []
+  const f = await fixture(), registered = new Map(), cleanups = [], sections = new Map(), units = [], events = new Set()
   const ctx = {
     root: { get: () => undefined }, get: () => undefined, inject() {}, logger: { info() {}, warn() {} },
     profileContext: { home: f.root }, storageDomain: f.facility,
@@ -64,7 +64,7 @@ test('production apply registers four tools and prompt, and disposes both real d
       }
       assert.equal(definition.key, 'workspaceSessionMessengerTurn')
       // When the state below changes, this must go up. Otherwise dsh goes on with the state that an older version stored.
-      assert.equal(definition.stateVersion, 6)
+      assert.equal(definition.stateVersion, 8)
       assert.deepEqual(definition.stateSchema.parse(definition.init()), { active: false, turn: null, relays: [], authors: [], started: [], calls: [], overflow: false,
         session: { id: null, inherited: 0 }, work: [], queue: { 'next-turn': [], 'next-step': [] }, taken: [], removed: [], untraced: null, fired: [], kept: [], owner: { writer: null, local: false, webhook: null, via: null } })
       return { stateOf() { throw Error('not exercised') }, async dispose() { units.splice(units.indexOf(definition.key), 1) } }
@@ -78,21 +78,22 @@ test('production apply registers four tools and prompt, and disposes both real d
       getSectionOrder: name => { assert.equal(name, 'TOOL_SESSION_QUERY'); return 2300 },
       section(definition) { sections.set(definition.name, definition); return () => sections.delete(definition.name) },
     },
-    on(event, listener) { events.push(event); assert.equal(typeof listener, 'function'); return () => {} },
+    on(event, listener) { assert.equal(typeof listener, 'function'); events.add(event); return () => events.delete(event) },
     effect(fn) { cleanups.push(fn()) },
   }
   try {
     await plugin.apply(ctx)
     assert.deepEqual(units, ['workspaceSessionMessengerTurn', 'workainSession/origin'])
-    assert.deepEqual(events, ['agent/created', 'workspace/session-activity'])
     assert.deepEqual([...registered.keys()].sort(), ['archive_workspace_session', 'create_workspace_session', 'list_workspace_sessions', 'send_session_message'])
     assert.ok(sections.has('tool:workspace-session-messenger'))
+    assert.deepEqual([...events].sort(), ['agent/created', 'agent/pre-step', 'workspace/session-activity'])
     const sender = registered.get('send_session_message')
     assert.deepEqual(sender.parameters.required, ['sessionId', 'message', 'operationId'])
     assert.deepEqual(sender.parameters.properties.replyTo.type, ['string', 'null'])
     assert.ok(sender.finalizeContent({}, { isError: true, error: { info: { code: 'ABORTED' } } })[0].text.includes('unknown'))
     for (const dispose of cleanups.splice(0).reverse()) await dispose()
     assert.equal(registered.size, 0); assert.equal(sections.size, 0); assert.deepEqual(units, [])
+    assert.deepEqual([...events], ['agent/created'], 'the plugin’s own context removes this one')
     assert.equal(f.facility.get(plugin.domainSpec.name), undefined)
     assert.equal(f.facility.get(plugin.lifecycleDomainSpec.name), undefined)
   } finally { for (const dispose of cleanups.reverse()) await dispose(); await f.close() }

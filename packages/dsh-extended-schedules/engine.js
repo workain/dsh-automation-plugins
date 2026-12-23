@@ -1,15 +1,21 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { failure, validId } from './authority.js'
 import { normalizeSpec } from './schema.js'
+import { RECORDED_PREFIX, unrecorded } from './setters.js'
 
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex')
 const copy = value => structuredClone(value)
 const trim = (value,max=24000) => String(value ?? '').slice(0,max)
 const terminal = new Set(['completed','failed','cancelled','timed_out','unknown'])
 
+function refuseEdit() {
+  const error=new Error('Extended schedules: the change was not saved, because it cannot be recorded who made it. Pausing the job still works, and a paused job can be deleted.')
+  error.code='setters-unavailable';throw error
+}
+
 /** Durable admission and shared-clock source. Model execution never holds this store FIFO. */
 export function createEngine(ctx,deps) {
-  const {jobs,runs,operations,schema,authority,timing,now=()=>Date.now(),mint=prefix=>`${prefix}-${randomUUID()}`}=deps
+  const {jobs,runs,operations,schema,authority,timing,setters=unrecorded,now=()=>Date.now(),mint=prefix=>`${prefix}-${randomUUID()}`}=deps
   const live=new Map(), workerBindings=new Map()
   let adapters, registration, closed=false, sealed=false, closePromise, poisoned=false, tail=Promise.resolve()
   const changed=()=>{registration?.changed();ctx.emit?.('schedule/changed')}
@@ -24,7 +30,7 @@ export function createEngine(ctx,deps) {
     return job
   }
   function assertEditor(job,a) {if(a.kind==='agent'&&a.ownerSessionId!==job.ownerSessionId)failure('job-owner-required-for-agent-control')}
-  async function validate(spec,a,id=mint('extended-job')) {
+  async function validate(spec,a,id=mint(RECORDED_PREFIX)) {
     const parsed=schema.spec.parse(normalizeSpec(spec))
     if(Buffer.byteLength(parsed.instruction)>24000)failure('instruction-too-large')
     const recurrence=timing.prepare(parsed.rrule,now())
@@ -54,6 +60,7 @@ export function createEngine(ctx,deps) {
     if(!args||typeof args!=='object'||Array.isArray(args))failure('invalid-arguments')
     const writes=['create','edit','run','cancel','delete']
     const mutating=writes.includes(operation)
+    const acting=mutating?setters.acting(inputActor??{}):undefined
     const a=await authority.actor(inputActor,mutating)
     assertOpen()
     if(operation==='list') {
@@ -106,6 +113,12 @@ export function createEngine(ctx,deps) {
       if(operation==='run'&&current.lastStartedAt!==undefined&&now()-current.lastStartedAt<60000)failure('run-minimum-interval')
       if(operation==='delete'&&(current.active||current.activeRunId))failure('pause-and-settle-before-delete')
       if(operation==='cancel'&&!current.activeRunId)failure('job-has-no-active-run')
+      let settleSetters
+      if(operation==='create')await setters.create(prepared,acting)
+      if(operation==='edit') {
+        settleSetters=await setters.edit(current,acting,Object.keys(args.patch).length===1&&args.patch.active===false)
+        if(!settleSetters)refuseEdit()
+      }
       const record={signature:receipt.signature,ownerSessionId:a.ownerSessionId,workspaceId:a.workspaceId,kind:operation,createdAt:now(),status:'reserved',
         result:{id:prepared?.id??current?.id,...(prepared?{revision:prepared.revision}:{})}}
       await put(operations,receipt.key,record)
@@ -114,9 +127,10 @@ export function createEngine(ctx,deps) {
         a.signal.throwIfAborted();authority.workspace(a.ownerSessionId,{workspaceId:a.workspaceId,workspaceCreatedAt:a.workspaceCreatedAt})
         if(operation==='create'||operation==='edit') {
           await put(jobs,prepared.id,schema.job.parse(prepared))
+          await settleSetters?.(prepared.revision)
           result={id:prepared.id,revision:prepared.revision,note:prepared.active?'Schedule enabled.':'Saved inactive; no scheduled execution enabled.'}
         } else if(operation==='run') {
-          const run=await reserve(current,'manual',now())
+          const run=await reserve(current,'manual',now(),acting)
           result={id:current.id,runId:run.id,revision:current.revision,note:'Execution admitted; completion is recorded separately. Recurrence was not enabled.'}
         } else if(operation==='cancel') {
           const run=runs.get(current.activeRunId)
@@ -125,6 +139,7 @@ export function createEngine(ctx,deps) {
           result={id:current.id,runId:run.id,disposition:'requested',note:'Cancellation requested only for this run. Shared running session work is never blanket-cancelled; inspect run history for the disposition.'}
         } else {
           await put(jobs,current.id,{...current,deleted:true,active:false,revision:current.revision+1,updatedAt:now()})
+          await setters.forget(current.id)
           result={id:current.id,revision:current.revision+1,note:'Task removed from the active catalog; run history and idempotency receipts retained.'}
         }
         const complete={...record,status:'completed',result}
@@ -136,7 +151,7 @@ export function createEngine(ctx,deps) {
       }
     })
   }
-  async function reserve(job,trigger,occurrenceAt) {
+  async function reserve(job,trigger,occurrenceAt,runBy) {
     const finished=[...runs.entries()].filter(([,r])=>r.jobId===job.id&&r.finishedAt!==undefined&&r.status!=='unknown'&&terminal.has(r.status)).sort((a,b)=>b[1].startedAt-a[1].startedAt)
     for(const [oldId]of finished.slice(199))try{await runs.delete(oldId)}catch{poisoned=true;failure('history-storage-uncertain')}
     if(runs.size>=50000)failure('history-capacity-reached')
@@ -152,7 +167,7 @@ export function createEngine(ctx,deps) {
     // A crash between writes leaves a fenced job, never a replayable occurrence.
     await put(jobs,job.id,next)
     await put(runs,id,schema.run.parse(run))
-    const controller=new AbortController(),entry={controller,handle:undefined,job:copy(job),context:undefined}
+    const controller=new AbortController(),entry={controller,handle:undefined,job:copy(job),context:undefined,attribution:setters.attribution(job,runBy)}
     live.set(id,entry)
     entry.execution=Promise.resolve().then(()=>executeRun(id))
     void entry.execution.catch(error=>ctx.logger.warn(`extended schedule execution failed: ${trim(error.message,512)}`))
@@ -181,7 +196,7 @@ export function createEngine(ctx,deps) {
       const context=await adapters.collectContext(job,entry.controller.signal)
       checkRun(id);entry.context=context
       await enqueue(async()=>{const run=runs.get(id);await put(runs,id,schema.run.parse({...run,context,status:'starting'}))})
-      const handle=await adapters.start(job,runs.get(id),context,entry.controller.signal)
+      const handle=await adapters.start(job,runs.get(id),context,entry.controller.signal,entry.attribution)
       entry.handle=handle
       await recordUpdate(id,{executorSessionId:handle.sessionId,...(handle.messageId?{messageId:handle.messageId}:{})})
       if(entry.controller.signal.aborted)await handle.cancel()

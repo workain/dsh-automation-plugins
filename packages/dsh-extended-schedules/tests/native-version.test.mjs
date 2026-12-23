@@ -38,8 +38,10 @@ test('clock loader accepts a workain-versioned rc.5 install and still fingerprin
   for (const version of ['0.2.2-rc.6', '0.2.2-rc.5-other.1']) withVersion(version, overlay => assert.throws(() => clockModuleSource(overlay), /Unsupported native schedule version/, version));
 });
 
-test('shipped runtime-v030 clock loader is the tested copy', () => {
-  for (const file of ['build-clock.mjs', 'clock-loader.js']) {
+test('every shipped runtime-v030 module is the tested copy', () => {
+  const files = readdirSync(new URL('runtime-v030/', here)).filter(name => /\.m?js$/.test(name));
+  for (const file of ['build-clock.mjs', 'clock-loader.js', 'engine.js', 'executors.js', 'index.js', 'setters.js']) assert.ok(files.includes(file), file);
+  for (const file of files) {
     assert.equal(readFileSync(new URL('runtime-v030/' + file, here), 'utf8'), readFileSync(new URL(file, here), 'utf8'), file);
   }
 });

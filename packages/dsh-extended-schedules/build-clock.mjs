@@ -5,12 +5,20 @@ export const NATIVE_VERSION = '0.2.2-rc.5';
 // The artifact fingerprints below, not the version string, decide compatibility.
 export const isNativeVersion = version => version === NATIVE_VERSION || /^0\.2\.2-rc\.5-workain\.(?:0|[1-9]\d*)$/.test(version);
 export const NATIVE_HASH = 'f06a57f6fd5d7b0d2666b4d1b1a27d96aa3035a66de40ad2fc9cef3eba580040';
+// The closed list of compiled schedule files this transform was tested with, never a pattern: the first for core
+// builds up to 52, the second for build 53, where a timer records who set it (harness-control#2878).
+export const NATIVE_HASHES = [NATIVE_HASH, 'c4a8ef73d5101b893fc2e7e2f48b8b92c310730313328a2fe8257ba75405e2fb'];
+// The generated Remote face of the same two builds. It changes with each of them, because it holds source line numbers.
+export const NATIVE_FACE_HASHES = [
+  '2ae54ae911cf1e454873f15c95c7e4162f21588703acdc6c7275847e5667f831',
+  '64af0dbf9c8e3b86827431ba328f89caef0970f2a944db1b71db7e3d77331263',
+];
 export const sha256 = value => createHash('sha256').update(value).digest('hex');
 export const snapshot = () => readFileSync(new URL('./clock-source.js', import.meta.url), 'utf8');
 
 // Each replacement is unique and anchored to the fingerprinted compiled input.
 export function buildClock(input = snapshot(), { test = false } = {}) {
-  if (sha256(input) !== NATIVE_HASH) throw new Error('Unsupported native schedule artifact');
+  if (!NATIVE_HASHES.includes(sha256(input))) throw new Error('Unsupported native schedule artifact');
   let code = input;
   const replace = (before, after) => {
     if (code.split(before).length !== 2) throw new Error(`Ambiguous clock transform: ${before.slice(0, 80)}`);

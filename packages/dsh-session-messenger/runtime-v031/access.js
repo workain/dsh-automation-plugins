@@ -1,6 +1,6 @@
-import { actorsOf, Refusal, vet } from './acting.js'
+import { actorsOf, listOnly, Refusal, vet } from './acting.js'
 import { noPersonPolicy } from './policy-file.js'
-import { hadOneTask, MAX_STEPS, origins, turnAt } from './turn-state.js'
+import { causes, hadOneTask, MAX_STEPS, origins, turnAt } from './turn-state.js'
 
 const session = id => ({ kind: 'session', id })
 /**
@@ -30,10 +30,11 @@ const OPERATION = { list: 'read', send: 'send', create: 'create', archive: 'arch
  * @param policies one reader of the current policy per type of Host.
  * @param readTurnState reads the turn state of a session.
  * @param receivedBy reads the ledger rows of the messages a session received, by message id.
+ * @param recordsSetters whether this dsh records who sets a timer.
  * @param originOf reads the ledger row of the call that created a session.
  * @param recorded whether a session has an origin record of its own (children.js).
  */
-export function createAccess(ctx, { hostType, policies, readTurnState, receivedBy, originOf, recorded = () => false, now = Date.now }) {
+export function createAccess(ctx, { hostType, policies, readTurnState, receivedBy, originOf, recorded = () => false, recordsSetters = () => false, now = Date.now }) {
   /** One decision. An empty list of resources would be allowed by `decide()`, so it is refused here. */
   function decide(principal, { action, resources, args }) {
     if (resources.length === 0) throw new Refusal('resource-invalid')
@@ -79,8 +80,7 @@ export function createAccess(ctx, { hostType, policies, readTurnState, receivedB
         if (!seen.has(key)) { seen.add(key); next.push({ id, log, node }) }
       }
       for (const { id, log, node } of level) {
-        for (const { cause } of node.authors) {
-          if (!cause) continue
+        for (const cause of node.authors.flatMap(causes)) {
           const found = await look(causeKey(cause), cause.sessionId, signal, (session) => {
             // A subagent's turn does not say for whom it works.
             const at = session.header.origin === 'subagent' ? undefined : turnAt(session, cause.turn)
@@ -108,7 +108,7 @@ export function createAccess(ctx, { hostType, policies, readTurnState, receivedB
     // Through ctx.get each time: a kept reference would go on answering after the plugin was reloaded.
     const identity = ctx.get('workainIdentity')
     const state = readTurnState(agent.session)
-    const turn = actorsOf(state && { ...state, recorded: recorded(agent.session) }, { sessionId: agent.id, host, policy, identity, now: now(),
+    const turn = actorsOf(state && { ...state, recorded: recorded(agent.session) }, { sessionId: agent.id, host, policy, identity, now: now(), recordsSetters: recordsSetters(),
       rowsOf: receivedBy, originOf, causeOf: cause => lookups.get(causeKey(cause))?.value,
       oneTask: (child, at) => lookups.has(childKey(child, at)) ? lookups.get(childKey(child, at)).value ?? null : undefined })
     const vetted = actor => about(actor, () => vet(actor, { policy, identity, now: now() }))
@@ -126,7 +126,7 @@ export function createAccess(ctx, { hostType, policies, readTurnState, receivedB
     // act in the owner's name. The same holds for the turns that this one starts.
     if (acting.why.length > 0 && !acting.person && tool !== 'list') {
       for (const reason of acting.why) seldom('warn', `session ${agent.id} may only list sessions: ${reason}`)
-      throw new Refusal('message-without-record')
+      throw new Refusal(listOnly(acting.why))
     }
     for (const { principal, record } of acting.people) about(record, () => {
       const reason = decide(principal, REQUESTS[tool](target, acting.policy))

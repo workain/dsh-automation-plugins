@@ -13,7 +13,13 @@ const LISTED = { member: 'tenant-member', admin: 'tenant-admin' }
 /** Why a turn may only list sessions. The log says it with these words, so that somebody can count them. */
 const WHY = { row: 'message without a ledger row', kind: 'message of an unlisted kind', task: 'subagent with a second task', start: 'starting turn not found',
   cause: 'via without a usable cause', context: 'context only',
+  answer: 'answer from an unknown person or without the asking turn', fork: 'fork where nobody wrote',
   old: 'row without the people behind it', limit: 'subagent message beyond a queue limit' }
+/** The same for a timer. These are the codes that the tools answer with, too. */
+const TIMER = { old: 'timer-from-older-build', lost: 'timer-people-not-found', host: 'timer-host-too-old', plugin: 'timer-plugin-too-old', nobody: 'timer-set-by-no-person' }
+const TIMER_CODES = new Set(Object.values(TIMER))
+/** The code for a turn that may only list sessions. */
+export const listOnly = why => why.find(reason => TIMER_CODES.has(reason)) ?? 'message-without-record'
 const DAY = 24 * 60 * 60 * 1000
 
 /** Something this check needs from another log is not read yet, because it arrived meanwhile. Not a missing turn. */
@@ -29,8 +35,8 @@ class TooFar extends Error {}
 /**
  * Find everyone the active turn acts for, and which root turns it belongs to.
  * @param state the turn state of the session `sessionId`.
- * @param facts `host`, `policy`, `identity`, `now`; `rowsOf(sessionId)` reads the ledger rows of the messages a session
- *   received, by message id; `originOf(sessionId)` reads the row of the call that created a session;
+ * @param facts `host`, `policy`, `identity`, `now`; `recordsSetters` whether this dsh records who sets a timer;
+ *   `rowsOf(sessionId)` reads the ledger rows of the messages a session received, by message id; `originOf(sessionId)` reads the row of the call that created a session;
  *   `causeOf(cause)` answers the turn state of another turn, `oneTask(child, at)` whether a subagent had one task only,
  *   `null` if that cannot be found. Both answer `undefined` when nobody has looked yet.
  * @returns `actors`, the people `behind` a queued message or a row, who must still be allowed to act too, the `sources` the policy
@@ -39,7 +45,7 @@ class TooFar extends Error {}
  *   and what the log `shows`.
  * @throws {Refusal} when one of the people cannot be determined: all must be known.
  */
-export function actorsOf(state, { sessionId, host, policy, identity, now, rowsOf, originOf, causeOf, oneTask }) {
+export function actorsOf(state, { sessionId, host, policy, identity, now, recordsSetters, rowsOf, originOf, causeOf, oneTask }) {
   if (!state?.active) refuse('no-active-turn')
   const single = host === 'single-owner'
   const busy = new Set(), done = new Map()
@@ -101,6 +107,8 @@ export function actorsOf(state, { sessionId, host, policy, identity, now, rowsOf
       if (creator?.actors) { checkRow(creator); return capped(creator.actors) }
       // An agent created this session and nobody knows any more for whom. No later message without a person changes that.
       if (log.recorded) nobody()
+      // A fork copies the history, but not the row that says who is behind its source.
+      if (log.session.inherited > 0) why.add(WHY.fork)
       if (webhook !== null) return capped(behindWebhook(webhook))
       return via ? capped([via]) : nobody()
     }
@@ -127,6 +135,32 @@ export function actorsOf(state, { sessionId, host, policy, identity, now, rowsOf
         if (error instanceof Refusal && !error.unread) return undefined
         throw error
       }
+    }
+    /** Everyone behind that turn must still be allowed to act. `false` if they cannot be found. */
+    const checkTurn = (ref) => {
+      // It adds nobody to itself.
+      if (ref !== null && ref.sessionId === id && ref.turn === node.turn) return true
+      const before = causing(ref)
+      if (before) { pass(before); check(before.actors) }
+      return before !== undefined
+    }
+    /** The people who set a timer. The owner stands in for them, so this only takes rights away. */
+    const checkSetters = ({ setBy, unknown }) => {
+      if (single) return
+      if (unknown === 'unrecorded') why.add(recordsSetters ? TIMER.old : TIMER.host)
+      else if (unknown === 'old-plugin') why.add(TIMER.plugin)
+      else if (unknown !== null) why.add(unknown === 'older-build' ? TIMER.old : TIMER.lost)
+      else if (setBy.length === 0) why.add(TIMER.nobody)
+      for (const setter of setBy) {
+        if (setter.person) check([setter.person])
+        else if (!checkTurn(setter)) why.add(TIMER.lost)
+      }
+    }
+    /** Going on is a fresh decision of the person who answers, so only they are checked. Without one, the people behind the question count. */
+    const checkAnswer = ({ signed, person, askedIn }) => {
+      if (single) return
+      if (person) check([person])
+      else if (signed || !checkTurn(askedIn)) why.add(WHY.answer)
     }
     /** The turn that started a job or a subagent. */
     const starting = ({ by, turn, child, at }) => {
@@ -186,8 +220,8 @@ export function actorsOf(state, { sessionId, host, policy, identity, now, rowsOf
           if (single) person = true
           else from('other')
           break
-        case 'reply': break
-        default: add(owner()); from(author.source)
+        case 'reply': checkAnswer(author); break
+        default: add(owner()); checkSetters(author); from(author.source)
       }
     }
     const rows = node.relays.length > 0 ? rowsOf(id) : undefined
@@ -245,7 +279,8 @@ export function vet(actor, { policy, identity, now }) {
   if (policy.members && listed === undefined) refuse(verified === undefined ? 'no-identity' : 'person-not-a-member')
   // The person behind a webhook has no recorded role and needs the list.
   if (actor.roles === null && listed === undefined) nobody()
-  const recorded = actor.roles === null ? [] : [actor.roles.reduce((best, role) => (RANK[role] ?? 0) > (RANK[best] ?? 0) ? role : best, undefined)]
+  // The one who set a timer comes without a recorded role, and that is no reason to refuse.
+  const recorded = !actor.roles ? [] : [actor.roles.reduce((best, role) => (RANK[role] ?? 0) > (RANK[best] ?? 0) ? role : best, undefined)]
   const roles = [...currentRoles(listed, verified), ...recorded, ...(actor.cap ? ['tenant-member'] : [])]
   // Someone without a role that these tools know gets nothing, reads included.
   if (roles.some(role => !Object.hasOwn(RANK, role ?? ''))) refuse('person-without-role')

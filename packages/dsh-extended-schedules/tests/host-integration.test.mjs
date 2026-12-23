@@ -57,7 +57,10 @@ async function fixture(t, { failClock = false, clockGate } = {}) {
   ctx.provide('profileContext', { installAnchor });
   ctx.provide('workspaceRegistry', { list: () => [workspace], archivedSessionIds: ['archived'] });
   ctx.provide('remoteAccess', { allows: () => true });
-  ctx.provide('agents', { get: id => agents.get(id), create: () => { calls.create++; forbidden(); }, resume: () => { calls.resume++; forbidden(); } });
+  ctx.provide('agents', { currentInitiator: () => undefined, turnBoundaryOf: session => {
+    const last = session.snapshotEvents().findLast(event => event.type === 'turn/start' || event.type === 'turn/end');
+    return { openTurnStartSeq: last?.type === 'turn/start' ? last.seq : null, lastTurn: last?.data.turn ?? 0 };
+  }, get: id => agents.get(id), create: () => { calls.create++; forbidden(); }, resume: () => { calls.resume++; forbidden(); } });
   ctx.provide('sessions', { flush: async () => {} });
   ctx.provide('sessionQuery', { filterSessions: async filters => {
     const ids = filters.find(f => f.kind === 'id').values;
@@ -221,6 +224,15 @@ test('model discovery uses the complete registered catalog without changing nati
   assert.equal(f.calls.resolve+f.calls.create+f.calls.resume+f.calls.activate+f.calls.followup,0);
 });
 
+test('a job that the owner set in the UI names nobody', async t => {
+  const f = await fixture(t); await f.install();
+  const created = JSON.parse(await f.remote(JSON.stringify({ operation: 'create', ownerSessionId: 'owner', args: { spec: spec(), operationId: 'create-ui' } })));
+  await f.remote(JSON.stringify({ operation: 'run', ownerSessionId: 'owner', args: { id: created.id, expectedRevision: 1, operationId: 'run-ui' } }));
+  const { message } = await within(f.delivered.promise, 'Scheduled mock delivery was not reached');
+  assert.deepEqual(message.source.setBy, []);
+  assert.equal('settersUnknown' in message.source, false);
+});
+
 test('manual admission binds exact existing worker; helper activation and settlement release scope', async t => {
   const f = await fixture(t); await f.install(); turn(f);
   const created = await f.tool('create', { spec: spec(), operationId: 'create-worker' });
@@ -230,6 +242,9 @@ test('manual admission binds exact existing worker; helper activation and settle
   const { agent, message } = delivery;
   assert.equal(message.source.kind, 'extended-schedule');
   assert.equal(message.source.runId, admitted.runId);
+  // The turn that created the job also asked for this run, so it appears once.
+  assert.deepEqual(message.source.setBy, [{ sessionId: 'owner', turn: 1 }]);
+  assert.equal('settersUnknown' in message.source, false);
   const before = await agent.ctx.tools.resolve({ agent, signal: signal() });
   assert.equal(before.view(agent).has('extended_schedule_read_context'), false); before.dispose();
   agent.ctx.emit('agent/inbox/claimed', { agent, message, turn: 7 });

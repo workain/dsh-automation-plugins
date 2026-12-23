@@ -36,10 +36,13 @@ test('a message or a retry of an admin and of a member', async (t) => {
   assert.equal(actedFor(h), undefined, 'a person wrote, so nothing is logged as unattended')
 })
 
-test('turns that dsh records nobody for act for the session\'s owner', async (t) => {
+// Set by the admin, so that the turns before it do not matter.
+const TIMER = { kind: 'schedule', setBy: [{ principal: admin }] }
+
+test('turns in which nobody writes act for the session\'s owner', async (t) => {
   const h = await ready(t)
   const cases = [[{ kind: 'schedule' }, 'schedule'], [{ kind: 'extended-schedule', scheduleId: 's' }, 'schedule'], [{ kind: 'goal' }, 'goal'],
-    [{ kind: 'user' }, 'other'], [{ kind: 'user-question-reply', callId: 'c' }, 'other']]
+    [{ kind: 'user' }, 'other'], [{ kind: 'user-question-reply', callId: 'c', principal: member }, 'other']]
   for (const [source] of cases) { h.turn(h.a, source); assert.deepEqual(await outcomes(h, h.a, h.b), NOBODY, source.kind) }
   h.turn(h.a, byPerson(admin)); h.turn(h.a, byPerson(member))
   for (const [source, name] of cases) {
@@ -143,9 +146,9 @@ test('the exact message regulation-request queues, with the marker, is a turn wi
     assert.deepEqual(await outcomes(h, h.a, h.b), all('no-person-policy'))
   }
   h.policy(LISTED)
-  h.turn(h.a, { kind: 'schedule' }); assert.equal((await h.call(h.a, 'create')).status, 'completed')
+  h.turn(h.a, TIMER); assert.equal((await h.call(h.a, 'create')).status, 'completed')
   assert.deepEqual(actedFor(h), [`person ${ADMIN}`, 'schedule'], 'nobody else wrote, so this person stands in')
-  h.turn(h.a, byPerson(member)); h.turn(h.a, queued('agent')); h.turn(h.a, { kind: 'schedule' })
+  h.turn(h.a, byPerson(member)); h.turn(h.a, queued('agent')); h.turn(h.a, TIMER)
   await h.call(h.a, 'create'); assert.deepEqual(actedFor(h), [`person ${MEMBER}`, 'schedule'], 'it does not take the session over')
 })
 
@@ -164,7 +167,7 @@ test('a fork inherits the last writer', async (t) => {
   h.a.session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
   const fork = h.session('fork', h.own, h.a.session)
   h.turns.set('fork', 0)
-  fork.session.append('turn/start', { turn: 2 }); h.message(fork, { kind: 'schedule' })
+  fork.session.append('turn/start', { turn: 2 }); h.message(fork, TIMER)
   assert.equal((await h.call(fork, 'create')).status, 'completed')
   assert.deepEqual(actedFor(h), [`person ${MEMBER}`, 'schedule'])
 })
@@ -286,7 +289,7 @@ test('a `via` message of a Telegram sender names them, and later schedules still
   const h = await ready(t)
   h.turn(h.a, byPerson(member))
   h.turn(h.a, queued('66')); assert.deepEqual(await outcomes(h, h.a, h.b), NOBODY)
-  h.turn(h.a, { kind: 'schedule' }); assert.deepEqual(await outcomes(h, h.a, h.b), all('ok'))
+  h.turn(h.a, TIMER); assert.deepEqual(await outcomes(h, h.a, h.b), all('ok'))
   const single = await ready(t, { tenancy: false, config: { ownerTelegramIds: ['55'] } })
   for (const [id, expected] of [['55', READ_ONLY], ['66', NOBODY]]) {
     single.turn(single.a, { kind: 'user' })

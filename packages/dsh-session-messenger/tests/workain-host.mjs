@@ -182,13 +182,18 @@ export async function startHost(t, { tenancy = true, settle = true, maxDepth, en
     },
     table: name => facility.get(name === 'receipts' ? 'workspace_session_messenger' : 'workspace_session_lifecycle').table(name),
     turns: new Map(),
+    /** The agent turn that a test's timer was set in, unless the test says something else about it: the one before, or the last one elsewhere. */
+    lastTurn: undefined,
     /** Open a turn that these message sources started. */
     turn(agent, ...sources) {
       const turn = (host.turns.get(agent.id) ?? 0) + 1
       if (turn > 1) agent.session.append('turn/end', { turn: turn - 1, reason: { kind: 'completed' } })
       host.turns.set(agent.id, turn)
       agent.session.append('turn/start', { turn })
-      return sources.map(source => host.message(agent, source))
+      const before = turn > 1 ? { sessionId: agent.id, turn: turn - 1 } : host.lastTurn
+      host.lastTurn = { sessionId: agent.id, turn }
+      return sources.map(source => host.message(agent, !source.id && ['schedule', 'extended-schedule', 'goal'].includes(source.kind) && !('setBy' in source) && before
+        ? { ...source, setBy: [before] } : source))
     },
     message(agent, source) {
       const message = source.id ? source : createUserMessage({ content: [{ type: 'text', text: 'text' }], source })

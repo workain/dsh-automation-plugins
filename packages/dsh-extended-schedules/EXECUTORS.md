@@ -13,7 +13,7 @@ await preflight(job, signal) // validates; no scheduled input delivered
 await collectContext(job, signal)
 // { text, watermarks: { [id]: { throughSeq, lastUserSeq, lastAssistantSeq, createdAt } },
 //   cursorBySession: { [id]: seq } }
-await start(job, reservedRun, capturedContext, signal)
+await start(job, reservedRun, capturedContext, signal, attribution)
 // { sessionId, messageId?, completion: Promise<{ output, reason, usage?, diagnostic? }>,
 //   cancel: async () => ({ disposition }) }
 await close()
@@ -101,8 +101,9 @@ No unsupported child `setup` or `toolFilter` options are sent.
 ## Execution, updates and lifetime
 
 Existing roots enqueue a canonical identified message with source
-`{kind:'extended-schedule',scheduleId,runId,targetSessionId}`. No model selection
-is performed. Observers are installed before delivery and require the exact
+`{kind:'extended-schedule',scheduleId,runId,targetSessionId,setBy,settersUnknown?}`.
+`setBy` and `settersUnknown` come from `attribution` (see `setters.js`); without
+that argument the source says `record-lost`. No model selection is performed. Observers are installed before delivery and require the exact
 Agent, matching `agent/inbox/claimed` message ID and its turn's `turn/end` event.
 Native turn reasons are preserved verbatim as objects (`{kind:'completed'}`,
 `{kind:'error',error:...}`, `{kind:'aborted',reason:...}`, etc.), including all
@@ -130,7 +131,7 @@ effort without a fallback. Host pre-step gates must also cover registration or
 policy changes after preflight; native preflight does not pin later adapters.
 
 Native child initial input **hardcodes source `{kind:'user'}`**. There is no
-source override. The prompt explicitly labels scheduler automation, the label
+source override, so the child's message does not say who set the job. The prompt explicitly labels scheduler automation, the label
 begins `Scheduled:`, and the durable admitting patch records
 `initialSource:'user'`. This is a truthful limitation, not source impersonation.
 The receipt's child completion is the exact **activation result**, potentially
@@ -235,7 +236,7 @@ Executed only executor-owned tests:
 node --test --test-isolation=none tests/executors.test.mjs
 ```
 
-34 tests passed. Tests cover all execution modes, exact-message observation,
+All tests passed. Tests cover all execution modes, exact-message observation,
 pre-step rejection, output bounds, pending/claimed cancellation, route allowlists
 and absent-policy defaults, factory setup order, preset/cwd reuse gates, native
 managed activation options/child identity, provider replacement, abort/unknown
