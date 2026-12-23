@@ -170,6 +170,32 @@ test('a child that is archived longer than receipts are kept and then restored h
   assert.equal((await use(h, c, SEND, { sessionId: 'a', message: 'x' }, byPerson(member))).status, 'accepted')
 })
 
+test('forward again after a return to an older version: with its files a child has nobody, with the files that were set aside it has its people', async (t) => {
+  const { h, a, b, id } = await withChild(t)
+  assert.equal((await use(h, a, SEND, { sessionId: b.id, message: 'x' }, byPerson(member))).status, 'accepted')
+  await until(() => b.status === 'idle')
+  const both = ['workspace_session_lifecycle.json', 'workspace_session_messenger.json'], aside = h.copy(), older = h.copy()
+  // What the older version leaves: its own files, in its own version, without anything of the time before.
+  for (const name of both) {
+    const path = join(older, 'storage', name), file = JSON.parse(readFileSync(path, 'utf8'))
+    assert.equal(file.unit.version, 3)
+    writeFileSync(path, JSON.stringify({ ...file, unit: { ...file.unit, version: 2 }, tables: {} }))
+  }
+  await h.stop()
+  for (const [home, expected] of [[older, 'no-identity'], [aside, 'accepted']]) {
+    const next = await start(t, { tenancy: true, home, attached: [b.id, id] })
+    assert.deepEqual(await listed(next, id), { parentSessionId: 'a', depth: 1 })
+    next.request(MEMBER, 'member')
+    const c = await next.session(id, true)
+    await next.session('b', true)
+    const timer = () => use(next, c, SEND, { sessionId: b.id, message: 'x' }, SCHEDULE)
+    assert.equal(reason(await timer()), expected)
+    assert.equal((await use(next, c, SEND, { sessionId: b.id, message: 'x' }, byPerson(member))).status, 'accepted')
+    assert.equal(reason(await timer()), 'accepted')
+    await next.stop()
+  }
+})
+
 /** A Host with this many children, and what its files are after `change`. */
 async function family(t, count, change) {
   const h = await start(t, { config: { limits: { liveChildren: 100, createsPerMinute: 100, createsPerRootTurn: 100 } } }), a = await h.session('a')
