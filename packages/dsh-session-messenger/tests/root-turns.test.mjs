@@ -192,7 +192,7 @@ test('a message with via and no cause sends nothing', async (t) => {
 
 // What dsh itself can put into any turn. It must not start new counts there.
 const note = agent => { const message = createUserMessage({ content: [{ type: 'text', text: '[SCHEDULE CHANGE]' }], source: { kind: 'schedule' } }); agent.session.append('agent/inbox/spliced', { target: 'next-step', start: 0, inserted: [message] }); return message }
-for (const [name, made] of [['the answer to a question', () => ({ kind: 'user-question-reply' })], ['the message of a hook', () => ({ kind: 'hooks-codex' })], ['a note about a changed schedule', note]]) {
+for (const [name, made] of [['the answer to a question', () => ({ kind: 'user-question-reply', principal: member })], ['the message of a hook', () => ({ kind: 'hooks-codex' })], ['a note about a changed schedule', note]]) {
   test(`${name} in every turn does not start new counts`, async (t) => {
     const h = await ready(t)
     // It comes after the message, or before it, as one that waited in an idle session; or beside a queued message.

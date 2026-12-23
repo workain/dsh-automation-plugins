@@ -2,7 +2,7 @@
 // Only the model is a stand-in. If one of these fails after an update of dsh, turn-state.js reads the log wrongly.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { cpSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -407,8 +407,9 @@ for (const [name, get] of Object.entries(SCHEDULERS)) test(`contract: ${name} qu
     Date.now = () => system() + ms
     // A new one makes the scheduler look at what is due.
     await make({ kind: 'after', after_seconds: 3600 }, title); await turns(h, a, turn)
-    assert.equal(h.answers(a, 'send_session_message').at(-1).status, 'accepted')
-    assert.ok(h.logs.findLast(line => line.includes('send by session a')).includes(`for person ${ADMIN}, without a person (schedule)`))
+    // This build says nothing about who set them, and creating them again would not help.
+    assert.deepEqual(h.answers(a, 'send_session_message').at(-1), { refused: 'Session access: timer-host-too-old' })
+    assert.deepEqual(from(h, a, 'session-messenger-notice'), [])
   }
   // Both schedules are due: one message for both, in a turn of its own, which is a schedule's turn.
   await fires(61000, 'three', 3)
@@ -418,6 +419,48 @@ for (const [name, get] of Object.entries(SCHEDULERS)) test(`contract: ${name} qu
   await fires(3700000, 'four', 4)
   assert.deepEqual(queued().filter(([target]) => target === 'next-turn').at(-1), ['next-turn', '[SCHEDULE REMINDER]', 'kind'])
   assert.ok(queued().every(([target, first]) => (target === 'next-step') === (first === '[SCHEDULE CHANGE]')))
+})
+
+// The compiled timer service of core build 53, which records who sets a timer.
+const CORE_53 = 'tests/fixtures/schedule-core-53.js'
+test('the timer service of build 53 and real agents: who set a timer counts when it fires', { skip: existsSync(new URL(`../../dsh-extended-schedules/${CORE_53}`, import.meta.url)) ? false : `${CORE_53} comes with dsh-automation-plugins#14` }, async (t) => {
+  const { ScheduleService } = await copied(t, CORE_53)
+  const h = await ready(t), a = await h.session('a'), b = await h.session('b')
+  await h.ctx.plugin(ScheduleService, {})
+  const schedule = h.ctx.get('schedule'), target = { kind: 'session', sessionId: 'b' }
+  const make = (title, timing) => schedule.create({ title, prompt: 'do it', timing, target }, 'a')
+  h.ctx.tools.register({ name: 'set_timer', description: 'x', parameters: { type: 'object', additionalProperties: false, properties: {} },
+    output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
+    async execute() { await make('hers', { kind: 'every', every_seconds: 60 }); return 'set' } })
+  say(b, admin); await turns(h, b, 1)
+  h.play('a', [['set_timer', {}]], 'done'); say(a, member); await turns(h, a, 1)
+  assert.deepEqual(h.answers(a, 'set_timer').length, 1)
+
+  const system = Date.now
+  t.after(() => { Date.now = system })
+  h.ctx.on('session/event', (_session, { type, data }) => { if (type === 'agent/inbox/spliced' && data.target === 'next-turn' && data.inserted.some(({ source }) => source.kind === 'schedule')) Date.now = system })
+  let count = 1
+  const fires = async (ms) => {
+    h.play('b', [send('a')], 'done')
+    Date.now = () => system() + ms
+    await schedule.create({ title: 'wakes the scheduler', prompt: 'x', timing: { kind: 'after', after_seconds: 360000 }, target }, 'a'); await turns(h, b, ++count)
+    const answer = h.answers(b, 'send_session_message').at(-1)
+    return answer.status ?? answer.refused
+  }
+  assert.equal(await fires(61000), 'accepted')
+  assert.deepEqual(from(h, b, 'schedule').findLast(({ data }) => data.source.setBy).data.source.setBy, [{ sessionId: 'a', turn: 1 }])
+  assert.ok(h.logs.findLast(line => line.includes('send by session b')).includes(`for person ${ADMIN}, without a person (schedule)`))
+  h.policy({ ...LISTED, stoppedPeople: [MEMBER] })
+  assert.equal(await fires(125000), 'Session access: person-stopped')
+  assert.deepEqual(from(h, b, 'session-messenger-notice'), [])
+
+  // One that an older build had queued: the agent is told, before its first step.
+  h.policy(LISTED); h.play('b', [send('a')], 'done')
+  b.followup(createUserMessage({ content: [{ type: 'text', text: '[SCHEDULE REMINDER]' }], source: { kind: 'schedule' } })); await turns(h, b, ++count)
+  assert.deepEqual(h.answers(b, 'send_session_message').at(-1), { refused: 'Session access: timer-from-older-build' })
+  assert.equal(from(h, b, 'session-messenger-notice').length, 1)
+  const first = h.model.requests.filter(({ sessionId }) => sessionId === 'b').at(-2)
+  assert.match(JSON.stringify(first.messages), /from before this Host recorded who sets timers/)
 })
 
 test('every message kind that the installed dsh declares is on the messenger\'s list, or is left out on purpose', () => {

@@ -52,7 +52,7 @@ test('`via` with any value is not a person writing, context names nobody, a repl
   assert.equal(say(started, signed('1'), 'x', { surfaceOp: { replace: 1 } }), started)
   // A kind that is not on the list is like an agent's message that no row explains, whatever it says about a row.
   for (const more of [{}, { ledgered: true }]) assert.deepEqual(say(started, { kind: 'something-new', ...more }).relays, [{ id: 'message', ledgered: false, known: false, origin: null }])
-  assert.deepEqual(say(started, { kind: 'user-question-reply' }).authors, [{ from: 'reply' }])
+  assert.deepEqual(say(started, { kind: 'user-question-reply' }).authors, [{ from: 'reply', signed: false, askedIn: null }])
 })
 
 test('a `via` message keeps the kind of its principal, and the owner stays', () => {
@@ -76,13 +76,13 @@ test('the last person who wrote owns the session, across turns and also between 
 test('a schedule that fired is told from the note about a change by the queue it came through', () => {
   const queue = (target, state = p.init()) => p.apply(state, { type: 'agent/inbox/spliced', data: { target, inserted: [{ id: 'm', source: { kind: 'schedule' } }] } })
   const authors = state => say(start(state), { kind: 'schedule' }, 'm').authors
-  assert.deepEqual(authors(queue('next-turn')), [{ from: 'timer', source: 'schedule' }])
+  assert.deepEqual(authors(queue('next-turn')), [{ from: 'timer', source: 'schedule', setBy: [], unknown: 'unrecorded' }])
   // Taken out and queued again, as after a restart.
   assert.deepEqual(queue('next-turn', queue('next-turn')).fired, ['m'])
   for (const state of [queue('next-step'), queue(undefined), p.init()]) assert.deepEqual(authors(state), [], 'the note, or nobody knows')
   let state = queue('next-turn')
   for (let i = 0; i < 300; i++) state = p.apply(state, { type: 'agent/inbox/spliced', data: { target: 'next-step', inserted: [{ id: `n${i}`, source: { kind: 'schedule' } }] } })
-  assert.deepEqual(authors(state), [{ from: 'timer', source: 'schedule' }], 'notes do not push it out')
+  assert.deepEqual(authors(state), [{ from: 'timer', source: 'schedule', setBy: [], unknown: 'unrecorded' }], 'notes do not push it out')
 })
 
 test('what is remembered of the queue is bounded, and beyond that no subagent message is traced any more', () => {

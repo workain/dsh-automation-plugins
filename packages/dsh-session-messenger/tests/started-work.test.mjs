@@ -543,7 +543,7 @@ for (const source of [{ kind: 'extended-schedule-notice', form: 'notice', summar
   through(h, h.a, JOB); await check(h.a)
   // In a person's turn it takes nothing away but an admin's own rights; in a schedule's turn it does.
   h.turn(h.a, source, byPerson(admin)); assert.deepEqual(await acts(h, h.a), [REFUSED, 'a person wrote'])
-  h.turn(h.a, { kind: 'schedule' }); assert.equal((await acts(h, h.a))[0], REFUSED); h.message(h.a, source); await check(h.a)
+  h.turn(h.a, BOBS); assert.equal((await acts(h, h.a))[0], REFUSED); h.message(h.a, source); await check(h.a)
 })
 
 test('an extended schedule that runs is a schedule', async (t) => {
@@ -573,7 +573,7 @@ test('context changes nothing in the turn of something else, and a turn of conte
   for (const context of [...HOOKS, { kind: 'time-context' }]) for (const place of ['first', 'last']) {
     const turn = source => { h.turn(h.a, ...(place === 'first' ? [context, source] : [source, context])) }
     turn(byPerson(admin)); assert.deepEqual(await acts(h, h.a), ['ok', 'a person wrote'])
-    turn({ kind: 'schedule' }); assert.deepEqual(await acts(h, h.a), [REFUSED, `person ${ADMIN}`, 'schedule'])
+    turn(BOBS); assert.deepEqual(await acts(h, h.a), [REFUSED, `person ${ADMIN}`, 'schedule'])
     turn(bare); assert.deepEqual(await acts(h, h.a), LOST, 'a refused turn stays refused')
     h.turn(h.a, context); assert.deepEqual(await acts(h, h.a), LOST)
     through(h, h.a, JOB); assert.deepEqual(await acts(h, h.a), LOST)
@@ -585,8 +585,8 @@ test('context changes nothing in the turn of something else, and a turn of conte
   single.turn(single.a, HOOKS[0]); assert.deepEqual(await acts(single, single.a), LOST)
 })
 
-test('known gap: the answer to a question starts a turn of the owner, and adds nobody to another turn', async (t) => {
-  const h = await ready(t), reply = { kind: 'user-question-reply', callId: 'c', outcome: 'answered' }
+test('known gap: a person\'s answer to a question starts a turn of the owner, and adds nobody to another turn', async (t) => {
+  const h = await ready(t), reply = { kind: 'user-question-reply', callId: 'c', outcome: 'answered', principal: member }
   h.turn(h.a, bare); h.turn(h.a, reply); assert.deepEqual(await acts(h, h.a), [REFUSED, `person ${ADMIN}`, 'other'])
   h.turn(h.a, byPerson(admin), reply); assert.deepEqual(await acts(h, h.a), ['ok', 'a person wrote'])
   h.turn(h.a, bare, reply); assert.deepEqual(await acts(h, h.a), LOST)
@@ -883,6 +883,8 @@ async function made(h, from) {
   return h.agents.get(answer.sessionId)
 }
 /** From the turn in `c` that acts for Bob because of Alice, to a later turn whose log does not name her. */
+// Bob himself set these timers, so that only what the test is about can name Alice.
+const BOBS = { kind: 'schedule', setBy: [{ principal: admin }] }
 const LATER = {
   'a message': async (h) => { await relayed(h, h.c, h.b); return h.b },
   'a second message': async (h) => { await relayed(h, h.c, h.b); await relayed(h, h.b, h.c); return h.c },
@@ -892,11 +894,11 @@ const LATER = {
   'a message of a running subagent': async (h) => { await relayed(h, h.c, h.b); reports(h, h.b); return h.b },
   'a further cause': async (h) => { await relayed(h, h.c, h.b); h.turn(h.d, queuedFrom(h, h.b)); return h.d },
   'a message after a further cause': async (h) => { await relayed(h, h.c, h.b); h.turn(h.d, queuedFrom(h, h.b)); await relayed(h, h.d, h.b); return h.b },
-  'a created session': async (h) => { const agent = await made(h, h.c); h.turn(agent, { kind: 'schedule' }); return agent },
-  'a message from a created session': async (h) => { const agent = await made(h, h.c); h.turn(agent, { kind: 'schedule' }); await relayed(h, agent, h.b); return h.b },
-  'a job in a created session': async (h) => { const agent = await made(h, h.c); h.turn(agent, { kind: 'schedule' }); through(h, agent, JOB); return agent },
-  'a session created in a created session': async (h) => { const first = await made(h, h.c); h.turn(first, { kind: 'schedule' }); const agent = await made(h, first); h.turn(agent, { kind: 'schedule' }); return agent },
-  'a session created after a message': async (h) => { await relayed(h, h.c, h.b); const agent = await made(h, h.b); h.turn(agent, { kind: 'schedule' }); return agent },
+  'a created session': async (h) => { const agent = await made(h, h.c); h.turn(agent, BOBS); return agent },
+  'a message from a created session': async (h) => { const agent = await made(h, h.c); h.turn(agent, BOBS); await relayed(h, agent, h.b); return h.b },
+  'a job in a created session': async (h) => { const agent = await made(h, h.c); h.turn(agent, BOBS); through(h, agent, JOB); return agent },
+  'a session created in a created session': async (h) => { const first = await made(h, h.c); h.turn(first, BOBS); const agent = await made(h, first); h.turn(agent, BOBS); return agent },
+  'a session created after a message': async (h) => { await relayed(h, h.c, h.b); const agent = await made(h, h.b); h.turn(agent, BOBS); return agent },
 }
 for (const [name, reason, change] of [['stopped', 'person-stopped', { stoppedPeople: [OTHER] }], ['removed', 'person-not-a-member', { members: { [ADMIN]: 'admin' } }],
   ['absent', 'person-absent', { absentDays: 7 }], ['demoted', undefined, { members: { ...BOTH.members, [OTHER]: 'member' } }]]) {
@@ -977,7 +979,7 @@ test('a row with people but without `behind` is older: list only until a person 
   }
   await relayed(h, h.c, h.b); await age(); await old(h.b, 'a message')
   // A schedule in a created session: its own row would not name anybody else either, and has no sign of that.
-  h.turn(h.c, queuedFrom(h, h.a)); const agent = await made(h, h.c); h.turn(agent, { kind: 'schedule' })
+  h.turn(h.c, queuedFrom(h, h.a)); const agent = await made(h, h.c); h.turn(agent, BOBS)
   await relayed(h, agent, h.b); assert.deepEqual(rowsOf(h).find(row => row.sender === agent.id).sources, ['schedule'])
   await age(); await old(h.b, 'a message from a schedule'); await old(agent, 'a created session')
 })
@@ -1008,28 +1010,11 @@ test('a row without `behind` that is read together with a person\'s message give
   h.turn(h.b, h.b.inbox.nextTurn.pop(), byPerson(admin)); assert.deepEqual(await acts(h, h.b), ['ok', 'a person wrote'])
 })
 
-// Where the owner of the session stands in, nothing says that Alice was behind it. He has a member's rights at most.
-const GAPS = {
-  'a timer that was set in a turn she caused': [{ kind: 'schedule' }, 'schedule'],
-  'a goal that was set in a turn she caused': [{ kind: 'goal' }, 'goal'],
-  'an answer to a question that the agent asked in such a turn': [{ kind: 'user-question-reply', callId: 'c', outcome: 'answered' }, 'other'],
-  'an unsigned message, as from /plan': [{ kind: 'user' }, 'other'],
-}
-for (const [what, [source, shown]] of Object.entries(GAPS)) for (const wrote of [true, false]) {
-  test(`known gap (harness-control#2878): stopping Alice does not stop ${what}, where ${wrote ? 'Bob has written' : 'nobody ever wrote'}`, async (t) => {
-    const h = await behindAlice(t)
-    if (wrote) { h.turn(h.c, byPerson(admin)); h.turn(h.c, queuedFrom(h, h.a)) }
-    h.policy({ ...BOTH, stoppedPeople: [OTHER] }); assert.deepEqual(await acts(h, h.c), ['person-stopped'], 'the turn itself')
-    h.turn(h.c, source); assert.deepEqual(await acts(h, h.c), [REFUSED, `person ${ADMIN}`, shown])
-  })
-}
-
-test('known gap (harness-control#2878): a fork of a created session has no creation row, so a schedule there does not know Alice', async (t) => {
-  const h = await behindAlice(t), agent = await made(h, h.c)
-  h.turn(agent, queuedFrom(h, h.a)); h.policy({ ...BOTH, stoppedPeople: [OTHER] })
-  h.turn(agent, { kind: 'schedule' }); assert.deepEqual(await acts(h, agent), ['person-stopped'], 'the created session itself')
-  const events = agent.session.snapshotEvents(), session = h.ctx.sessions.create('fork', { seed: buildForkSeed(events, events.length - 1), inheritedEventCount: events.length, meta: { isSeeded: true, parentSession: agent.id } })
-  const fork = { id: 'fork', session, status: 'idle', inbox: { nextTurn: [], nextStep: [] } }
-  h.agents.set('fork', fork); h.own.sessionIds.push('fork'); h.turns.set('fork', h.turns.get(agent.id))
-  h.turn(fork, { kind: 'schedule' }); assert.deepEqual(await acts(h, fork), [REFUSED, `person ${ADMIN}`, 'schedule'])
+// The owner of the session stands in for these, with a member's rights at most.
+const UNSIGNED = { kind: 'user' }
+for (const wrote of [true, false]) test(`known gap: stopping Alice does not stop an unsigned message, as from /plan, where ${wrote ? 'Bob has written' : 'nobody ever wrote'}`, async (t) => {
+  const h = await behindAlice(t)
+  if (wrote) { h.turn(h.c, byPerson(admin)); h.turn(h.c, queuedFrom(h, h.a)) }
+  h.policy({ ...BOTH, stoppedPeople: [OTHER] }); assert.deepEqual(await acts(h, h.c), ['person-stopped'], 'the turn itself')
+  h.turn(h.c, UNSIGNED); assert.deepEqual(await acts(h, h.c), [REFUSED, `person ${ADMIN}`, 'other'])
 })
