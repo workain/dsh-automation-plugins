@@ -152,7 +152,7 @@ export async function apply(ctx) {
           if(request.operation==='catalog')return JSON.stringify(uiCatalog({jobs,runs,authority,rights,waits:engine.waits},signal))
           return JSON.stringify(await engine.invoke(request.operation,request.args,{kind:'human',ownerSessionId:request.ownerSessionId,invocation,signal,...(rights?{rights}:{})}))
         } catch(error) {
-          throw new native.RemoteError('extended-schedules/request-failed',String(error.message).slice(0,2048),{code:error.code??'request-failed'})
+          throw new native.RemoteError('extended-schedules/request-failed',String(error.message).slice(0,2048),{code:error.code??'request-failed',...(error.refused===true?{refused:true}:{})})
         }
       }
     }

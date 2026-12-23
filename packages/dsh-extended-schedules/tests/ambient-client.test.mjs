@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {readFileSync}from'node:fs'
 import {Script}from'node:vm'
+import {FAILING} from '../interruptions.js'
 const source=readFileSync(new URL('../client.js',import.meta.url),'utf8')
 const body=source.slice(source.indexOf('function createAmbient('),source.indexOf('    const styles ='))
 // Evaluate only the pure read-only store, never React, a DOM or renderer.
@@ -43,16 +44,22 @@ test('ambient surfaces stay distinct and reuse actual editor without automatic w
  const ambient=source.slice(source.indexOf('function createAmbient('),source.indexOf('    const styles ='));assert.doesNotMatch(ambient,/bridge\.write|setTimeout|setInterval|fetch\(/);
 })
 test('a refusal that wrote nothing frees the page; on a repeated request it proves nothing',async()=>{
- const code=source.slice(source.indexOf('function createBridge('),source.indexOf('    // One ambient source per plugin mount')),answers=[];
- const createBridge=new Script('('+code+')').runInNewContext({message:e=>e?.message??String(e),contribution:{},crypto:{randomUUID:()=>'op'}});
+ const code=source.slice(source.indexOf('const REFUSALS ='),source.indexOf('    // One ambient source per plugin mount')),answers=[];
+ const createBridge=new Script(code+';createBridge').runInNewContext({message:e=>e?.message??String(e),contribution:{},crypto:{randomUUID:()=>'op'}});
  const bridge=createBridge({remote:{$mount:async()=>()=>{}},get:()=>({invoke:async()=>answers.shift()})});await bridge.connect();
- const refused={ok:false,error:{code:'extended-schedules/request-failed',message:'Extended schedules: access-denied'}};
+ const refused={ok:false,error:{code:'extended-schedules/request-failed',message:'Extended schedules: access-denied',details:{refused:true}}};
  answers.push(refused);await bridge.write('run','s',{id:'j'});
  assert.equal(bridge.getSnapshot().receipt.error,'denied');assert.equal(bridge.getSnapshot().receipt.locked,false);
- const taken={ok:false,error:{code:'extended-schedules/request-failed',message:'Extended schedules: session-busy-with-another-task'}};
+ const taken={ok:false,error:{code:'extended-schedules/request-failed',message:'Extended schedules: session-busy-with-another-task',details:{refused:true}}};
  answers.push(taken);await bridge.write('run','s',{id:'j'});
  assert.equal(bridge.getSnapshot().receipt.error,'sessionBusy');assert.equal(bridge.getSnapshot().receipt.locked,false);
  answers.push({ok:false,error:{message:'network lost'}},taken);await bridge.write('run','s',{id:'j'});await bridge.receipt();assert.equal(bridge.getSnapshot().receipt.locked,true);bridge.abandon();
+ // A resumed job whose report session is archived, and a reason that the page does not know.
+ for(const [text,error]of [['Extended schedules: session-archived','sessionGone'],['Recurrence has no future occurrence','Recurrence has no future occurrence']]) {
+  answers.push({ok:false,error:{message:text,details:{refused:true}}});await bridge.write('edit','s',{id:'j'});
+  const {receipt}=bridge.getSnapshot();assert.equal(receipt.error,error);assert.equal(receipt.locked,false);assert.equal(receipt.refused,true);
+ }
+ answers.push({ok:false,error:{message:'Extended schedules: session-archived',details:{}}});await bridge.write('edit','s',{id:'j'});assert.equal(bridge.getSnapshot().receipt.locked,true,'the Host does not say that nothing was written');bridge.abandon();
  answers.push({ok:false,error:{message:'network lost'}},refused);await bridge.write('run','s',{id:'j'});assert.equal(bridge.getSnapshot().receipt.locked,true);
  await bridge.receipt();assert.equal(bridge.getSnapshot().receipt.locked,true);
 })
@@ -63,6 +70,14 @@ test('an interruption is worded in the reader\'s language, any other issue as th
   const words=dictionary(language),issue=new Script('('+code+')').runInNewContext({en:dictionary('en')}),t=key=>words[key];
   assert.match(issue({lastIssue:'x',interruption:{kind:'paused',runId:'run-1',startedAt:0}},t),pattern);
   for(const kind of ['continues','off','older'])assert.match(issue({interruption:{kind,runId:'run-1',startedAt:0}},t),/run-1/);
-  assert.equal(issue({lastIssue:'other'},t),'other');assert.equal(issue({interruption:{kind:'constructor'},lastIssue:'other'},t),'other');assert.equal(issue({},t),null);
+   assert.equal(issue({lastIssue:FAILING},t),words.startsFailed);
+ assert.equal(issue({lastIssue:'other'},t),'other');assert.equal(issue({interruption:{kind:'constructor'},lastIssue:'other'},t),'other');assert.equal(issue({},t),null);
  }
+})
+test('"use exact owner ID" with the owner that is already chosen loads the list again',()=>{
+ const code=source.slice(source.indexOf('const changeOwner = value =>'),source.indexOf('      const mutate = async')),calls=[];
+ const set=name=>value=>calls.push([name,value]),names=['setOwner','setOwnerDraft','setOffset','setPage','setDetail','setHistory','setForm','setEditing','setConfirmation','setError'];
+ const change=new Script(code.replace('const changeOwner =','changeOwner =')+';changeOwner').runInNewContext({changeOwner:undefined,busy:false,owner:'same',generation:{current:0},refresh:()=>calls.push(['refresh']),...Object.fromEntries(names.map(name=>[name,set(name)]))});
+ change('same');assert.deepEqual(calls,[['setOwnerDraft','same'],['refresh']]);
+ calls.length=0;change('other');assert.ok(calls.some(([name,value])=>name==='setOwner'&&value==='other'));assert.ok(!calls.some(([name])=>name==='refresh'),'the changed owner loads it');
 })

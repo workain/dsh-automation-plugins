@@ -88,9 +88,10 @@ test('every write on a job in a hidden session is refused like one that does not
   for (const who of [member, admin]) for (const [operation, args] of [['edit', { patch: { active: true } }], ['edit', { patch: { active: false } }], ['run', {}], ['cancel', {}], ['delete', {}]]) {
     assert.equal((await f.change(who, operation, id, args)).refused, 'job-not-found', operation);
     // Not through the hidden session either, whether it exists or not.
-    for (const session of ['hidden', 'nowhere']) assert.equal((await f.change(who, operation, id, args, session)).refused, 'access-denied');
+    for (const session of ['hidden', 'nowhere']) { const answer = await f.change(who, operation, id, args, session); assert.equal(answer.refused, 'access-denied'); assert.match(answer.text, /"refused":true/); }
   }
   for (const session of ['hidden', 'nowhere']) for (const operation of ['list', 'models']) assert.equal((await f.call(member, operation, {}, session)).refused, 'access-denied');
+  assert.doesNotMatch((await f.call(member, 'list', {}, 'hidden')).text, /"refused"/, 'only a change says that nothing was written');
   assert.deepEqual(f.jobs.get(id), before); assert.equal(f.runs.size, 0); assert.equal(f.starts.length, 0);
 });
 

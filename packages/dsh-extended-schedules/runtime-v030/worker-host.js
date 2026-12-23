@@ -1,3 +1,4 @@
+import { markIn, textOf } from './prompts.js';
 import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 import { isAbsolute } from 'node:path';
@@ -191,6 +192,7 @@ export function createWorkerHost(ctx, { engine, authority, jobs, runs, policyPro
     }
     if (!Number.isSafeInteger(policy.maxSteps) || policy.maxSteps < 1 || policy.maxSteps > 50) fail('invalid step bound');
     if (!child && typeof policy.messageId !== 'string') fail('identified scheduled message required');
+    if (child && (typeof policy.prompt !== 'string' || !markIn(policy.prompt))) fail('sealed prompt required');
     if (child && (policy.admission !== 'native-initial' || policy.initialSource !== 'user' || agent.session.header.origin !== 'subagent' || agent.session.header.parentSession !== job.executor.parentSessionId || current.run.executorSessionId !== agent.id)) fail('reserved native child mismatch');
     if (!child && job.executor.kind !== 'existing') {
       const h = agent.session.header, cwd = await resolveCwd(job, { id: job.ownerSessionId });
@@ -207,6 +209,9 @@ export function createWorkerHost(ctx, { engine, authority, jobs, runs, policyPro
     const helpers = new Map(TOOLS.map(name => [name, ctx.tools.get(name)]));
     if ([...helpers.values()].some(d => !d)) fail('worker helper tools unavailable');
     const binding = { agent, runId: run.id, jobId: job.id, context, active: false, policy, turn: undefined };
+    // A subagent's prompt looks like a person's message, and dsh may put its own messages before it. Only the whole text
+    // with its secret counts, so no other message can pass for it.
+    const isPrompt = message => message.source?.kind === 'user' && textOf(message) === policy.prompt;
     let turn, humanTurn, initial = true, superseded = false, steps = 0, disposed = false, lift, activationError;
     const disposers = [];
     function restore() { binding.active = false; lift?.(); lift = undefined; }
@@ -241,12 +246,12 @@ export function createWorkerHost(ctx, { engine, authority, jobs, runs, policyPro
       }));
       disposers.push(owner.on('agent/inbox/claimed', p => {
         if (p.agent !== agent || superseded || disposed) return;
-        const own = child ? initial : p.message.id === policy.messageId;
-        initial = false;
+        const own = child ? initial && isPrompt(p.message) : p.message.id === policy.messageId;
+        if (own) initial = false;
         if (own) {
           turn = p.turn; binding.turn = turn;
           const source = p.message.source;
-          if (child ? source?.kind !== 'user' : source?.kind !== 'extended-schedule' || source.scheduleId !== job.id || source.runId !== run.id || source.targetSessionId !== agent.id) {
+          if (!child && (source?.kind !== 'extended-schedule' || source.scheduleId !== job.id || source.runId !== run.id || source.targetSessionId !== agent.id)) {
             activationError = new Error('scheduled source mismatch'); return;
           }
           if (humanTurn === turn) supersede(); else activate();

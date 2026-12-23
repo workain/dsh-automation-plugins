@@ -3,6 +3,7 @@ import { pathToFileURL } from 'node:url';
 import { isAbsolute } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { collectBoundedContext } from './context.js';
+import { seal } from './prompts.js';
 import { admission, authorizedRoute, checkSignal, envelope, required, validateJob, workerPolicy, WORKER_PRESET } from './policies.js';
 
 const OUTPUT_CHARS = 24000;
@@ -158,7 +159,7 @@ export function createExecutors(ctx, deps) {
         releaseBinding = onceAsync(() => binding.dispose());
       };
       if (job.executor.kind === 'subagent') {
-        const childId = assertId(randomUUID());
+        const childId = assertId(randomUUID()), sealed = seal(prompt);
         let childBound = false, childSeen = false;
         // Native created listeners are awaited before the initial inbox admission.
         const off = ctx.on('agent/created', async ({ agent: child }) => {
@@ -166,7 +167,7 @@ export function createExecutors(ctx, deps) {
           if (childSeen || child.session?.id !== childId) throw new Error('reserved child identity mismatch');
           childSeen = true;
           checkSignal(activeSignal);
-          await bind(child, { sessionId: childId, initialSource: 'user', admission: 'native-initial' });
+          await bind(child, { sessionId: childId, initialSource: 'user', admission: 'native-initial', prompt: sealed.text });
           checkSignal(activeSignal);
           childBound = true;
         });
@@ -174,14 +175,14 @@ export function createExecutors(ctx, deps) {
           await admission(deps, job, info.target, activeSignal);
           if (ctx.agents.get(info.target) !== info.parent || ctx.subagents.getProvider('spawn') !== info.backend) throw new Error('subagent identity changed before admission');
           checkSignal(activeSignal);
-          await required(deps, 'recordUpdate')(run.id, { sessionId: childId, phase: 'admitting', initialSource: 'user' });
+          await required(deps, 'recordUpdate')(run.id, { sessionId: childId, messageId: sealed.mark, phase: 'admitting', initialSource: 'user' });
           checkSignal(activeSignal);
           if (ctx.agents.get(info.target) !== info.parent || ctx.subagents.getProvider('spawn') !== info.backend) throw new Error('subagent identity changed before admission');
           const maxDepth = ctx.subagents.resolveMaxDepth(deps.maxDepth ?? 1);
           // The native admission call may fail after accepting input. Never auto-retry it.
           admitted = true;
           owned = await ctx.subagents.startActivation({ provider: 'spawn', parent: info.parent, childId,
-            label: `Scheduled: ${job.title ?? job.id}`.slice(0, 200), prompt: [{ type: 'text', text: prompt }],
+            label: `Scheduled: ${job.title ?? job.id}`.slice(0, 200), prompt: [{ type: 'text', text: sealed.text }],
             agentOptions: info.agentOptions, agentPreset: WORKER_PRESET, cwd: info.cwd, maxDepth, delivery: 'caller', signal: activeSignal });
           disposeOwned = onceAsync(() => owned.dispose());
           checkSignal(activeSignal);

@@ -28,8 +28,12 @@ All listeners, guards, and restrictions are registered through `agent.ctx`, so
 unloading the constructing plugin does not remove protection from a claimed
 shared turn. A direct human claim in the same turn restores tools immediately,
 disables worker actions, and calls `engine.supersede`. A human claimed earlier
-in the same batch has the same effect. The native child's first user-source claim
-is its admitted initial automation; later user claims supersede it. No Agent
+in the same batch has the same effect. A native child's
+prompt is written by dsh as a user message under an id that is known only after
+it was sent. So it carries a one-time secret (`prompts.js`), and only a message
+whose whole text equals it is the run's admitted initial automation. Any other
+user claim supersedes it, before or after, also one that quotes the prompt;
+messages of dsh or of other agents have their own source and do not. No Agent
 cancellation occurs here. Matching shared turn-end removes the binding. Owned
 turn-end restores tools and disables actions but retains a gate rejecting later
 automated turns until the executor releases its binding; direct human steering

@@ -11,6 +11,7 @@ Operations:
 - `list` owner required, args `{offset?,limit?}` => `{jobs:[Job],total,nextOffset}` current authoritative workspace only.
 - `view` args `{id}` => `{job:Job,activeRun?:Run}`.
 - `list`, `view` and `catalog` add `waiting` (a text; in the catalog `true`) to a due job whose session is busy with another job, unless the person may not see that session.
+- An error of `create`, `edit`, `run`, `cancel` or `delete` carries `details.refused: true` if nothing was written. Without it the outcome is unknown and the request must be kept. On a repeated request the flag speaks only about the repeat, so the page keeps the request then too.
 - `create` args `{operationId,spec}` => mutation `{status:'completed'|'unknown',job?:Job,id?,duplicate?,note?}`. Jobs default inactive; spec does NOT accept owner/workspace/id/revision, those are server-derived.
 - `edit` args `{id,expectedRevision,operationId,patch}` => same mutation; patch is subset of spec fields.
 - `run` args `{id,expectedRevision,operationId}` => mutation `{status,runId?,job?,note?}`; does not enable recurrence. May consume tokens, state clearly. `session-busy-with-another-task` is a refusal that wrote nothing.

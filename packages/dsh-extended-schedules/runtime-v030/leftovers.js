@@ -1,4 +1,5 @@
 import { failure } from './authority.js'
+import { markIn, textOf } from './prompts.js'
 
 const START=/^Scheduled instruction \(schedule=([^,\s]+), run=([^)\s]+)\)\./
 
@@ -12,26 +13,33 @@ const START=/^Scheduled instruction \(schedule=([^,\s]+), run=([^)\s]+)\)\./
 export function createLeftovers(ctx) {
   const early=new WeakSet(ctx.agents.list()),ready=Promise.withResolvers()
   let runs,isLive
-  /** Only the plugin's own prompt, of a stored run, under the id that this run has recorded, and only if the run is over. */
-  function isLeftover(agent,message) {
+  /**
+   * Only the plugin's own prompt, of a stored run, under the id that this run has recorded, and only if the run is over.
+   * @param found runs of which the queue has already given a prompt.
+   */
+  function isLeftover(agent,message,found) {
     const source=message.source
     let run,own=false
     if(source?.kind==='extended-schedule') {
       run=runs.get(source.runId)
       own=run?.messageId===message.id&&run.jobId===source.scheduleId
     } else if(source?.kind==='user') {
-      // A subagent's prompt is a plain user message. Its session was made for this one run.
-      const named=START.exec(message.content?.[0]?.text??'')
+      // A subagent's prompt is a plain user message, and somebody else's may quote it. Until dsh has told its id, the run has
+      // the mark of its secret. An older version recorded nothing then, so there only the first in the queue counts.
+      const text=textOf(message)??'',named=START.exec(text)
       run=named?runs.get(named[2]):undefined
-      own=run?.initialSource==='user'&&run.executorSessionId===agent.id&&run.jobId===named[1]
+      own=run?.initialSource==='user'&&run.executorSessionId===agent.id&&run.jobId===named[1]&&!found.has(run.id)
+        &&(run.messageId===undefined||[message.id,markIn(text)].includes(run.messageId))
+      if(own)found.add(run.id)
     }
     return own&&!isLive(run.id)
   }
   /** Take them out of the queue. Throws if one stays, and then the caller must not wake the session. */
   function clear(agent) {
     if(!runs)failure('plugin-unloaded')
+    const found=new Set()
     for(const message of [...agent.inbox.nextTurn,...agent.inbox.nextStep])
-      if(isLeftover(agent,message)&&!agent.inbox.remove(message.id))failure('leftover-prompt-not-removed')
+      if(isLeftover(agent,message,found)&&!agent.inbox.remove(message.id))failure('leftover-prompt-not-removed')
   }
   function tidy(agent) {
     try{clear(agent)}
