@@ -173,6 +173,53 @@ test('a Host that stops again before the notice leaves it for the next start', a
   assert.match(last.jobs.get(id).lastIssue, /goes on/);
 });
 
+test('a stop while a run is still starting is an interruption like any other', async t => {
+  const d = await disk(t), first = await d.start({ stuck: true }), id = await first.create();
+  first.setTime(first.jobs.get(id).nextAt); await first.due(); await first.until(() => first.starts.length === 1); await first.close();
+  const next = await d.start({ time: first.now() + 1000 }), job = next.jobs.get(id);
+  assert.equal(job.active, true); assert.match(job.lastIssue, /goes on/); assert.equal(next.runs.get(first.starts[0].id).reason, CUT.unknown);
+  await next.engine.announce(); assert.equal(next.sent.length, 1);
+});
+
+test('why a job is off survives another stop before the notice', async t => {
+  const d = await disk(t); let host = await d.start(); const id = await host.create(), old = await host.create();
+  for (let i = 0; i < 3; i++) ({ next: host } = await cutOnce(d, host, id));
+  // The older version stopped during a run of the other job.
+  await host.close(); host = await d.start({ time: host.now() });
+  const run = host.runs.get(host.jobs.get(old).lastIssue.match(/Run (\S+),/)[1]);
+  await host.jobs.put(old, { ...host.jobs.get(old), active: false, activeRunId: run.id, lastIssue: OLD_UNLOAD }); await host.close();
+  for (let i = 0; i < 2; i++) { host = await d.start({ time: host.now() + 1000 }); if (!i) await host.close(); }
+  assert.match(host.jobs.get(id).lastIssue, /^Paused, because .* 3 runs in a row/); assert.match(host.jobs.get(old).lastIssue, /^Paused by an earlier version/);
+  await host.engine.announce();
+  assert.equal(host.sent.filter(one => /because this happened to 3 runs in a row[^]*To turn it on again/.test(textOf(one))).length, 1);
+  assert.equal(host.sent.filter(one => /An earlier version of the plugin paused/.test(textOf(one))).length, 1);
+});
+
+test('killed between the two writes of a start: the run is shown as interrupted, and the job says so', async t => {
+  for (const once of [true, false]) {
+    const d = await disk(t), first = await d.start(), id = await first.create(once ? { rrule: 'ONCE' } : {}), job = first.jobs.get(id);
+    const at = job.nextAt; first.setTime(at);
+    await first.jobs.put(id, { ...job, activeRunId: 'extended-run-lost', lastStartedAt: at, updatedAt: at, ...(once ? { active: false, nextAt: null } : { nextAt: at + 60_000 }) });
+    await first.close();
+    const next = await d.start({ time: at + 1000 }); await next.engine.announce();
+    assert.equal(next.jobs.get(id).active, !once); assert.match(next.jobs.get(id).lastIssue, once ? /the task is off/ : /goes on/);
+    assert.equal(next.runs.get('extended-run-lost').status, 'unknown'); assert.equal(next.runs.get('extended-run-lost').startedAt, at);
+    assert.equal(next.sent.length, 1);
+  }
+});
+
+test('no notice after somebody has dealt with the job, or when the Host stops while it is written', async t => {
+  for (const deal of [(host, id) => host.change('edit', id, { patch: { title: 'New' } }), async (host, id) => { await host.change('edit', id, { patch: { active: false } }); await host.change('delete', id); }]) {
+    const d = await disk(t), first = await d.start(), id = await first.create(), { next, run } = await cutOnce(d, first, id);
+    await deal(next, id); await next.engine.announce();
+    assert.equal(next.sent.length, 0); assert.equal(next.runs.get(run.id).reportState, 'suppressed');
+  }
+  const d = await disk(t), first = await d.start(), id = await first.create(); let host;
+  ({ next: host } = await cutOnce(d, first, id, { onNotice: () => { void host.engine.close(); } }));
+  await host.engine.announce(); assert.equal(host.sent.length, 0);
+  await host.close(); const last = await d.start({ time: host.now() }); await last.engine.announce(); assert.equal(last.sent.length, 1);
+});
+
 test('who set the job is the same after an interruption', async t => {
   const d = await disk(t), first = await d.start(), id = await first.create(), before = first.setters.attribution(first.jobs.get(id));
   assert.equal('settersUnknown' in before, false);

@@ -57,7 +57,7 @@ async function fixture(t, { failClock = false, clockGate } = {}) {
   ctx.provide('profileContext', { installAnchor });
   ctx.provide('workspaceRegistry', { list: () => [workspace], archivedSessionIds: ['archived'] });
   ctx.provide('remoteAccess', { allows: () => true });
-  ctx.provide('agents', { currentInitiator: () => undefined, turnBoundaryOf: session => {
+  ctx.provide('agents', { list: () => [], currentInitiator: () => undefined, turnBoundaryOf: session => {
     const last = session.snapshotEvents().findLast(event => event.type === 'turn/start' || event.type === 'turn/end');
     return { openTurnStartSeq: last?.type === 'turn/start' ? last.seq : null, lastTurn: last?.data.turn ?? 0 };
   }, get: id => agents.get(id), create: () => { calls.create++; forbidden(); }, resume: () => { calls.resume++; forbidden(); } });

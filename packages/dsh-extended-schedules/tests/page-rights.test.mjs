@@ -24,7 +24,7 @@ async function page(t) {
   // `stack` puts the real tool service in; sessions that only collect messages stand in for agents.
   const h = await startHost(t, { async stack({ ctx, own }) {
     const agents = new Map(), row = id => ({ header: agents.get(id).session.header, title: `Title ${id}`, formatStatus: 'current' });
-    ctx.provide('agents', { get: id => agents.get(id), currentInitiator: () => undefined, turnBoundaryOf: () => ({ openTurnStartSeq: null, lastTurn: 0 }) });
+    ctx.provide('agents', { get: id => agents.get(id), list: () => [...agents.values()], currentInitiator: () => undefined, turnBoundaryOf: () => ({ openTurnStartSeq: null, lastTurn: 0 }) });
     ctx.provide('sessionQuery', { listSessions: async () => [...agents.keys()].map(row), filterSessions: async ([{ values }]) => values.filter(id => agents.has(id)).map(row) });
     new SystemPrompt(ctx, { includeHarnessIdentity: false }); new ToolsService(ctx);
     ctx.provide('fileUploads', {});

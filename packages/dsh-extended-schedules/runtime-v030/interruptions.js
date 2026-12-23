@@ -32,6 +32,9 @@ function inARow(runs,job) {
   return end===-1?own.length:end
 }
 
+/** Whether the job already says what the interruption of this run means for it. That must survive another stop before the notice. */
+export const saysSo=(job,run)=>Object.values(ISSUES).some(text=>job.lastIssue?.startsWith(text))&&job.lastIssue.includes(` Run ${run.id}, `)
+
 /** The job after its run was cut off: never switched on, and paused only after too many cut runs in a row. */
 export function afterCut(runs,job,run) {
   const kind=!job.active?(job.lastIssue===OLD_PAUSE?'older':'off'):inARow(runs,job)>=MAX_INTERRUPTED?'paused':'continues'

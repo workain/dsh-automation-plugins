@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { failure, validId } from './authority.js'
-import { afterCut, afterFinished, CUT, interruptionOf, isCut, latestRun, noticeText } from './interruptions.js'
+import { afterCut, afterFinished, CUT, interruptionOf, isCut, latestRun, noticeText, saysSo } from './interruptions.js'
 import { normalizeSpec } from './schema.js'
 import { RECORDED_PREFIX, unrecorded } from './setters.js'
 
@@ -18,7 +18,7 @@ function refuseEdit() {
 
 /** Durable admission and shared-clock source. Model execution never holds this store FIFO. */
 export function createEngine(ctx,deps) {
-  const {jobs,runs,operations,schema,authority,timing,setters=unrecorded,now=()=>Date.now(),mint=prefix=>`${prefix}-${randomUUID()}`}=deps
+  const {jobs,runs,operations,schema,authority,timing,setters=unrecorded,leftovers={clear(){},startedAgain:()=>false},now=()=>Date.now(),mint=prefix=>`${prefix}-${randomUUID()}`}=deps
   const live=new Map(), workerBindings=new Map()
   let adapters, registration, closed=false, sealed=false, closePromise, poisoned=false, unannounced=[], tail=Promise.resolve()
   const changed=()=>{registration?.changed();ctx.emit?.('schedule/changed')}
@@ -236,6 +236,8 @@ export function createEngine(ctx,deps) {
       if(error.executionUnknown&&!sealed&&!poisoned) {
         const entry=live.get(id)
         await enqueue(async()=>{const run=runs.get(id),job=jobs.get(run.jobId)
+          // The stop itself broke off the start: a cut run like any other, and no reason to switch the job off.
+          if(closed){if(!terminal.has(run.status))await put(runs,id,{...run,status:'unknown',deadlineHandled:true,reason:CUT.unknown});return}
           await put(runs,id,{...run,status:'unknown',reason:trim(error.message,2048)})
           await put(jobs,job.id,{...job,active:false,lastIssue:'Execution admission outcome unknown; no automatic retry. Review this run before resuming.',updatedAt:now()});changed()
         })
@@ -243,7 +245,7 @@ export function createEngine(ctx,deps) {
           entry.handle=error.receipt
           await recordUpdate(id,{executorSessionId:error.receipt.sessionId,...(error.receipt.messageId?{messageId:error.receipt.messageId}:{})})
           try{outcome=await error.receipt.completion}catch(settleError){outcome={reason:'unknown',output:trim(settleError.message,2048)}}
-        } else outcome={reason:'unknown',output:`Execution admission is uncertain; the task was paused and was not retried. ${trim(error.message,1600)}`}
+        } else outcome={reason:'unknown',output:`Execution admission is uncertain; it was not retried. ${trim(error.message,1600)}`}
       } else outcome={reason:'failed',output:trim(error.message,2048)}
     }
     await finish(id,outcome)
@@ -265,7 +267,7 @@ export function createEngine(ctx,deps) {
       const done=schema.run.parse({...run,status,finishedAt:now(),output:trim(output),reason:trim(reason,2048),...(outcome.usage?{usage:outcome.usage}:{})})
       await put(runs,id,done)
       if(job?.activeRunId===id) {
-        const next={...cut?job:afterFinished(job),updatedAt:now()};delete next.activeRunId
+        const next={...afterFinished(job),updatedAt:now()};delete next.activeRunId
         if(entry?.context?.cursorBySession&&successful)next.cursorBySession=copy(entry.context.cursorBySession)
         if(job.executor.kind==='new_once'&&done.executorSessionId)next.reusedSessionId=done.executorSessionId
         await put(jobs,job.id,next)
@@ -305,6 +307,7 @@ export function createEngine(ctx,deps) {
       const currentJob=jobs.get(job.id),workspace=authority.workspace(job.ownerSessionId,job)
       if(closed||currentJob?.revision!==run.jobRevision||currentJob.deleted||ctx.agents.get(job.report.sessionId)!==resolved.agent||!workspace.sessionIds.includes(job.report.sessionId)||ctx.workspaceRegistry.archivedSessionIds.includes(job.report.sessionId)||!ctx.remoteAccess.allows({kind:'session',id:job.report.sessionId}))failure('report-admission-changed')
       const delivered=deps.freezeMessage?deps.freezeMessage({...message,content:[{type:'text',text:`${text}\nmessage_id_json: ${JSON.stringify(message.id)}`}]}):message
+      leftovers.clear(resolved.agent)
       if(job.report.wake)resolved.agent.followup(delivered);else resolved.agent.inject(delivered)
       const durable=await ctx.sessions.flush(resolved.agent.session)
       await enqueue(async()=>{const current=runs.get(run.id);await put(runs,run.id,{...current,reportState:durable?'delivered':'unknown'})})
@@ -349,6 +352,11 @@ export function createEngine(ctx,deps) {
     for(const [,job]of jobs.entries()) {
       if(job.deleted)continue
       let run=job.activeRunId?runs.get(job.activeRunId):latestRun(runs,job)
+      if(job.activeRunId&&!run) {
+        // Killed between the two writes of `reserve`. Whether it was started by hand is not known any more.
+        run=schema.run.parse({id:job.activeRunId,jobId:job.id,jobRevision:job.revision,workspaceId:job.workspaceId,workspaceCreatedAt:job.workspaceCreatedAt,ownerSessionId:job.ownerSessionId,
+          trigger:'scheduled',occurrenceAt:job.lastStartedAt,startedAt:job.lastStartedAt,deadlineAt:job.lastStartedAt+job.limits.timeoutSeconds*1000,status:'reserved',reportState:'none'})
+      }
       if(job.activeRunId&&run&&run.finishedAt===undefined&&!isCut(run)&&!['cancelled','timed_out'].includes(run.status)) {
         run={...run,status:'unknown',deadlineHandled:true,reason:CUT.unknown}
         await put(runs,run.id,run)
@@ -356,7 +364,7 @@ export function createEngine(ctx,deps) {
       const cut=run&&isCut(run)&&run.reportState==='none'
       if(!job.activeRunId&&!cut)continue
       let next={...job,updatedAt:time};delete next.activeRunId
-      if(cut)next=afterCut(runs,next,run)
+      if(cut&&!saysSo(next,run))next=afterCut(runs,next,run)
       // A due time that passed while the Host was off is not made up for.
       if(next.active&&next.nextAt<=time) {
         try{next.nextAt=timing.advance(next,time).nextAt;next.active=next.nextAt!==null}
@@ -380,6 +388,12 @@ export function createEngine(ctx,deps) {
       if(closed||sealed||run?.reportState!==from)return false
       await put(runs,runId,{...run,reportState:to,...more});return true})
     const first=jobs.get(jobId),reported=first.actions.includes('report')?first.report.sessionId:undefined
+    // Too late to stop it, and "is not repeated" would not be true.
+    if(leftovers.startedAgain(runs.get(runId))) {
+      await setState('none','suppressed')
+      ctx.logger.warn(`extended schedules: session ${runs.get(runId).executorSessionId} started the prompt of interrupted run ${runId} again before the plugin was loaded`)
+      return
+    }
     // The owner session is asked if the report session is gone. If both are, nobody is told, now or later.
     for(const target of new Set([reported,first.ownerSessionId].filter(Boolean))) {
       let claimed=false
@@ -388,6 +402,8 @@ export function createEngine(ctx,deps) {
         const {agent,error}=await ctx.sessionController.resolveAgent(target)
         if(!agent||error)failure('report-recipient-unavailable')
         await authority.scope(first,target)
+        // It would wake the prompt of the cut run too, if that still waited here.
+        leftovers.clear(agent)
         const job=jobs.get(jobId),kind=interruptionOf(runs,job)?.kind
         if(closed)return
         // Somebody has dealt with the job in the meantime.
@@ -426,7 +442,7 @@ export function createEngine(ctx,deps) {
       return fn({...selected,save:async patch=>{const current=runs.get(selected.run.id);await put(runs,current.id,schema.run.parse({...current,...patch}));changed()}})
     })
   }
-  return {invoke,source,initialize,announce,recordUpdate,workerBindings,checkRun,supersede,forWorker,withWorker,
+  return {invoke,source,initialize,announce,recordUpdate,isLive:id=>live.has(id),workerBindings,checkRun,supersede,forWorker,withWorker,
     configure({executors,clockRegistration}){adapters=executors;registration=clockRegistration},
     async close(){
       if(closePromise)return closePromise

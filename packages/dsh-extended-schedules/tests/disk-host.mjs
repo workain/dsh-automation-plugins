@@ -17,9 +17,10 @@ const MINUTE = 60_000;
 /**
  * @param options.time what the clock says now.
  * @param options.cancel what stopping a run answers, or a list with one answer per attempt; by default it cannot be stopped.
- * @param options.missing sessions that are gone. @param options.engine another engine.js, for a comparison.
+ * @param options.missing sessions that are gone. @param options.stuck starting a run ends only with the stop, like a subagent's.
+ * @param options.onNotice called when a notice is written. @param options.engine another engine.js, for a comparison.
  */
-export async function diskHost(root, { time = START, cancel = 'cannot-cancel-safely', missing = [], engine: file = '../engine.js' } = {}) {
+export async function diskHost(root, { time = START, cancel = 'cannot-cancel-safely', missing = [], stuck = false, onNotice, engine: file = '../engine.js' } = {}) {
   const { createEngine } = await import(file);
   const ctx = new Context(), sent = [], logs = [], starts = [], opened = [];
   new Storage(ctx);
@@ -37,14 +38,19 @@ export async function diskHost(root, { time = START, cancel = 'cannot-cancel-saf
   const setters = await openSetters(engineCtx, { z, principalOf });
   let serial = Math.floor(Math.random() * 1e9);
   const engine = createEngine(engineCtx, { jobs, runs, operations, schema, setters, now: () => time,
-    createUserMessage: input => ({ ...input, id: `message-${++serial}` }),
+    createUserMessage: input => { onNotice?.(); return { ...input, id: `message-${++serial}` }; },
     authority: { actor: async input => ({ ...input, ownerSessionId: 'owner', workspaceId: 'workspace', workspaceCreatedAt: 'one' }), workspace: () => workspace, visible() {},
       scope: async (_job, id) => { if (missing.includes(id)) throw new Error(`session ${id} is archived`); return {}; } },
     // Every minute, or once.
     timing: { prepare: rrule => ({ rrule, nextAt: time + MINUTE }),
       advance: (job, now) => ({ occurrenceAt: now, nextAt: job.rrule === 'ONCE' ? null : job.nextAt + (Math.floor((now - job.nextAt) / MINUTE) + 1) * MINUTE }) } });
   engine.configure({ clockRegistration: { changed() {} }, executors: { async preflight() {}, async collectContext() { return { text: 'UNTRUSTED', cursorBySession: {} }; },
-    async start(_job, run) {
+    async start(_job, run, _context, signal) {
+      if (stuck) {
+        starts.push({ id: run.id });
+        await new Promise(resolve => signal.addEventListener('abort', resolve));
+        throw Object.assign(new Error('aborted'), { executionUnknown: true });
+      }
       const { promise, resolve } = Promise.withResolvers();
       starts.push({ id: run.id, end: (reason = 'completed') => resolve({ reason, output: '' }) });
       return { sessionId: 'owner', completion: promise, cancel: async () => {
