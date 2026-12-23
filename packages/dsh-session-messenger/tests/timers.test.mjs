@@ -482,7 +482,8 @@ test('the earlier owner counts only where they stood in', async (t) => {
 })
 
 test('nobody ever wrote: whoever stood in for that reason counts too, and if nobody can be named the later turn may only list', async (t) => {
-  const h = await ready(t), made = async () => h.agents.get((await h.call(h.c, 'create')).sessionId)
+  // With the depth of today a session that an agent created could not create one itself, whoever is behind it.
+  const h = await ready(t, { maxDepth: 3 }), made = async () => h.agents.get((await h.call(h.c, 'create')).sessionId)
   const later = async (agent) => { const setBy = [here(h, agent)]; h.turn(agent, { kind: 'schedule', setBy }); return can(h, agent) }
   // Created in a turn that Alice asked for.
   h.turn(h.c, because(h, h.a)); const child = await made()
