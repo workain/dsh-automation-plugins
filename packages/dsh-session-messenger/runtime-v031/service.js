@@ -55,7 +55,7 @@ export function createMessagingService(ctx, { table, createUserMessage, freezeMe
   const prune = createPruning(table)
   /** Refuse a message that would start one more session than may work on this Host. Nothing is written, so the same call works later. */
   function requirePlace({ policy: { limits } }, from, to) {
-    if (places?.refuses(limits.runningPerHost, from, to)) fail(`running-limit: sessions that agents created work in all ${limits.runningPerHost} places on this Host, and this message would start one more. Nothing was sent. Do not retry now; when one of them is done, the same call works. Say so and wait.`)
+    if (places?.refuses(limits.runningPerHost, from, to)) fail(`running-limit: sessions that agents created work in all ${limits.runningPerHost} places on this Host, and this message would start one more. Nothing was sent and nothing is lost: this session still has the text, and when one of them is done, the same call works. That also holds for a result for the session that created this one. Do not retry now. Say so and wait.`)
   }
   let closed = false, poisoned = false, waiting = 0
   let tail = Promise.resolve()

@@ -218,10 +218,13 @@ export function createChildren(ctx, { operations, rowOf, recordOf, readTurnState
     full: limit => running().size >= limit,
     /**
      * Whether a message must not go out, because it would start one more session that an agent created. A session that works
-     * already has its place. A child may always write to its creator, or its result would be lost; that one has worked before.
+     * already has its place. The exception is a session that counts (`origin.counted`): it may always write to its creator.
+     * Its creator has a lower depth, so with a depth of 1 that one has no such way up itself, and at most twice the limit work.
+     * An ordinary session that a person asked for has depth 0 whatever created it, so chains of them have no end.
      */
     refuses(limit, senderId, targetId) {
-      if (!places.created(targetId) || rowOf(senderId)?.sender === targetId) return false
+      const from = rowOf(senderId)
+      if (!places.created(targetId) || (from?.origin?.counted && from.sender === targetId)) return false
       const ids = running()
       return !ids.has(targetId) && ids.size >= limit
     },
