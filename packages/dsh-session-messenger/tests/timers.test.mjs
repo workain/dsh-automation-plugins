@@ -15,6 +15,8 @@ const STANDS_IN = { ...all('ok'), archive: 'tenant-admin-required' }
 const listOnly = code => ({ ...all(code), list: 'ok' })
 const OLD = 'timer-from-older-build', NOT_FOUND = 'timer-people-not-found', HOST = 'timer-host-too-old', PLUGIN = 'timer-plugin-too-old', NOBODY = 'timer-set-by-no-person'
 const KINDS = ['schedule', 'goal', 'extended-schedule']
+/** What a refusal adds if a person wrote in a turn that somebody else is behind who may not act any more. */
+const NEW_TURN = '. This turn also works for somebody who may not act any more. Once it has ended, a new message from a person starts a turn without them.'
 const byAlice = [{ principal: alice }], byBob = [{ principal: admin }]
 const here = (h, agent) => ({ sessionId: agent.id, turn: h.turns.get(agent.id) })
 /** A message that a plugin queued in Bob's name, because Alice's turn asked for it. */
@@ -26,7 +28,8 @@ async function ready(t, { records = true, tenancy = true, ...options } = {}) {
   if (records !== null) h.ctx.provide('schedule', { recordsSetters: records })
   for (const id of ['a', 'b', 'c', 'old']) h[id] = h.session(id)
   if (!tenancy) return h
-  h.request(ADMIN, 'admin'); h.request(OTHER, 'admin'); h.policy(POLICY)
+  h.request(ADMIN, 'admin'); if (!options.files) h.request(OTHER, 'admin')
+  h.policy(POLICY)
   h.turn(h.a, byPerson(alice)); h.turn(h.b, byPerson(admin))
   return h
 }
@@ -221,7 +224,7 @@ test('a person who answers an agent\'s question must be allowed to act now, and 
   h.turn(h.c, { ...byPerson(admin), via: 'agent', cause: answered }); assert.deepEqual(await can(h, h.c), all('person-stopped'), 'also in what this turn starts')
   h.turn(h.b, reply(admin)); assert.deepEqual(await can(h, h.b), STANDS_IN, 'another person answers')
   // Into the turn that asked, which Bob started himself.
-  h.turn(h.b, byPerson(admin)); h.message(h.b, reply(alice)); assert.deepEqual(await can(h, h.b), all('person-stopped'))
+  h.turn(h.b, byPerson(admin)); h.message(h.b, reply(alice)); assert.deepEqual(await can(h, h.b), all(`person-stopped${NEW_TURN}`))
   h.turn(h.b, reply(alice))
   h.policy({ ...POLICY, members: { [ADMIN]: 'admin' } }); assert.deepEqual(await can(h, h.b), all('person-not-a-member'))
   h.policy({ ...POLICY, members: { [ADMIN]: 'admin', [OTHER]: 'member' } }); assert.deepEqual(await can(h, h.b), STANDS_IN, 'the role of today, not the recorded one')
@@ -366,6 +369,94 @@ test('one check reads each turn once and stops at the bound, and what it has rea
   // Fill what the plugin keeps for all sessions, 1000 turns. Meanwhile `b` goes on needing its 50 old ones and a new one.
   for (let from = 300; from < 900; from += 200) await list(h.old, lists(h.old, turns.slice(from, from + 200)))
   for (const ref of turns.slice(900, 980)) assert.equal(await list(h.b, [...turns.slice(0, 50), ref]), 'ok', 'a new one does not push out the old ones of the same check')
+})
+
+// Alice owns `a`, and only stands in there when a timer fires. Then somebody else writes into that turn while it runs.
+const byBobsTimer = { kind: 'schedule', setBy: byBob }
+/** Between two steps of the open turn: what is read from here on has joined it. */
+const step = (h, agent) => { agent.session.append('step/end', { turn: h.turns.get(agent.id), step: 1 }) }
+const joins = (h, agent, principal) => { step(h, agent); h.message(agent, byPerson(principal)) }
+
+for (const gone of ['stopped', 'removed', 'absent']) test(`somebody writes into a turn that set a timer: the owner who stood in before is ${gone}`, async (t) => {
+  // Alice was here 20 days ago, Bob today.
+  const old = Date.now() - 20 * DAY, h = await ready(t, gone === 'absent' ? { files: { 'last-seen.json': { v: 1, ws: '3', since: old, seen: { [OTHER]: old } } } } : {})
+  const PRESENT = { ...POLICY, absentDays: 30 }
+  const [change, reason] = { stopped: [{ stoppedPeople: [OTHER] }, 'person-stopped'], removed: [{ members: { [ADMIN]: 'admin' } }, 'person-not-a-member'], absent: [{ absentDays: 10 }, 'person-absent'] }[gone]
+  h.turn(h.a, byBobsTimer); const alone = here(h, h.a)
+  h.turn(h.a, byPerson(alice)); h.turn(h.a, byBobsTimer); joins(h, h.a, admin); const joined = here(h, h.a)
+  for (const [name, ref] of [['nobody joined', alone], ['Bob joined', joined]]) for (const kind of KINDS) for (const agent of [h.a, h.b]) {
+    const where = `${kind}, ${name}, fires in ${agent.id}`
+    h.policy(PRESENT); h.turn(agent, { kind, setBy: [ref] }); assert.deepEqual(await can(h, agent), STANDS_IN, where)
+    h.policy({ ...PRESENT, ...change }); assert.deepEqual(await can(h, agent), all(reason), where)
+  }
+})
+
+test('two people join one after the other: each of them and the one who stood in before count', async (t) => {
+  const h = await ready(t), members = { ...POLICY.members, [MEMBER]: 'member' }
+  h.request(MEMBER, 'member'); h.policy({ ...POLICY, members })
+  h.turn(h.a, byBobsTimer); joins(h, h.a, admin); joins(h, h.a, member); joins(h, h.a, admin)
+  h.turn(h.b, { kind: 'schedule', setBy: [here(h, h.a)] }); assert.deepEqual(await can(h, h.b), STANDS_IN)
+  for (const who of [OTHER, ADMIN, MEMBER]) { h.policy({ ...POLICY, members, stoppedPeople: [who] }); assert.deepEqual(await can(h, h.b), all('person-stopped'), who) }
+  h.policy({ ...POLICY, members, stoppedPeople: ['77'] }); assert.deepEqual(await can(h, h.b), STANDS_IN)
+})
+
+test('somebody writes into a turn whose earlier owner may not act any more: refused, and told that a new message helps', async (t) => {
+  const h = await ready(t)
+  h.turn(h.a, byBobsTimer); stop(h, OTHER); assert.deepEqual(await can(h, h.a), all('person-stopped'), 'nobody has written, so nobody needs the sentence')
+  joins(h, h.a, admin); assert.deepEqual(await can(h, h.a), all(`person-stopped${NEW_TURN}`))
+  assert.ok(h.logs.some(line => line.endsWith(`send by session a for person ${OTHER} refused: person-stopped`)), 'the log keeps the code alone')
+  h.policy({ ...POLICY, members: { [ADMIN]: 'admin' } }); assert.deepEqual(await can(h, h.a), all(`person-not-a-member${NEW_TURN}`))
+  stop(h, OTHER); h.turn(h.a, byPerson(admin)); assert.deepEqual(await can(h, h.a), all('ok'), 'the next message')
+  // One that arrives together with a waiting timer has joined nothing: no step ran before it.
+  h.turn(h.a, byPerson(alice)); h.turn(h.a, byBobsTimer, byPerson(admin)); assert.deepEqual(await can(h, h.a), STANDS_IN)
+  joins(h, h.a, admin); assert.deepEqual(await can(h, h.a), STANDS_IN)
+  // Whoever is stopped and wrote in the turn is told nothing else than before.
+  h.turn(h.b, { kind: 'schedule', setBy: byAlice }); joins(h, h.b, alice); assert.deepEqual(await can(h, h.b), all('person-stopped'))
+  h.turn(h.b, byPerson(alice)); assert.deepEqual(await can(h, h.b), all('person-stopped'))
+})
+
+test('the earlier owner counts only where they stood in', async (t) => {
+  const h = await ready(t), late = (agent) => { const setBy = [here(h, agent)]; h.turn(h.b, byPerson(admin)); h.turn(h.b, { kind: 'schedule', setBy }); return can(h, h.b) }
+  const again = () => { h.policy(POLICY); h.turn(h.a, byPerson(alice)) }
+  const { messageId } = await (async () => { again(); return h.call(h.b, 'send', { sessionId: 'a', message: 'x' }) })()
+  assert.ok(messageId)
+  // A message of Bob's session acts for Bob, and one in his name too. Alice is behind neither.
+  h.turn(h.a, h.a.inbox.nextTurn.at(-1)); joins(h, h.a, admin); stop(h, OTHER); assert.deepEqual(await late(h.a), STANDS_IN, 'a message with a row')
+  again(); h.turn(h.a, because(h, h.b)); joins(h, h.a, admin); stop(h, OTHER); assert.deepEqual(await late(h.a), STANDS_IN, 'a message in Bob\'s name')
+  // She stands in where an answer or nothing but context started the turn.
+  again(); h.turn(h.a, { kind: 'user-question-reply', callId: 'c', outcome: 'answered', principal: admin }); joins(h, h.a, admin); stop(h, OTHER); assert.deepEqual(await late(h.a), all('person-stopped'), 'an answer')
+  again(); h.turn(h.a, { kind: 'plan-mode' }); joins(h, h.a, admin); stop(h, OTHER); assert.deepEqual(await late(h.a), all('person-stopped'), 'context')
+  // Not only a person can join: a message of Bob's session, one in his name, and a timer.
+  for (const [name, join] of [['a message with a row', async () => { await h.call(h.b, 'send', { sessionId: 'a', message: 'x' }); return h.a.inbox.nextTurn.at(-1) }], ['one in his name', () => because(h, h.b)]]) {
+    again(); h.turn(h.b, byPerson(admin)); const message = await join()
+    h.turn(h.a, { kind: 'user-question-reply', callId: 'c', outcome: 'answered', principal: admin }); step(h, h.a); h.message(h.a, message)
+    assert.deepEqual(await late(h.a), STANDS_IN, name); stop(h, OTHER); assert.deepEqual(await can(h, h.b), all('person-stopped'), name)
+  }
+  // Her own message makes her an author, as before.
+  again(); joins(h, h.a, admin); stop(h, OTHER); assert.deepEqual(await late(h.a), all('person-stopped'), 'her own message')
+})
+
+test('nobody ever wrote: whoever stood in for that reason counts too, and if nobody can be named the later turn may only list', async (t) => {
+  const h = await ready(t), made = async () => h.agents.get((await h.call(h.c, 'create')).sessionId)
+  const later = async (agent) => { const setBy = [here(h, agent)]; h.turn(agent, { kind: 'schedule', setBy }); return can(h, agent) }
+  // Created in a turn that Alice asked for.
+  h.turn(h.c, because(h, h.a)); const child = await made()
+  h.turn(child, byBobsTimer); joins(h, child, admin); assert.deepEqual(await later(child), STANDS_IN)
+  stop(h, OTHER); assert.deepEqual(await can(h, child), all('person-stopped'), 'the people of the call that created the session'); h.policy(POLICY)
+  // Only a message in Alice's name had come in, then one in Bob's name joins.
+  const d = h.session('d'); h.turn(d, { ...byPerson(alice), via: 'agent', cause: here(h, h.b) }); h.turn(d, byBobsTimer); step(h, d); h.message(d, because(h, h.b))
+  assert.deepEqual(await later(d), STANDS_IN); stop(h, OTHER); assert.deepEqual(await can(h, d), all('person-stopped'), 'a message in somebody\'s name'); h.policy(POLICY)
+  const e = h.session('e'); h.turn(e, byBobsTimer); assert.deepEqual(await can(h, e), all('no-identity')); joins(h, e, admin); assert.equal((await can(h, e)).send, 'ok')
+  assert.deepEqual(await later(e), listOnly('message-without-record')); assert.ok(h.logs.some(line => line.endsWith('session e may only list sessions: earlier owner of a turn unknown')))
+})
+
+test('a single-owner Host: somebody who joins a turn changes nothing', async (t) => {
+  const h = await ready(t, { tenancy: false }), local = { kind: 'user', rpcId: 'request-1' }
+  h.turn(h.a, local); h.turn(h.a, byBobsTimer); step(h, h.a); h.message(h.a, local); assert.deepEqual(await can(h, h.a), all('ok'))
+  h.turn(h.a, { kind: 'schedule', setBy: [here(h, h.a)] }); assert.deepEqual(await can(h, h.a), all('ok'))
+  // Somebody unknown wrote last, then the owner joins.
+  h.turn(h.a, byPerson({ kind: 'telegram-user', id: '5' })); h.turn(h.a, byBobsTimer); step(h, h.a); h.message(h.a, local)
+  h.turn(h.b, { ...local, via: 'agent', cause: here(h, h.a) }); assert.deepEqual(await can(h, h.b), all('ok'))
 })
 
 const SETTERS = new URL('../../dsh-extended-schedules/setters.js', import.meta.url)

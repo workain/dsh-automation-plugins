@@ -463,6 +463,71 @@ test('the timer service of build 53 and real agents: who set a timer counts when
   assert.match(JSON.stringify(first.messages), /from before this Host recorded who sets timers/)
 })
 
+/** The member owns `c`, and the admin joins a turn there while it runs. `setBy` is what dsh writes from workain/deepseek-harness#92 on. */
+async function joined(t, { joins, reminder = [{ sessionId: 'b', turn: 1 }], starts = 'schedule', ...options }) {
+  const h = await ready(t, options), b = await h.session('b'), c = await h.session('c')
+  h.ctx.provide('schedule', { recordsSetters: true })
+  await h.session('old')
+  h.ctx.tools.register({ name: 'wait', description: 'x', parameters: { type: 'object', additionalProperties: false, properties: {} },
+    output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
+    async execute() { if (joins) c.steer(createUserMessage({ content: [{ type: 'text', text: 'text' }], source: byPerson(admin) })); return 'waited' } })
+  const fires = (kind, setBy) => { c.followup(createUserMessage({ content: [{ type: 'text', text: 'text' }], source: { kind, setBy } })) }
+  say(b, admin); await turns(h, b, 1); say(c, member); await turns(h, c, 1)
+  h.play('c', starts === 'job' ? [h.job, ['wait', {}]] : [['wait', {}]], 'done')
+  fires('schedule', reminder); await turns(h, c, 2)
+  assert.deepEqual(from(h, c, 'user').map(({ data }) => data.source.principal.subjectId), joins ? [MEMBER, ADMIN] : [MEMBER])
+  /** The turn after it, on this Host or on a later one. */
+  const later = async (host = h, agent = c, target = 'old') => {
+    const count = host.events(agent, 'turn/end').length
+    host.play('c', [send(target)], 'done')
+    if (starts === 'job') await host.release(agent)
+    else agent.followup(createUserMessage({ content: [{ type: 'text', text: 'text' }], source: { kind: starts, setBy: starts === 'goal' ? [{ sessionId: 'c', turn: 2 }] : [...reminder, { sessionId: 'c', turn: 2 }] } }))
+    await turns(host, agent, count + 1)
+    const answer = host.answers(agent, 'send_session_message').at(-1)
+    return answer.status ?? answer.refused
+  }
+  return { h, c, later }
+}
+const STOPPED = 'Session access: person-stopped'
+for (const starts of ['schedule', 'goal', 'job']) for (const joins of [false, true]) test(`a reminder's turn starts a ${starts}, ${joins ? 'the admin joins it' : 'nobody joins it'}, and the member who owns the session is stopped`, async (t) => {
+  const { h, later } = await joined(t, { starts, joins })
+  if (starts !== 'job') assert.equal(await later(), 'accepted', 'while the member may act')
+  h.policy({ ...LISTED, stoppedPeople: [MEMBER] }); assert.equal(await later(), STOPPED)
+})
+test('the same where the member had set the reminder', async (t) => {
+  const { h, later } = await joined(t, { joins: true, reminder: [{ sessionId: 'c', turn: 1 }] })
+  assert.equal(await later(), 'accepted'); h.policy({ ...LISTED, stoppedPeople: [MEMBER] }); assert.equal(await later(), STOPPED)
+})
+
+/** dsh keeps the state of each session and goes on from there. `version` plays an earlier messenger, whose state had fewer fields. */
+const kept = version => async (ctx) => {
+  const { default: Cache } = await load('@deepseek-ai/dsh-session-projection-cache')
+  await ctx.plugin(Cache, { writeEveryEvents: 1, writeIntervalMs: 1000 })
+  if (version === undefined) return
+  const registry = ctx.get('sessionProjections'), { register } = registry
+  const less = ({ earlierOwner, ...state }) => ({ ...state, kept: state.kept.map(({ earlierOwner: _, ...record }) => record) })
+  registry.register = definition => register.call(registry, definition.key !== turnStateDefinition.key ? definition
+    : { ...definition, stateVersion: version, stateSchema: { parse: value => value, safeParse: data => ({ success: true, data }) }, init: (...args) => less(definition.init(...args)), apply: (state, event) => less(definition.apply(state, event)) })
+}
+test('a turn from before the update, the way back to the earlier version, and forward again: the log is read anew each time', async (t) => {
+  const { h: first, later } = await joined(t, { joins: true, mount: kept(8) })
+  let count = 0
+  /** The next Host on the files of the one before, once dsh has kept that one's state as version `stored`. */
+  const next = async (host, stored, version) => {
+    const file = join(host.root, 'storage/session_projcache/sessions/c.json')
+    await until(() => existsSync(file) && new RegExp(`"${turnStateDefinition.key}":\\s*\\{\\s*"ver":\\s*${stored}\\b`).test(readFileSync(file, 'utf8')), `the state of version ${stored}`)
+    const home = await crash(host, host.agents.get('c'))
+    const h = await ready(t, { home, mount: kept(version) }), target = `old-${++count}`
+    h.ctx.provide('schedule', { recordsSetters: true }); h.policy({ ...LISTED, stoppedPeople: [MEMBER] })
+    await h.session('b', true); await h.session(target)
+    return { h, answer: await later(h, await h.session('c', true), target) }
+  }
+  const second = await next(first, 8); assert.equal(second.answer, STOPPED)
+  // Only the kept state is played by an earlier version. The turn behind the timer is read from the log, by this one.
+  const third = await next(second.h, 9, 8); assert.equal(third.answer, STOPPED)
+  const fourth = await next(third.h, 8); assert.equal(fourth.answer, STOPPED)
+})
+
 test('every message kind that the installed dsh declares is on the messenger\'s list, or is left out on purpose', () => {
   const declared = new Set()
   for (const name of readdirSync(PACKAGES)) {
