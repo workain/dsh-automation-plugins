@@ -224,6 +224,19 @@ test('whoever a child without its ledger row still knows must be allowed to act,
   for (const act of [timer, queued]) for (const tool of [LIST, SEND]) assert.equal(reason(await act(tool)), 'person-stopped')
 })
 
+test('the turn after a job of a child without its ledger row acts for nobody either', async (t) => {
+  const { h, c } = await withChild(t)
+  for (const [key, row] of h.table('operations').entries()) if (row.sessionId === c.id) await h.table('operations').deleteMany([key])
+  // Its log names the admin, whom a plugin wrote for. That is not enough to act for them.
+  assert.equal((await use(h, c, SEND, { sessionId: 'a', message: 'x' }, { ...byPerson(admin), via: 'x', cause: { sessionId: 'a', turn: 1 } })).status, 'accepted')
+  h.play(c.id, [h.job], 'started', [[SEND, { operationId: 'after-the-job', sessionId: 'a', message: 'x' }]], 'done')
+  c.followup(message(OWNER)); await until(() => h.events(c, 'turn/end').length === 2 && c.status === 'idle', 'the turn that starts the job')
+  writeFileSync(join(h.own.path, 'release'), '')
+  await until(() => h.answers(c, SEND).length === 2 && c.status === 'idle', 'the turn after the job')
+  assert.equal(h.events(c, 'user/message').at(-1).data.source.kind, 'tool-jobs')
+  assert.equal(reason(h.answers(c, SEND)[1]), 'no-identity')
+})
+
 test('a child that is archived longer than receipts are kept and then restored has lost its row', async (t) => {
   let ahead = 0
   const system = Date.now, { h, a, c, id } = await withChild(t, { now: () => system() + ahead, limits: { receiptDays: 7 } })
