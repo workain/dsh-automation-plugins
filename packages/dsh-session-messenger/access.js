@@ -138,7 +138,8 @@ export function createAccess(ctx, { hostType, policies, readTurnState, receivedB
     const wrote = state.authors.filter(({ from }) => from === 'person').map(({ person }) => person.subjectId)
     const behind = turn.behind.map((actor) => {
       try { return vetted(actor) } catch (error) {
-        if (!(error instanceof Refusal) || !GONE.has(error.code) || wrote.length === 0 || wrote.includes(actor.subjectId)) throw error
+        // Without the identity plugin nobody is known, so a new message would not help either.
+        if (!(error instanceof Refusal) || !GONE.has(error.code) || identity?.organizationId === undefined || wrote.length === 0 || wrote.includes(actor.subjectId)) throw error
         throw Object.assign(new Refusal(error.code, NEW_TURN), { who: error.who })
       }
     })

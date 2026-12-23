@@ -207,6 +207,23 @@ test('a child that lost its ledger row acts for nobody until a person writes the
   assert.equal(reason(await child(h, c, {}, byPerson(member))), 'depth-limit')
 })
 
+test('whoever a child without its ledger row still knows must be allowed to act, also where its turns lead', async (t) => {
+  const { h, c } = await withChild(t), d = await h.session('d')
+  for (const [key, row] of h.table('operations').entries()) if (row.sessionId === c.id) await h.table('operations').deleteMany([key])
+  // The only trace of the admin is a message that a plugin queued in the child in their name.
+  assert.equal((await use(h, c, SEND, { sessionId: 'a', message: 'x' }, { ...byPerson(admin), via: 'x', cause: { sessionId: 'a', turn: 1 } })).status, 'accepted')
+  assert.equal(reason(await use(h, c, SEND, { sessionId: 'a', message: 'x' }, OWNER)), 'no-identity', 'a turn that nobody signed')
+  const [{ data: { turn } }] = h.events(c, 'turn/start').slice(-1), from = { sessionId: c.id, turn }
+  assert.equal((await use(h, d, SEND, { sessionId: 'a', message: 'x' }, byPerson(member))).status, 'accepted')
+  const timer = tool => use(h, d, tool, tool === SEND ? { sessionId: 'a', message: 'x' } : { operationId: undefined }, { kind: 'schedule', setBy: [from] })
+  const queued = tool => use(h, d, tool, tool === SEND ? { sessionId: 'a', message: 'x' } : { operationId: undefined }, { ...byPerson(member), via: 'x', cause: from })
+  const LIST = 'list_workspace_sessions'
+  assert.deepEqual([reason(await timer(SEND)), reason(await queued(SEND))], ['timer-people-not-found', 'message-without-record'])
+  assert.deepEqual([(await timer(LIST)).refused, (await queued(LIST)).refused], [undefined, undefined])
+  h.policy({ workspaceId: ORG, owner: ADMIN, members: { [ADMIN]: 'admin', [MEMBER]: 'member' }, noPerson: { default: 'allow' }, stoppedPeople: [ADMIN] })
+  for (const act of [timer, queued]) for (const tool of [LIST, SEND]) assert.equal(reason(await act(tool)), 'person-stopped')
+})
+
 test('a child that is archived longer than receipts are kept and then restored has lost its row', async (t) => {
   let ahead = 0
   const system = Date.now, { h, a, c, id } = await withChild(t, { now: () => system() + ahead, limits: { receiptDays: 7 } })
@@ -227,7 +244,7 @@ test('forward again after a return to an older version: with its files a child h
   // What the older version leaves: its own files, in its own version, without anything of the time before.
   for (const name of both) {
     const path = join(older, 'storage', name), file = JSON.parse(readFileSync(path, 'utf8'))
-    assert.equal(file.unit.version, 3)
+    assert.equal(file.unit.version, 4)
     writeFileSync(path, JSON.stringify({ ...file, unit: { ...file.unit, version: 2 }, tables: {} }))
   }
   const set = h.timer(a)
@@ -375,7 +392,8 @@ test('ledgers of 0.3.2 and of the unreleased 0.4.0 load, and their sessions work
       assert.ok(files.length > 0)
       for (const file of files) {
         const path = join(root, 'storage', file), text = readFileSync(path, 'utf8')
-        writeFileSync(path, text.replace(/("version":\s*)3\b/, `$1${version}`).replace(/,\s*"origin":\s*\{[^}]*\}/g, ''))
+        assert.match(text, /"version":\s*4\b/)
+        writeFileSync(path, text.replace(/("version":\s*)4\b/, `$1${version}`).replace(/,\s*"origin":\s*\{[^}]*\}/g, ''))
       }
     } })
     const h = await start(t, { home, attached: ids }), a = await h.session('a', true)

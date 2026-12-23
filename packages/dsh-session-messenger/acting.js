@@ -45,7 +45,8 @@ class TooFar extends Error {}
  * @returns `actors`, the people `behind` a queued message or a row, who must still be allowed to act too, the `sources` the policy
  *   is asked with, whether a `person` wrote in the turn, `why` it may only list sessions (empty if it may do more), the `rootTurns`
  *   that a create counts for and the `messageRoots` that a message counts for, whether its messages are `counted`,
- *   and what the log `shows`.
+ *   and what the log `shows`. A turn is `ownerless` if an agent created its session and nobody knows any more for whom: the active one
+ *   is refused then, and an earlier one counts as not found, except that the people it knows must still be allowed to act.
  * @throws {Refusal} when one of the people cannot be determined: all must be known.
  */
 export function actorsOf(state, { sessionId, host, policy, identity, now, recordsSetters, rowsOf, originOf, causeOf, oneTask, cut = false }) {
@@ -83,7 +84,7 @@ export function actorsOf(state, { sessionId, host, policy, identity, now, record
     busy.add(own)
     try {
       const result = done.get(own) ?? readTurn(id, log, node, step, own)
-      if (step + result.steps > MAX_STEPS) throw new TooFar()
+      if (step + result.steps > MAX_STEPS && !result.ownerless) throw new TooFar()
       done.set(own, result)
       return result
     } finally { busy.delete(own) }
@@ -102,7 +103,7 @@ export function actorsOf(state, { sessionId, host, policy, identity, now, record
 
   function readTurn(id, log, node, step, own) {
     const known = new Map(), sources = new Set(), shows = new Set(), rootTurns = new Set(), messageRoots = new Set(), why = new Set(), behind = new Map(), setters = new Map()
-    let person = false, steps = 0, direct = false, counted = false
+    let person = false, steps = 0, direct = false, counted = false, ownerless = false
     const add = (actors) => {
       if (!actors?.length) nobody()
       for (const actor of actors) {
@@ -114,21 +115,22 @@ export function actorsOf(state, { sessionId, host, policy, identity, now, record
     /** Who stood in while the first step ran. Somebody who wrote into the turn later is the owner by now. */
     const checkEarlier = () => {
       if (single || !node.earlierOwner) return
-      try { check(standing(node.earlierOwner)) } catch (error) {
+      try { check(standing(node.earlierOwner, () => why.add(WHY.owner))) } catch (error) {
         if (!(error instanceof Refusal)) throw error
         why.add(WHY.owner)
       }
     }
-    const owner = () => { checkEarlier(); return standing(node.owner) }
+    const owner = () => { checkEarlier(); return standing(node.owner, () => { ownerless = true }) }
     const from = (source, shown = source) => { sources.add(source); shows.add(shown) }
     const root = (all, messages = all) => { for (const item of all) rootTurns.add(item); for (const item of messages) messageRoots.add(item) }
-    const standing = ({ writer, local, webhook, via }) => {
+    /** @param lost is called when nobody knows whom the owner acts for. Then whoever is returned must be allowed to act, and no more. */
+    const standing = ({ writer, local, webhook, via }, lost) => {
       if (single) return local || writer === null ? [OWNER] : written(writer)
       if (writer) return capped(written(writer))
       const creator = originOf(id)
       if (creator?.actors) { checkRow(creator); return capped(creator.actors) }
       // An agent created this session and nobody knows any more for whom. No later message without a person changes that.
-      if (log.recorded) nobody()
+      if (log.recorded) lost()
       // A fork copies the history, but not the row that says who is behind its source.
       if (log.session.inherited > 0) why.add(WHY.fork)
       if (webhook !== null) return capped(behindWebhook(webhook))
@@ -148,15 +150,22 @@ export function actorsOf(state, { sessionId, host, policy, identity, now, record
     /** What the turn before says about this one: how far back it goes, who must still be allowed to act, and why it may only list. */
     const pass = (before) => { steps = Math.max(steps, before.steps + 1); for (const reason of before.why) why.add(reason); check(before.behind)
       for (const { ref, steps: far } of before.setters) setBefore(ref, far + 1) }
-    const tooFar = () => { if (step > 0) throw new TooFar() }
+    // An ownerless turn counts as not found anyway, so it keeps the people it knows.
+    const tooFar = () => { if (step > 0 && !ownerless) throw new TooFar() }
     /** The turn that `cause` names, if it and everyone behind it can be found. */
     const causing = (cause) => {
       if (cause === null) return undefined
       if (step === MAX_STEPS) return tooFar()
-      try { return readRef(cause, step + 1) } catch (error) {
+      let before
+      try { before = readRef(cause, step + 1) } catch (error) {
         if (error instanceof TooFar) return tooFar()
         throw error
       }
+      if (!before?.ownerless) return before
+      // It counts as not found, but the people who are known must still be allowed to act.
+      check(before.actors); check(before.behind)
+      for (const { ref, steps: far } of before.setters) setBefore(ref, far + 1)
+      return undefined
     }
     /** Everyone behind that turn must still be allowed to act. `false` if they cannot be found. */
     const checkTurn = (ref) => {
@@ -212,6 +221,7 @@ export function actorsOf(state, { sessionId, host, policy, identity, now, record
       if (start === 'this turn') return
       counted = true
       if (start?.actors) {
+        if (start.ownerless) ownerless = true
         add(start.actors); root(start.rootTurns, start.messageRoots); pass(start)
         // Nobody wrote now, whoever wrote then. Without a person there either, both sources must be allowed.
         if (!start.person) for (const source of start.sources) sources.add(source)
@@ -273,7 +283,7 @@ export function actorsOf(state, { sessionId, host, policy, identity, now, record
     if (!counted) direct = true
     if (direct) { messageRoots.clear(); root([own]) }
     if (known.size > 64 || behind.size > 64 || rootTurns.size > 128) refuse('active-turn-unavailable-or-over-limit')
-    return { actors: [...known.values()], behind: [...behind.values()], setters: [...setters.values()], sources: [...sources], shows: [...shows], person, why: [...why], steps, counted: !direct,
+    return { actors: [...known.values()], behind: [...behind.values()], setters: [...setters.values()], sources: [...sources], shows: [...shows], person, ownerless, why: [...why], steps, counted: !direct,
       rootTurns: [...rootTurns], messageRoots: [...messageRoots] }
   }
 
@@ -296,17 +306,20 @@ export function actorsOf(state, { sessionId, host, policy, identity, now, record
       let before
       try { before = readRef(ref, at) } catch (error) { if (!(error instanceof TooFar)) throw error }
       if (before === undefined) { lost = true; continue }
-      for (const reason of before.why) why.add(reason)
+      if (before.ownerless) lost = true
+      else for (const reason of before.why) why.add(reason)
       for (const actor of [...before.behind, ...before.actors]) people.set(JSON.stringify(actor), actor)
       plan(before.setters, at)
     }
     if (lost) why.add(TIMER.lost)
     if (people.size > 64) refuse('active-turn-unavailable-or-over-limit')
-    const { setters, ...turn } = active
+    const { setters, ownerless, ...turn } = active
     return { ...turn, behind: [...people.values()], why: [...why] }
   }
 
-  return withSetters(read(sessionId, state, state, 0))
+  const active = read(sessionId, state, state, 0)
+  if (active.ownerless) nobody()
+  return withSetters(active)
 }
 
 /**

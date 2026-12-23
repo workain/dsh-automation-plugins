@@ -112,7 +112,7 @@ test('on an organization’s Host what needs approval in a child is refused at o
 
 test('no argument chooses permissions, people, the parent or an agent preset', async (t) => {
   const h = await start(t), a = await h.session('a')
-  for (const key of ['permissionPreset', 'preset', 'sandbox', 'approval', 'parentSessionId', 'parent', 'actors', 'agentPreset', 'depth', 'task']) {
+  for (const key of ['permissionPreset', 'preset', 'sandbox', 'approval', 'parentSessionId', 'parent', 'actors', 'agentPreset', 'depth']) {
     const { refused } = await child(h, a, { [key]: 'danger-full-access' })
     assert.match(refused, /invalid-arguments|additional|unrecognized|unexpected/i, key)
   }
@@ -312,6 +312,26 @@ test('the refusal names only sessions that this very turn may archive now', asyn
   h.agents.get(idle).send(message(byPerson(member)), 'next-turn', false)
   const { refused } = await refusal()
   assert.match(refused, /None that this turn may archive can be archived now/); assert.deepEqual(named({ refused }), [])
+})
+
+test('what changes while the refusal looks at the sessions counts: it names none that has started to work, was archived or may not be seen any more', async (t) => {
+  const h = await organization(t, { limits: { createsPerMinute: 100, createsPerRootTurn: 100, liveChildren: 5 } }), a = await h.session('a'), made = []
+  for (let i = 0; i < 5; i++) made.push((await child(h, a, {}, byPerson(member))).sessionId)
+  const [busy, archived, hidden, free, last] = made
+  const access = h.ctx.remoteAccess, decide = access.decide.bind(access)
+  let looked = false
+  access.decide = request => looked && request.principal.subjectId === MEMBER && request.resources.some(({ id }) => id === hidden) ? { kind: 'deny', reason: 'private' } : decide(request)
+  // The others have been looked at and were idle when the last one's turn comes.
+  h.ctx.on('workspace/session-activity', async ({ sessionId }, next) => {
+    if (sessionId === last && !looked) {
+      looked = true
+      h.play(busy, FOREVER); h.agents.get(busy).followup(message(byPerson(member))); await until(() => h.agents.get(busy).status === 'running')
+      h.archived.push(archived)
+    }
+    return next()
+  })
+  const answer = await child(h, a, {}, byPerson(member))
+  assert.equal(looked, true); assert.equal(reason(answer), 'child-limit'); assert.deepEqual(named(answer), [free, last])
 })
 
 test('with a higher limit the refusal names eight and says how many more there are', async (t) => {

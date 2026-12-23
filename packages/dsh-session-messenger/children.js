@@ -1,6 +1,7 @@
 import { createRequire } from 'node:module'
 import { isAbsolute } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { hasMessage } from './tasks.js'
 
 /**
  * The sessions that agents create: the origin record in the log of each, the permissions of a child, and the repair of
@@ -15,7 +16,8 @@ const fail = code => { throw new Error(`Session lifecycle: ${code}`) }
 
 /** What the ledger row of a created session keeps for the record and for the limits. */
 export const madeSchema = z => z.object({ child: z.boolean(), depth: z.number().int().nonnegative().max(1000), counted: z.boolean(),
-  operationId: z.string().min(1).max(128), preset: z.string().min(1).max(256).nullable(), sandbox: z.string().min(1).max(64).nullable(), never: z.boolean() }).strict()
+  operationId: z.string().min(1).max(128), preset: z.string().min(1).max(256).nullable(), sandbox: z.string().min(1).max(64).nullable(), never: z.boolean(),
+  taskMessageId: z.string().min(1).max(256).optional() }).strict()
 
 /** The projection `workainSession/origin`. List rows get the parent and the depth of a child, and `null` for every other session. */
 export function originDefinition(z) {
@@ -51,8 +53,9 @@ async function pluginRecords(ctx) {
  * @param rowOf reads the ledger row of the call that created a session.
  * @param recordOf reads the origin record from a session's own part of its log, or `null`.
  * @param readTurnState reads the turn state of a session.
+ * @param tasks the first messages of sessions that were created with a task (tasks.js).
  */
-export function createChildren(ctx, { operations, rowOf, recordOf, readTurnState, hostType, loadAppend = () => pluginRecords(ctx) }) {
+export function createChildren(ctx, { operations, rowOf, recordOf, readTurnState, hostType, tasks, loadAppend = () => pluginRecords(ctx) }) {
   const stopping = new AbortController()
   /** What to call if the creator's permissions are no longer the reserved ones, by the id of a session that is being created. */
   const creating = new Map()
@@ -74,7 +77,7 @@ export function createChildren(ctx, { operations, rowOf, recordOf, readTurnState
   }
 
   /**
-   * The permissions a child of this session gets: its creator's preset, and on an organization's Host approval `never`,
+   * The permissions that a child of this session gets, and any other session that it creates with a task: its creator's preset, and on an organization's Host approval `never`,
    * because nobody can answer a question there.
    * @param root the folder that the child's sandbox will have.
    */
@@ -94,12 +97,17 @@ export function createChildren(ctx, { operations, rowOf, recordOf, readTurnState
     return { preset, sandbox: mode, never }
   }
 
-  /** Set them on a session that has not worked yet, and make sure that they apply. */
-  function setPermissions(session, { preset, sandbox: mode, never }) {
+  /** Make sure that a session has these permissions. */
+  function confirmPermissions(session, { preset, sandbox: mode, never }) {
     const { presets, approval, sandbox } = permissionServices()
+    if (sandbox.resolve({ session }).mode !== mode || (never ? approval.overrideOf(session) !== 'never' : presets.current(session) !== preset)) fail('permissions-not-confirmed')
+  }
+  /** Set them on a session that has not worked yet, and make sure that they apply. */
+  function setPermissions(session, origin) {
+    const { presets, approval } = permissionServices(), { preset, never } = origin
     presets.set(session, preset)
     if (never && approval.overrideOf(session) !== 'never') session.append('approval/policy', { policy: 'never' })
-    if (sandbox.resolve({ session }).mode !== mode || (never ? approval.overrideOf(session) !== 'never' : presets.current(session) !== preset)) fail('permissions-not-confirmed')
+    confirmPermissions(session, origin)
   }
 
   /**
@@ -125,7 +133,7 @@ export function createChildren(ctx, { operations, rowOf, recordOf, readTurnState
   }
 
   /**
-   * Give a created session what its row says: a child its permissions, then every session its record. The record comes last and
+   * Give a created session what its row says: its permissions if it gets its creator's, then every session its record. The record comes last and
    * nothing is awaited in between, so a session that has one, also in a log that a stop cut off, has its permissions.
    */
   async function finish({ id, session }) {
@@ -140,11 +148,11 @@ export function createChildren(ctx, { operations, rowOf, recordOf, readTurnState
       const { origin } = row, wrote = personWrote(session)
       if (wrote === undefined) return
       // A person who writes in it has taken it over, with the permissions that they see there.
-      if (origin.child && !wrote) { requireUnchanged(creator, session, origin); compared = true; setPermissions(session, origin) }
+      if (origin.preset !== null && !wrote) { requireUnchanged(creator, session, origin); compared = true; setPermissions(session, origin) }
       append(session, ORIGIN_RECORD, { version: 1, child: origin.child, parentSessionId: row.sender, workspaceId: row.workspaceId,
-        operationId: origin.operationId, depth: origin.depth, taskMessageId: null, permissionPreset: origin.preset })
+        operationId: origin.operationId, depth: origin.depth, taskMessageId: origin.taskMessageId ?? null, permissionPreset: origin.preset })
     }
-    if (!first.origin.child || personWrote(session)) return complete()
+    if (first.origin.preset === null || personWrote(session)) return complete()
     try { await withCreator(first.sender, complete) } catch (error) {
       if (!compared) creating.get(id)?.()
       throw error
@@ -156,9 +164,9 @@ export function createChildren(ctx, { operations, rowOf, recordOf, readTurnState
     try { await finish(agent) } catch (error) { warn(`the creation of session ${agent.id} could not be finished: ${error.message}`) }
   }
 
-  /** Whether this child never got its permissions. It may have wider ones than its creator, so no agent may use it. */
+  /** Whether this session never got its creator's permissions. It may have wider ones than its creator, so no agent may use it. */
   function unfinished(session) {
-    return rowOf(session.id)?.origin?.child === true && !recordOf(session) && personWrote(session) !== true
+    return (rowOf(session.id)?.origin?.preset ?? null) !== null && !recordOf(session) && personWrote(session) !== true
   }
 
   /** The depth in the record and in the row can differ after damage. Then the higher one counts. */
@@ -171,6 +179,62 @@ export function createChildren(ctx, { operations, rowOf, recordOf, readTurnState
   }
   const attached = id => ctx.workspaceRegistry.list().some(workspace => workspace.sessionIds.includes(id))
 
+  /** What became of a task when the Host stopped. It is not sent later: the rights may have changed since. */
+  async function taskOf(sessionId, messageId) {
+    try {
+      const events = ctx.sessions.get(sessionId)?.snapshotEvents() ?? (await storedLog(sessionId)).events
+      return hasMessage(events, messageId) ? 'sent' : 'not-sent'
+    } catch (error) {
+      stopping.signal.throwIfAborted()
+      warn(`the log of session ${sessionId} could not be searched for its task: ${error.message}`)
+      return 'unknown'
+    }
+  }
+  /** The complete log from the storage: `observeSession` adds events that are not stored yet. */
+  async function storedLog(id) {
+    const handle = await ctx.get('sessionPersistence').open(id, 'read', { signal: stopping.signal })
+    try { return { header: handle.header, inherited: handle.inheritedEventCount, events: (await handle.read(0, undefined, { signal: stopping.signal })).events } } finally { await handle.close() }
+  }
+
+  /** Sessions that are being created with a task. They count before the task is in the inbox. */
+  const starting = new Set()
+  /** The last message that this plugin woke an open session with. dsh starts on it later if the session is busy with maintenance. */
+  const woken = new WeakMap()
+  /** The ids of the sessions that agents created and that work right now on this Host, or are about to. A message that only waits, as after a stop, starts nothing. */
+  function running() {
+    const ids = new Set(starting), created = new Set()
+    for (const [, row] of operations.entries()) if (row.kind === 'create' && row.status !== 'rejected') created.add(row.sessionId)
+    for (const agent of ctx.agents.list?.() ?? []) {
+      if (!created.has(agent.id) && !recordOf(agent.session)) continue
+      if (agent.status !== 'idle' || (agent.inbox.nextTurn.some(({ id }) => id === woken.get(agent)) && !ctx.workspaceRegistry.archivedSessionIds.includes(agent.id))) ids.add(agent.id)
+    }
+    return ids
+  }
+  /**
+   * The places of `runningPerHost`. A check and what it admits, `hold` or the message itself, belong in one lock.
+   */
+  const places = {
+    /** Whether there is no place for one more. */
+    full: limit => running().size >= limit,
+    /**
+     * Whether a message must not go out, because it would start one more session that an agent created. A session that works
+     * already has its place. The exception is a session that counts (`origin.counted`): it may always write to its creator.
+     * Its creator has a lower depth, so with a depth of 1 that one has no such way up itself, and at most twice the limit work.
+     * An ordinary session that a person asked for has depth 0 whatever created it, so chains of them have no end.
+     */
+    refuses(limit, senderId, targetId) {
+      const from = rowOf(senderId)
+      if (!places.created(targetId) || (from?.origin?.counted && from.sender === targetId)) return false
+      const ids = running()
+      return !ids.has(targetId) && ids.size >= limit
+    },
+    /** Keep a place for a new session until the returned function is called, which is when its task is in the inbox or was given up. */
+    hold(sessionId) { starting.add(sessionId); return () => { starting.delete(sessionId) } },
+    /** Call right after the message went into the inbox. */
+    woke(agent, messageId) { woken.set(agent, messageId) },
+    created: id => rowOf(id) !== undefined || Boolean(ctx.agents.get(id) && recordOf(ctx.agents.get(id).session)),
+  }
+
   /** Give creations that a stop cut off their result. Nothing is created again. */
   async function settle() {
     const open = [...operations.entries()].filter(([, row]) => row.kind === 'create' && row.status === 'reserved')
@@ -181,7 +245,14 @@ export function createChildren(ctx, { operations, rowOf, recordOf, readTurnState
       try {
         const exists = headers.has(row.sessionId) || attached(row.sessionId) || ctx.agents.get(row.sessionId) !== undefined
         stopping.signal.throwIfAborted()
-        await operations.put(key, exists ? { ...row, status: 'unknown', reason: 'stopped-during-creation', created: true } : { ...row, status: 'rejected', reason: 'session-not-created' })
+        const taskId = row.origin?.taskMessageId, task = taskId === undefined ? undefined : exists ? await taskOf(row.sessionId, taskId) : 'not-sent'
+        stopping.signal.throwIfAborted()
+        // The message first: as long as the creation is open, the next start looks at both again.
+        if (task) await tasks.settle(taskId, { sent: 'accepted', 'not-sent': 'rejected', unknown: 'unknown' }[task])
+        await operations.put(key, { ...row, ...(task ? { task } : {}), ...(!exists ? { status: 'rejected', reason: 'session-not-created' }
+          // The task goes last, so with it everything is done.
+          : task === 'sent' ? { status: 'completed', created: true }
+            : { status: 'unknown', reason: task === 'not-sent' ? 'task-not-sent' : 'stopped-during-creation', created: true }) })
       } catch (error) {
         if (stopping.signal.aborted) return
         warn(`the creation of session ${row.sessionId} could not be settled: ${error.message}`)
@@ -191,12 +262,11 @@ export function createChildren(ctx, { operations, rowOf, recordOf, readTurnState
 
   /**
    * The session list reads sessions that are not loaded from dsh's stored projections only. Write the missing ones again.
-   * The complete log comes from the storage: `observeSession` adds events that are not stored yet, and the row would be ahead of the log.
    */
   async function repairRows() {
-    const cache = ctx.get('sessionProjectionCache'), persistence = ctx.get('sessionPersistence')
+    const cache = ctx.get('sessionProjectionCache')
     const counts = { children: 0, missing: 0, repaired: 0, unfinished: 0, failed: 0 }
-    if (!cache || !persistence) return counts
+    if (!cache || !ctx.get('sessionPersistence')) return counts
     const shown = new Set(ctx.workspaceRegistry.list().flatMap(workspace => workspace.sessionIds))
     for (const id of ctx.workspaceRegistry.archivedSessionIds) shown.delete(id)
     const ids = [...operations.entries()].map(([, row]) => row).filter(row => row.kind === 'create' && row.origin?.child && row.status !== 'rejected' && shown.has(row.sessionId)).map(row => row.sessionId)
@@ -211,13 +281,11 @@ export function createChildren(ctx, { operations, rowOf, recordOf, readTurnState
         const parent = snapshot => snapshot?.values[ORIGIN_KEY]?.parentSessionId
         if (parent(cache.cachedSnapshot(header, [ORIGIN_KEY]))) continue
         counts.missing++
-        const handle = await persistence.open(id, 'read', { signal: stopping.signal })
-        let events
-        try { ({ events } = await handle.read(0, undefined, { signal: stopping.signal })) } finally { await handle.close() }
+        const { header: own, inherited, events } = await storedLog(id)
         stopping.signal.throwIfAborted()
         // A session that was opened meanwhile writes its own row.
         if (ctx.sessions.get(id)) continue
-        counts[parent(cache.coldSnapshot(handle.header, handle.inheritedEventCount, events)) ? 'repaired' : 'unfinished']++
+        counts[parent(cache.coldSnapshot(own, inherited, events)) ? 'repaired' : 'unfinished']++
       } catch (error) {
         if (stopping.signal.aborted) return counts
         counts.failed++
@@ -232,7 +300,7 @@ export function createChildren(ctx, { operations, rowOf, recordOf, readTurnState
   let settled = Promise.resolve(), repaired = Promise.resolve()
   return {
     recorded: session => recordOf(session) !== null,
-    permissionsFor, finish, finishOpened, unfinished, depthOf,
+    permissionsFor, finish, finishOpened, unfinished, depthOf, requireUnchanged, confirmPermissions, places,
     /** Create or finish a session. `changed` is called if its creator does not have the reserved permissions any more, or nobody can tell. */
     async during(sessionId, changed, run) {
       creating.set(sessionId, changed)

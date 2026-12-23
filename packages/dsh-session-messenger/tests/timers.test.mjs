@@ -460,6 +460,24 @@ test('somebody writes into a turn whose earlier owner may not act any more: refu
   h.turn(h.b, byPerson(alice)); assert.deepEqual(await can(h, h.b), all('person-stopped'))
 })
 
+test('the log names the person of a refusal that carries the sentence', async (t) => {
+  const h = await ready(t)
+  // The first refusal of this session, because the log leaves out a line that it had a moment ago.
+  h.turn(h.a, byBobsTimer); joins(h, h.a, admin); stop(h, OTHER); assert.deepEqual(await can(h, h.a), all(`person-stopped${NEW_TURN}`))
+  assert.ok(h.logs.some(line => line.endsWith(`send by session a for person ${OTHER} refused: person-stopped`)))
+})
+
+test('without the identity plugin a refusal does not say that a new message helps', async (t) => {
+  const h = await startHost(t, { tenancy: false, entries: ['@deepseek-ai/dsh-workain-identity', '@deepseek-ai/dsh-experimental-tenancy'] }), identity = h.mount.identity()
+  await identity; await h.mount.tenancy(); await h.mount.orgScope()
+  h.ctx.provide('schedule', { recordsSetters: true }); h.a = h.session('a'); h.old = h.session('old')
+  h.request(ADMIN, 'admin'); h.request(OTHER, 'admin'); stop(h, OTHER)
+  h.turn(h.a, byPerson(alice)); h.turn(h.a, byBobsTimer); joins(h, h.a, admin)
+  assert.deepEqual(await can(h, h.a), all(`person-stopped${NEW_TURN}`))
+  await identity.dispose(); assert.deepEqual(await can(h, h.a), all('no-identity'))
+  await h.mount.identity(); h.request(ADMIN, 'admin'); assert.deepEqual(await can(h, h.a), all(`person-stopped${NEW_TURN}`), 'and it is back')
+})
+
 test('the earlier owner counts only where they stood in', async (t) => {
   const h = await ready(t), late = (agent) => { const setBy = [here(h, agent)]; h.turn(h.b, byPerson(admin)); h.turn(h.b, { kind: 'schedule', setBy }); return can(h, h.b) }
   const again = () => { h.policy(POLICY); h.turn(h.a, byPerson(alice)) }

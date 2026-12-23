@@ -1,5 +1,5 @@
-/** What version 2 of both ledgers adds. Everything is optional, because rows of version 1 stay readable. Version 3 adds `origin` (children.js). */
-export const LEDGER_VERSION = 3
+/** What version 2 of both ledgers adds. Everything is optional, because rows of version 1 stay readable. Version 3 adds `origin` (children.js), version 4 tasks (tasks.js). */
+export const LEDGER_VERSION = 4
 export function addedFields(z) {
   const text = z.string().min(1).max(256)
   const person = z.object({ tenantId: text, subjectId: text, roles: z.array(text).max(8) }).strict()
@@ -74,6 +74,12 @@ export const inUse = (registry, row) => !registry.archivedSessionIds.includes(ro
  */
 export const liveChildren = (table, registry, sender) => [...table.entries()].map(([, row]) => row).filter(row => row.kind === 'create'
   && row.sender === sender && row.origin?.counted && row.status !== 'rejected' && (row.status === 'reserved' || inUse(registry, row)))
+
+/** Runs one reservation after the other: the check of the limits and the writing of what was reserved. */
+export function createLock() {
+  let tail = Promise.resolve()
+  return (run) => { const result = tail.then(run); tail = result.catch(() => {}); return result }
+}
 
 const SETTLED = new Set(['accepted', 'completed', 'rejected'])
 const EVERY = 60 * 60 * 1000
