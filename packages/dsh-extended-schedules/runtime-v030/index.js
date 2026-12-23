@@ -149,7 +149,7 @@ export async function apply(ctx) {
           const request=native.z.object({operation:native.z.string().max(32),ownerSessionId:schema.id.optional(),args:native.z.record(native.z.string(),native.z.unknown()).default({})}).strict().parse(JSON.parse(payload))
           const signal=invocation.signal
           if(request.operation==='bootstrap')return JSON.stringify(await bootstrap(this.ctx,signal,rights))
-          if(request.operation==='catalog')return JSON.stringify(uiCatalog({jobs,runs,authority,rights},signal))
+          if(request.operation==='catalog')return JSON.stringify(uiCatalog({jobs,runs,authority,rights,waits:engine.waits},signal))
           return JSON.stringify(await engine.invoke(request.operation,request.args,{kind:'human',ownerSessionId:request.ownerSessionId,invocation,signal,...(rights?{rights}:{})}))
         } catch(error) {
           throw new native.RemoteError('extended-schedules/request-failed',String(error.message).slice(0,2048),{code:error.code??'request-failed'})

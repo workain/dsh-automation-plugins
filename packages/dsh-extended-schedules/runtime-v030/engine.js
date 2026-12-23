@@ -9,6 +9,9 @@ const copy = value => structuredClone(value)
 const trim = (value,max=24000) => String(value ?? '').slice(0,max)
 /** Whether an edit does nothing but pause. */
 const pauses = (operation,args) => operation==='edit'&&args.patch?.active===false&&Object.keys(args.patch).length===1
+/** A due job whose session is busy; the tools show this text, the page has its own. */
+const WAITING='Due. It starts as soon as the run of another task in its session is over.'
+const SKIPPED='Earlier due times were skipped; this run is for the latest one.'
 const terminal = new Set(['completed','failed','cancelled','timed_out','unknown'])
 
 function refuseEdit() {
@@ -25,6 +28,14 @@ export function createEngine(ctx,deps) {
   const enqueue=fn=>{const p=tail.then(fn);tail=p.catch(()=>{});return p}
   const assertOpen=()=>{if(closed||poisoned)failure(closed?'plugin-unloaded':'storage-uncertain-reload-required')}
   async function put(table,key,value) {if(sealed)failure('plugin-storage-closed');if(poisoned)failure('storage-uncertain-reload-required');try{await table.put(key,value)}catch{poisoned=true;changed();failure('storage-uncertain-reload-required')}}
+  /** The session that every run of this job uses. A second run cannot start in it before the first is over. */
+  const sessionOf=job=>job.executor.kind==='existing'?job.executor.sessionId:job.executor.kind==='new_once'?job.reusedSessionId:undefined
+  function sessionBusy(job) {
+    const id=sessionOf(job)
+    return id!==undefined&&(workerBindings.has(id)||[...live].some(([runId,entry])=>(sessionOf(entry.job)??runs.get(runId)?.executorSessionId)===id))
+  }
+  /** Nothing is stored about waiting: the job just keeps its due time, so it also survives a stop of the Host. */
+  const waits=job=>job.active&&!job.activeRunId&&job.nextAt!==null&&job.nextAt<=now()&&sessionBusy(job)
   function jobOf(id,a,includeDeleted=false) {
     if(!validId(id))failure('invalid-job-id')
     const job=jobs.get(id)
@@ -72,7 +83,7 @@ export function createEngine(ctx,deps) {
   /** A stored job as the caller reads it. The page words an interruption in the reader's language; the tools have `lastIssue`. */
   function shown(job,a) {
     const interruption=a.kind==='human'?interruptionOf(runs,job):undefined
-    return {...(a.rights?a.rights.job(job):copy(job)),...(interruption?{interruption}:{})}
+    return {...(a.rights?a.rights.job(job):copy(job)),...(interruption?{interruption}:{}),...(waits(job)&&(!a.rights||a.rights.sees(sessionOf(job)))?{waiting:WAITING}:{})}
   }
   const shownRun=(run,job,a)=>a.rights?a.rights.run(run,job):copy(run)
   async function invoke(operation,args,inputActor) {
@@ -147,6 +158,7 @@ export function createEngine(ctx,deps) {
       if(operation==='create'&&([...jobs.entries()].filter(([,j])=>!j.deleted).length>=200||jobs.size>=10000))failure('job-capacity-reached')
       if(operation==='run'&&current.activeRunId)failure('job-already-running')
       if(operation==='run'&&current.lastStartedAt!==undefined&&now()-current.lastStartedAt<60000)failure('run-minimum-interval')
+      if(operation==='run'&&sessionBusy(current))failure('session-busy-with-another-task')
       if(operation==='delete'&&(current.active||current.activeRunId))failure('pause-and-settle-before-delete')
       if(operation==='cancel'&&!current.activeRunId)failure('job-has-no-active-run')
       let settleSetters
@@ -199,12 +211,13 @@ export function createEngine(ctx,deps) {
     if(trigger==='scheduled') {
       const advanced=timing.advance(job,time)
       run.occurrenceAt=advanced.occurrenceAt
+      if(advanced.occurrenceAt!==job.nextAt)run.reason=SKIPPED
       next={...next,nextAt:advanced.nextAt,active:advanced.nextAt!==null&&job.active}
     }
     // A crash between writes leaves a fenced job, never a replayable occurrence.
     await put(jobs,job.id,next)
     await put(runs,id,schema.run.parse(run))
-    const controller=new AbortController(),entry={controller,handle:undefined,job:copy(job),context:undefined,attribution:setters.attribution(job,runBy)}
+    const controller=new AbortController(),entry={controller,handle:undefined,job:copy(job),context:undefined,skipped:run.reason===SKIPPED,attribution:setters.attribution(job,runBy)}
     live.set(id,entry)
     entry.execution=Promise.resolve().then(()=>executeRun(id))
     void entry.execution.catch(error=>ctx.logger.warn(`extended schedule execution failed: ${trim(error.message,512)}`))
@@ -245,7 +258,8 @@ export function createEngine(ctx,deps) {
         const entry=live.get(id)
         await enqueue(async()=>{const run=runs.get(id),job=jobs.get(run.jobId)
           // The stop itself broke off the start: a cut run like any other, and no reason to switch the job off.
-          if(closed){if(!terminal.has(run.status))await put(runs,id,{...run,status:'unknown',deadlineHandled:true,reason:CUT.unknown});return}
+          // If a person or the deadline had broken it off before, the job goes off as it does without a stop.
+          if(closed&&!terminal.has(run.status)){await put(runs,id,{...run,status:'unknown',deadlineHandled:true,reason:CUT.unknown});return}
           await put(runs,id,{...run,status:'unknown',reason:trim(error.message,2048)})
           await put(jobs,job.id,{...job,active:false,lastIssue:'Execution admission outcome unknown; no automatic retry. Review this run before resuming.',updatedAt:now()});changed()
         })
@@ -272,10 +286,13 @@ export function createEngine(ctx,deps) {
       const status=entry?.superseded||cut?'cancelled':terminal.has(run.status)?run.status:(successful?'completed':cancelled?'cancelled':'failed')
       const reason=cut?CUT.cancelled:isCut(run)?run.reason:entry?.superseded?'Human input superseded this scheduled run.':typeof outcome.reason==='string'?outcome.reason:JSON.stringify(outcome.reason??{kind:'unknown'})
       const output=entry?.superseded?'Scheduled result suppressed after human steering.':run.reportDraft??outcome.output
-      const done=schema.run.parse({...run,status,finishedAt:now(),output:trim(output),reason:trim(reason,2048),...(outcome.usage?{usage:outcome.usage}:{})})
+      const done=schema.run.parse({...run,status,finishedAt:now(),output:trim(output),reason:entry?.skipped&&!isCut({reason})?`${trim(reason,1900)} (${SKIPPED})`:trim(reason,2048),...(outcome.usage?{usage:outcome.usage}:{})})
       await put(runs,id,done)
       if(job?.activeRunId===id) {
-        const next={...afterFinished(job),updatedAt:now()};delete next.activeRunId
+        const next={...afterFinished(job),updatedAt:now()}
+        // Cut off by the stop, here or while it was starting: the job keeps its run id, as after a kill. The next start then
+        // knows that it did not only wait. Without the id, a due time that has passed starts the job.
+        if(!isCut(done))delete next.activeRunId
         if(entry?.context?.cursorBySession&&successful)next.cursorBySession=copy(entry.context.cursorBySession)
         if(job.executor.kind==='new_once'&&done.executorSessionId)next.reusedSessionId=done.executorSessionId
         await put(jobs,job.id,next)
@@ -331,7 +348,8 @@ export function createEngine(ctx,deps) {
       if(job.deleted)continue
       let at
       if(job.activeRunId) {const run=runs.get(job.activeRunId);if(run&&!run.deadlineHandled)at=run.deadlineAt}
-      else if(job.active&&job.nextAt!==null)at=Math.max(job.nextAt,(job.lastStartedAt??-60000)+60000)
+      // A waiting job sets no time, or the clock would fire without end. The end of the other run calls `changed`.
+      else if(job.active&&job.nextAt!==null&&!sessionBusy(job))at=Math.max(job.nextAt,(job.lastStartedAt??-60000)+60000)
       if(at!==undefined)earliest=earliest===undefined?at:Math.min(earliest,at)
     }
     return earliest
@@ -339,6 +357,7 @@ export function createEngine(ctx,deps) {
     if(closed||poisoned)return
     return enqueue(async()=>{
       let count=0
+      const due=[]
       for(const [,job]of jobs.entries()) {
         signal.throwIfAborted();if(closed||poisoned)return
         if(job.deleted)continue
@@ -347,7 +366,14 @@ export function createEngine(ctx,deps) {
           if(run&&!run.deadlineHandled&&run.deadlineAt<=time)await requestCancel(run,'timed_out')
           continue
         }
-        if(!job.active||job.nextAt===null||job.nextAt>time||time-(job.lastStartedAt??-60000)<60000||count>=maxAdmissions)continue
+        if(!job.active||job.nextAt===null||job.nextAt>time||time-(job.lastStartedAt??-60000)<60000)continue
+        due.push(job)
+      }
+      // The longest waiting first, so that a frequent job cannot keep another one out of their session.
+      for(const job of due.sort((a,b)=>a.nextAt-b.nextAt)) {
+        signal.throwIfAborted();if(closed||poisoned)return
+        if(count>=maxAdmissions)break
+        if(sessionBusy(job))continue
         try{authority.workspace(job.ownerSessionId,job);await reserve(job,'scheduled',time);count++}
         catch(error){if(poisoned)throw error;await put(jobs,job.id,{...job,active:false,lastIssue:trim(error.message,512),updatedAt:now()})}
       }
@@ -373,8 +399,8 @@ export function createEngine(ctx,deps) {
       if(!job.activeRunId&&!cut)continue
       let next={...job,updatedAt:time};delete next.activeRunId
       if(cut&&!saysSo(next,run))next=afterCut(runs,next,run)
-      // A due time that passed while the Host was off is not made up for.
-      if(next.active&&next.nextAt<=time) {
+      // The run that was cut off counts for a due time that passed meanwhile. A job that only waited still starts.
+      if(job.activeRunId&&next.active&&next.nextAt<=time) {
         try{next.nextAt=timing.advance(next,time).nextAt;next.active=next.nextAt!==null}
         catch(error){next.active=false;next.lastIssue=trim(error.message,512)}
       }
@@ -450,7 +476,7 @@ export function createEngine(ctx,deps) {
       return fn({...selected,save:async patch=>{const current=runs.get(selected.run.id);await put(runs,current.id,schema.run.parse({...current,...patch}));changed()}})
     })
   }
-  return {invoke,source,initialize,announce,recordUpdate,isLive:id=>live.has(id),workerBindings,checkRun,supersede,forWorker,withWorker,
+  return {invoke,source,initialize,announce,recordUpdate,isLive:id=>live.has(id),waits,workerBindings,checkRun,supersede,forWorker,withWorker,
     configure({executors,clockRegistration}){adapters=executors;registration=clockRegistration},
     async close(){
       if(closePromise)return closePromise

@@ -288,8 +288,11 @@ test('unload cancels unclaimed mock delivery, drains receipt and permits durable
   const run = reopened.table('runs').get(admitted.runId);
   t.diagnostic(`After awaited unload/reopen: ${JSON.stringify({ status: run.status, finishedAt: run.finishedAt ?? null, activeRunId: reopened.table('jobs').get(created.id).activeRunId ?? null })}`);
   assert.ok(run.finishedAt, 'pending delivery must have a durable terminal receipt before storage closes');
-  assert.equal(reopened.table('jobs').get(created.id).activeRunId, undefined);
+  assert.equal(run.status, 'cancelled');
+  // Until the next start, which has to know that this job did not only wait.
+  assert.equal(reopened.table('jobs').get(created.id).activeRunId, run.id);
   await reopened.close();
+  await f.install(); assert.equal(JSON.parse(JSON.stringify(f.facility.get('extended_schedules').table('jobs').get(created.id))).activeRunId, undefined);
 });
 
 test('Remote marker, owner-only access, strict JSON and bootstrap filtering', async t => {

@@ -10,9 +10,10 @@ Operations:
 - `bootstrap` no owner required => `{workspaces:[{id,title,sessions:[{sessionId,title,status}]}],nativeClock:{extended:true},limits:{...}}`; counts/pages may be bounded. Owner selector chooses ordinary nonarchived session by exact ID (no invented IDs). Manual owner ID field allowed if more than shown.
 - `list` owner required, args `{offset?,limit?}` => `{jobs:[Job],total,nextOffset}` current authoritative workspace only.
 - `view` args `{id}` => `{job:Job,activeRun?:Run}`.
+- `list`, `view` and `catalog` add `waiting` (a text; in the catalog `true`) to a due job whose session is busy with another job, unless the person may not see that session.
 - `create` args `{operationId,spec}` => mutation `{status:'completed'|'unknown',job?:Job,id?,duplicate?,note?}`. Jobs default inactive; spec does NOT accept owner/workspace/id/revision, those are server-derived.
 - `edit` args `{id,expectedRevision,operationId,patch}` => same mutation; patch is subset of spec fields.
-- `run` args `{id,expectedRevision,operationId}` => mutation `{status,runId?,job?,note?}`; does not enable recurrence. May consume tokens, state clearly.
+- `run` args `{id,expectedRevision,operationId}` => mutation `{status,runId?,job?,note?}`; does not enable recurrence. May consume tokens, state clearly. `session-busy-with-another-task` is a refusal that wrote nothing.
 - `cancel` args `{id,expectedRevision,operationId}` => mutation with disposition (cannot safely interrupt shared root is possible).
 - `delete` args `{id,expectedRevision,operationId}` only inactive/not running, preserve run history => mutation.
 - `history` args `{id,offset?,limit?}` => `{runs:[Run],total,nextOffset}`.

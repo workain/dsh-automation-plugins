@@ -49,6 +49,10 @@ test('a refusal that wrote nothing frees the page; on a repeated request it prov
  const refused={ok:false,error:{code:'extended-schedules/request-failed',message:'Extended schedules: access-denied'}};
  answers.push(refused);await bridge.write('run','s',{id:'j'});
  assert.equal(bridge.getSnapshot().receipt.error,'denied');assert.equal(bridge.getSnapshot().receipt.locked,false);
+ const taken={ok:false,error:{code:'extended-schedules/request-failed',message:'Extended schedules: session-busy-with-another-task'}};
+ answers.push(taken);await bridge.write('run','s',{id:'j'});
+ assert.equal(bridge.getSnapshot().receipt.error,'sessionBusy');assert.equal(bridge.getSnapshot().receipt.locked,false);
+ answers.push({ok:false,error:{message:'network lost'}},taken);await bridge.write('run','s',{id:'j'});await bridge.receipt();assert.equal(bridge.getSnapshot().receipt.locked,true);bridge.abandon();
  answers.push({ok:false,error:{message:'network lost'}},refused);await bridge.write('run','s',{id:'j'});assert.equal(bridge.getSnapshot().receipt.locked,true);
  await bridge.receipt();assert.equal(bridge.getSnapshot().receipt.locked,true);
 })

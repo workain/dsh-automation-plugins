@@ -46,6 +46,8 @@ window.__ModuleLoader__.load({
       resolveFirst: 'Resolve or explicitly abandon the retained write first.', operation: 'Operation',
       retained: 'Receipt is retained while this plugin is mounted, including when this settings page is closed. Keep it open across reconnects; a full app reload loses this in-memory receipt.',
       extended: 'Extended', associated: 'Associated extended tasks', manage: 'Manage owner’s tasks', dismiss: 'Close', paused: 'Paused',
+      waiting: 'Due, but its session is busy with another task. It starts as soon as that run is over.',
+      sessionBusy: 'Not started: the session is busy with another task. Try again when that run is over.',
       denied: 'Not done: you may not do this here. Starting, changing or resuming a task needs the right to write in every session it uses.',
       restricted: 'You may not start, change or resume this task, because it uses a session that you may not use.',
       withheld: 'Details are not shown, because this run used a session that you may not read.',
@@ -95,6 +97,8 @@ window.__ModuleLoader__.load({
       resolveFirst: 'Сначала проверьте сохранённую запись или явно откажитесь от проверки.', operation: 'Операция',
       retained: 'Запрос хранится в памяти, пока плагин подключён, в том числе после закрытия настроек. Сохраняйте страницу при переподключении; полная перезагрузка приложения теряет запрос.',
       extended: 'Расширенные', associated: 'Связанные расширенные задачи', manage: 'Управлять задачами владельца', dismiss: 'Закрыть', paused: 'Приостановлена',
+      waiting: 'Срок наступил, но сессия занята другой задачей. Эта запустится, как только тот запуск закончится.',
+      sessionBusy: 'Не запущено: сессия занята другой задачей. Попробуйте снова, когда тот запуск закончится.',
       denied: 'Не выполнено: здесь у вас нет на это прав. Чтобы запустить, изменить или включить задание, нужно право писать во все сессии, которые оно использует.',
       restricted: 'Вы не можете запустить, изменить или включить это задание: оно использует сессию, которая вам недоступна.',
       withheld: 'Подробности не показаны: этот запуск использовал сессию, которую вам нельзя читать.',
@@ -244,8 +248,9 @@ window.__ModuleLoader__.load({
               || error.message === 'Extended schedules: revision-conflict-refresh-required';
             // The Host refuses before it writes. On a repeated request the first one may still have applied.
             const denied = first === true && ['Extended schedules: access-denied', 'Extended schedules: job-not-found'].includes(error.hostMessage);
-            publish({ receipt: { ...retained, busy: false, locked: !conflict && !denied, result: null,
-              error: conflict ? 'conflict' : denied ? 'denied' : message(error) }, version: state.version + 1 });
+            const sessionBusy = first === true && error.hostMessage === 'Extended schedules: session-busy-with-another-task';
+            publish({ receipt: { ...retained, busy: false, locked: !conflict && !denied && !sessionBusy, result: null,
+              error: conflict ? 'conflict' : denied ? 'denied' : sessionBusy ? 'sessionBusy' : message(error) }, version: state.version + 1 });
           }
         },
         abandon() { if (state.receipt && !state.receipt.busy) publish({ receipt: null, version: state.version + 1 }); },
@@ -351,6 +356,7 @@ window.__ModuleLoader__.load({
     function AmbientTasks({ items, t, onOwner, locked }) {
       return E('div', null, ...items.map(item => E('div', { className: 'es-ambient-task', key: item.id },
         E('strong', null, item.title), E('small', null, taskSummary(item, t)),
+        item.waiting ? E('small', null, t('waiting')) : null,
         E('small', null, t('owner'), ': ', item.ownerSessionId),
         issue(item, t) ? E('small', null, issue(item, t)) : null,
         onOwner ? E('button', { type: 'button', disabled: locked, onClick: () => onOwner(item.ownerSessionId) }, t('manage')) : null)));
@@ -527,7 +533,7 @@ window.__ModuleLoader__.load({
         E('details', null, E('summary', null, t('details')), E('pre', null, pretty(run))));
       const jobCard = job => E('article', { className: 'es-card', key: job.id },
         E('h3', null, job.title), E('p', null, job.id, ' · ', t(job.active ? 'active' : 'inactive'), ' · ', t('revision'), ': ', String(job.revision)),
-        E('p', null, t('nextAt'), ': ', timestamp(job.nextAt)), E('p', null, job.rrule),
+        E('p', null, t('nextAt'), ': ', timestamp(job.nextAt)), job.waiting ? E('p', null, t('waiting')) : null, E('p', null, job.rrule),
         issue(job, t) ? E('p', { role: 'note' }, issue(job, t)) : null,
         job.restricted === true ? E('p', { role: 'note' }, t('restricted')) : null,
         E('div', { className: 'es-row' },
@@ -553,8 +559,8 @@ window.__ModuleLoader__.load({
         E('p', { className: 'es-muted' }, t('catalogNote')),
         E('div', { className: 'es-row' }, button('refresh', refresh, loading || !b.ready || Boolean(b.receipt && b.receipt.busy)), button('newJob', () => { setEditing(null); setForm(fresh()); setCatalog({ providers: [], models: [] }); }, busy || !owner || !b.ready)),
         receipt ? E('section', { className: 'es-card', 'aria-live': 'polite' },
-          E('p', null, t(receipt.busy ? 'pending' : receipt.locked ? 'unknown' : receipt.error === 'conflict' || receipt.error === 'denied' ? receipt.error : 'completed')),
-          receipt.error && receipt.error !== 'conflict' && receipt.error !== 'denied' ? E('p', { role: 'alert' }, localError(receipt.error)) : null,
+          E('p', null, t(receipt.busy ? 'pending' : receipt.locked ? 'unknown' : ['conflict', 'denied', 'sessionBusy'].includes(receipt.error) ? receipt.error : 'completed')),
+          receipt.error && !['conflict', 'denied', 'sessionBusy'].includes(receipt.error) ? E('p', { role: 'alert' }, localError(receipt.error)) : null,
           E('p', null, t('operation'), ': ', receipt.request.operation, ' · ', t('operationId'), ': ', receipt.request.args.operationId),
           receipt.result ? E('div', null, E('strong', null, t('result')), E('pre', null, pretty(receipt.result))) : null,
           E('details', null, E('summary', null, t('request')), E('pre', null, receipt.text)),

@@ -1,7 +1,7 @@
 import {interruptionOf} from './interruptions.js'
 
 /** UI summaries; with `rights` only of jobs in sessions that the person may see. No activation, writes, model calls or native-task impersonation. */
-export function uiCatalog({jobs,runs,authority,rights},signal) {
+export function uiCatalog({jobs,runs,authority,rights,waits=()=>false},signal) {
   signal.throwIfAborted()
   const items=[],latestByJob=new Map()
   for(const [,run]of runs.entries()){const old=latestByJob.get(run.jobId);if(!old||old.startedAt<run.startedAt)latestByJob.set(run.jobId,run)}
@@ -16,7 +16,8 @@ export function uiCatalog({jobs,runs,authority,rights},signal) {
     items.push({id:job.id,title:job.title,ownerSessionId:job.ownerSessionId,sessionIds:[...new Set(sessionIds)],
       active:job.active,nextAt:job.nextAt,revision:job.revision,executorKind:job.executor.kind,
       provider:job.executor.provider??null,model:job.executor.model??null,
-      status:job.activeRunId?'running':job.active?'active':'paused',lastIssue:job.lastIssue??null,...(interruption?{interruption}:{})})
+      status:job.activeRunId?'running':job.active?'active':'paused',lastIssue:job.lastIssue??null,...(interruption?{interruption}:{}),
+      ...(waits(job)&&(!rights||rights.sees(job.executor.sessionId??job.reusedSessionId))?{waiting:true}:{})})
   }
   signal.throwIfAborted()
   return {items}

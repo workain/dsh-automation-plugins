@@ -99,9 +99,9 @@ async function safeRemove(dir) {
 }
 
 /** `after` is the folder of another fixture: this Host starts with a copy of its files, as after a kill. Its sessions are closed. */
-async function fixture(t, { lateHelpers = false, realClock = false, after } = {}) {
-  const dir = await realpath(await mkdtemp(join(tmpdir(), 'extended-native-execution-')));
-  if (after) await cp(after, dir, { recursive: true });
+async function fixture(t, { lateHelpers = false, realClock = false, after, inPlace = false } = {}) {
+  const dir = inPlace ? after : await realpath(await mkdtemp(join(tmpdir(), 'extended-native-execution-')));
+  if (after && !inPlace) await cp(after, dir, { recursive: true });
   const ctx = new cordis.Context();
   let extensionFiber, facility, backend;
   const created = [], clock = { registered: 0, disposed: 0 };
@@ -110,7 +110,7 @@ async function fixture(t, { lateHelpers = false, realClock = false, after } = {}
     await ctx.fiber.dispose();
     await facility?.closeAll();
     await backend?.close();
-    await safeRemove(dir);
+    if (!inPlace) await safeRemove(dir);
   });
   await ctx.plugin(loader.default);
   ctx.loader.builtins.workerPolicy = workerPolicy;
@@ -324,6 +324,19 @@ test('actual native clock provider publishes schedule and admits a complete boun
   assert.equal(f.provider.requests.length,4);
 });
 
+test('actual clock: two one-time jobs due in one session at the same moment both run, one after the other', {timeout:20000}, async t => {
+  const f=await fixture(t,{realClock:true});
+  f.provider.worker('ordinary',768);f.provider.worker('ordinary',768);
+  const at=new Date(Math.ceil(Date.now()/1000)*1000+2000).toISOString().replace(/[-:]|\.000/g,'');
+  const ids=[];
+  for(const n of [1,2])ids.push((await f.invoke('create',{spec:{...spec('existing'),title:`Job ${n}`,active:true,rrule:`DTSTART:${at}\nRRULE:FREQ=DAILY;COUNT=1`},operationId:`create-${n}`})).id);
+  const last=async id=>(await f.invoke('history',{id})).runs;
+  const rows=await until(async()=>{const all=(await Promise.all(ids.map(last))).flat();return all.length===2&&all.every(run=>run.finishedAt!==undefined)&&all.sort((a,b)=>a.startedAt-b.startedAt)},'both runs');
+  assert.deepEqual(rows.map(run=>run.status),['completed','completed'],JSON.stringify(rows.map(run=>run.output)));
+  assert.ok(rows[1].startedAt>=rows[0].finishedAt);assert.equal(rows[0].occurrenceAt,rows[1].occurrenceAt);
+  assert.equal(f.provider.requests.length,8);
+});
+
 test('actual new_once reuses its exact durable owned session on a second run', {timeout:20000}, async t => {
   const f=await fixture(t);
   f.provider.worker('selected-new_once');
@@ -534,3 +547,57 @@ test('only prompts of stored runs that are over leave a queue', { timeout: 20000
   const leftovers = createLeftovers(f.ctx); leftovers.open(runs, id => id === 'live'); t.after(() => leftovers.close());
   assert.deepEqual(waiting(f.owner).map(m => m.id), stays.map(m => m.id));
 });
+
+// Where the prompt is when the Host stops: in a turn of its own session, in a turn of an existing one, or still in that one's queue.
+// There the one request is the other work of that session, and the prompt itself never reaches the model.
+for (const where of ['new', 'new_once', 'subagent', 'existing', 'existing, still waiting']) for (const stop of ['clean stop', 'kill']) for (const starting of [false, true]) {
+  test(`a run cut off by a ${stop} does not ask the model again, also if a due time passed (${where}${starting ? ', while it starts' : ''})`, { timeout: 60000 }, async t => {
+    const real = Date.now.bind(Date), kind = where.split(',')[0]; let ahead = 0; t.mock.method(Date, 'now', () => real() + ahead);
+    for (const once of [true, false]) for (const passes of ['during the run', 'while the Host is off']) {
+      const f = await fixture(t), label = `${once ? 'one-time' : 'repeating'}, ${passes}`, free = Promise.withResolvers(), HOUR = 3_600_000;
+      // A turn that ends only with its session's abort, or at the end of this test.
+      const hangs = () => f.provider.plans.push(async function* ({ signal }) {
+        await Promise.race([free.promise, new Promise(resolve => signal?.addEventListener('abort', resolve, { once: true }))]); signal?.throwIfAborted(); yield* text('late answer'); });
+      hangs(); let others = 0;
+      if (where === 'existing, still waiting') { f.owner.followup(said('Long work')); others = 1; await until(() => f.provider.requests.length === 1, 'the session is busy'); }
+      const at = Math.ceil(Date.now() / 1000) * 1000 + HOUR, start = new Date(at).toISOString().replace(/[-:]|\.\d+/g, '');
+      const { id } = await f.invoke('create', { spec: { ...spec(kind), active: true, rrule: `DTSTART:${start}\nRRULE:FREQ=DAILY;INTERVAL=1${once ? ';COUNT=1' : ''}`, report: { sessionId: 'owner', wake: false } }, operationId: 'create' });
+      // Another plugin is slow when a session is created, or the existing one opens slowly.
+      const slow = Promise.withResolvers(); let held = 0;
+      if (starting && kind === 'existing') { const open = f.ctx.sessionController.resolveAgent; f.ctx.sessionController.resolveAgent = async id => { held++; await slow.promise; return open(id); }; }
+      else if (starting) f.ctx.on('agent/created', async () => { held++; await slow.promise; });
+      const { runId } = await f.invoke('run', { id, expectedRevision: 1, operationId: 'run' });
+      if (starting) { await until(() => held, 'the start is held'); assert.equal((await runOf(f, id, runId)).status, 'starting'); }
+      else await until(async () => (await runOf(f, id, runId)).status === 'running', label);
+      if (!others && !starting) await until(() => f.provider.requests.length === 1, 'the model is asked');
+      if (passes === 'during the run') ahead += HOUR + 5000;
+      let files;
+      if (stop === 'kill') {
+        for (const agent of f.created) await f.ctx.sessions.flush(agent.session);
+        files = await realpath(await mkdtemp(join(tmpdir(), 'extended-native-execution-'))); t.after(() => safeRemove(files)); await cp(f.dir, files, { recursive: true });
+      }
+      const stopped = f.unload(); if (starting) { await new Promise(resolve => setTimeout(resolve, 20)); slow.resolve(); } await stopped;
+      free.resolve(); await f.owner.whenIdle(); await f.ctx.sessions.flush(f.owner.session); await f.ctx.fiber.dispose();
+      const before = f.provider.requests.length, first = starting ? others : 1;
+      // The next Host finds what was on disk at the kill, in the same place.
+      if (files) { await rm(f.dir, { recursive: true }); await cp(files, f.dir, { recursive: true }); }
+      if (passes === 'while the Host is off') ahead += HOUR + 5000;
+      const next = await fixture(t, { after: f.dir, inPlace: true, lateHelpers: true }); next.workspace.sessionIds = f.workspace.sessionIds; await next.install();
+      await until(async () => (await runOf(next, id, runId)).reportState === 'delivered', `notice: ${label}`);
+      const due = () => next.clock.source.runDue({ now: Date.now(), signal: signal() });
+      await due(); await new Promise(resolve => setTimeout(resolve, 50));
+      const { job } = await next.invoke('view', { id });
+      assert.equal((await next.invoke('history', { id })).total, 1, label); assert.equal(before, first, label); assert.equal(next.provider.requests.length, 0, label);
+      const cut = await runOf(next, id, runId); assert.match(cut.reason, /^Interrupted: /);
+      if (!starting) assert.equal(cut.status, stop === 'kill' || where === 'existing' ? 'unknown' : 'cancelled');
+      assert.equal(job.active, !once, label); assert.equal(job.nextAt, once ? null : at + 24 * HOUR, label);
+      if (!once) {
+        // At its next due time it runs, as a new run: one more request.
+        ahead += 24 * HOUR; next.provider.plans.push(() => text('done')); await due();
+        await until(async () => { const { runs } = await next.invoke('history', { id }); return runs.length === 2 && runs.every(run => run.finishedAt !== undefined || run.id === runId); }, `next run: ${label}`);
+        assert.equal(next.provider.requests.length, 1, label);
+      }
+      await next.unload(); await next.ctx.fiber.dispose();
+    }
+  });
+}
