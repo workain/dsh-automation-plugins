@@ -46,6 +46,29 @@ test('the way back from rows with `behind`: 0.3.2 and the code before that field
   assert.deepEqual(rows(await startHost(t, { home: first.root })), written, 'nothing is lost')
 })
 
+test('rows of version 3, before tasks, are read; that version then refuses the ledger and leaves it as it is', async (t) => {
+  // The specs of the code before tasks: the same without the fields that came with them.
+  const before = (spec) => {
+    const { valueSchema } = spec.tables.operations ?? {}
+    return { ...spec, version: 3, compatibleVersions: [1, 2], ...(valueSchema ? { tables: { operations: { valueSchema: valueSchema.omit({ task: true }) } } } : {}) }
+  }
+  const first = await startHost(t); await first.stop()
+  const child = { ...operation, origin: { child: true, depth: 1, counted: true, operationId: 'x', preset: 'read-only', sandbox: 'read-only', never: true } }
+  await withDomains(first.root, before, async ([receipts, operations]) => {
+    await receipts.table('receipts').put('old', receipt); await operations.table('operations').put('old', child)
+  })
+  const h = await startHost(t, { home: first.root }), a = h.session('a'); h.session('b'); h.request(MEMBER, 'member')
+  assert.deepEqual([h.table('receipts').get('old'), h.table('operations').get('old')], [receipt, child])
+  h.turn(a, byPerson(member))
+  assert.equal((await h.call(a, 'send', { sessionId: 'b', message: 'x' })).status, 'accepted'); assert.equal((await h.call(a, 'create')).status, 'completed')
+  await h.stop()
+  for (const index of [0, 1]) {
+    const backend = new JsonStorageBackend(join(first.root, 'storage')), facility = new DomainFacility({ storage: { backend: { get: () => backend } }, emit() {}, logger: { error() {}, warn() {} } }, { backend: 'json' })
+    try { await assert.rejects(facility.open(before(specs[index])), { code: 'version-mismatch' }, 'each of the two files') } finally { await facility.closeAll(); await backend.close() }
+  }
+  await withDomains(first.root, spec => spec, async ([receipts, operations]) => { assert.deepEqual([receipts.table('receipts').size, operations.table('operations').size], [2, 2]) })
+})
+
 test('a row says for whom, from which source and in which root turn; a relayed one keeps those of its sender', async (t) => {
   const h = await startHost(t), a = h.session('a'), b = h.session('b')
   h.request(ADMIN, 'admin'); h.request(MEMBER, 'member')

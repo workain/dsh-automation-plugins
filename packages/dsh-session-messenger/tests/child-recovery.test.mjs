@@ -227,7 +227,7 @@ test('forward again after a return to an older version: with its files a child h
   // What the older version leaves: its own files, in its own version, without anything of the time before.
   for (const name of both) {
     const path = join(older, 'storage', name), file = JSON.parse(readFileSync(path, 'utf8'))
-    assert.equal(file.unit.version, 3)
+    assert.equal(file.unit.version, 4)
     writeFileSync(path, JSON.stringify({ ...file, unit: { ...file.unit, version: 2 }, tables: {} }))
   }
   const set = h.timer(a)
@@ -375,7 +375,8 @@ test('ledgers of 0.3.2 and of the unreleased 0.4.0 load, and their sessions work
       assert.ok(files.length > 0)
       for (const file of files) {
         const path = join(root, 'storage', file), text = readFileSync(path, 'utf8')
-        writeFileSync(path, text.replace(/("version":\s*)3\b/, `$1${version}`).replace(/,\s*"origin":\s*\{[^}]*\}/g, ''))
+        assert.match(text, /"version":\s*4\b/)
+        writeFileSync(path, text.replace(/("version":\s*)4\b/, `$1${version}`).replace(/,\s*"origin":\s*\{[^}]*\}/g, ''))
       }
     } })
     const h = await start(t, { home, attached: ids }), a = await h.session('a', true)
