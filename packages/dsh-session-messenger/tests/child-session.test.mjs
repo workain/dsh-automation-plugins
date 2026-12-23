@@ -410,6 +410,24 @@ test('a timer in a child that names all its earlier turns goes on after 20 deliv
   }
 })
 
+for (const joins of [false, true]) test(`a child ends with the owner who only stood in when a timer created it, ${joins ? 'although somebody else wrote into that turn' : 'and nobody else wrote'}`, async (t) => {
+  const h = await organization(t), a = await h.session('a'), b = await h.session('b')
+  h.ctx.tools.register({ name: 'wait', description: 'x', parameters: { type: 'object', additionalProperties: false, properties: {} },
+    output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
+    async execute() { if (joins) a.steer(message(byPerson(admin))); return 'waited' } })
+  // The member owns `a`. The admin set the timer in `b`, and joins its turn in `a` before the child is created.
+  for (const [agent, who] of [[a, member], [b, admin]]) { h.play(agent.id, 'done'); agent.followup(message(byPerson(who))); await until(() => h.events(agent, 'turn/end').length === 1 && agent.status === 'idle') }
+  h.play('a', [['wait', {}]], [[CREATE, { operationId: 'after-the-join', child: true, title: 'A child' }]], 'done')
+  a.followup(message(h.timer(b))); await until(() => h.events(a, 'turn/end').length === 2 && a.status === 'idle')
+  const c = h.agents.get(h.answers(a, CREATE).at(-1).sessionId), people = list => list.map(({ subjectId }) => subjectId)
+  assert.deepEqual([...new Set(people(row(h, c.id).actors))], [joins ? ADMIN : MEMBER])
+  assert.ok(people([...row(h, c.id).actors, ...row(h, c.id).behind]).includes(MEMBER), 'the row names who stood in')
+  const works = { list: 'ok', send: 'accepted', create: 'depth-limit', archive: 'completed' }, can = () => outcomes(h, c, b, h.timer(c, 'b'))
+  assert.deepEqual(await can(), works)
+  h.rules({ stoppedPeople: [MEMBER] }); assert.deepEqual(await can(), all('person-stopped'))
+  h.rules(); assert.deepEqual(await can(), works)
+})
+
 /** A fork of an idle session, as dsh makes it. */
 async function forkOf(h, source, id = 'fork') {
   const events = source.session.snapshotEvents(), boundary = events.length - 1
