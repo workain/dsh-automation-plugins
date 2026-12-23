@@ -104,8 +104,8 @@ export const causes = author => [author.cause, author.askedIn, ...(author.setBy 
 
 /** Of the messages that a turn is about to read: the timers and goals that may leave out somebody who set them, and whether a person wrote one. */
 export function firedTimers(state, messages) {
-  const authors = messages.filter(({ id, source }) => source?.kind !== 'schedule' || state?.fired.includes(id)).map(({ source }) => authorOf(source))
-  return { unknown: authors.filter(author => author?.unknown), person: authors.some(author => author?.from === 'person') }
+  const authors = messages.filter(({ id, source }) => source?.kind !== 'schedule' || state?.fired.includes(id)).map(({ source }) => ({ kind: source?.kind, ...authorOf(source) }))
+  return { unknown: authors.filter(({ unknown }) => unknown), person: authors.some(({ from }) => from === 'person') }
 }
 
 /** Keep the facts of a finished turn while a job or a subagent that it started can still report. */
