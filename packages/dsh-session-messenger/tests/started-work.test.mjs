@@ -1018,3 +1018,15 @@ for (const wrote of [true, false]) test(`known gap: stopping Alice does not stop
   h.policy({ ...BOTH, stoppedPeople: [OTHER] }); assert.deepEqual(await acts(h, h.c), ['person-stopped'], 'the turn itself')
   h.turn(h.c, UNSIGNED); assert.deepEqual(await acts(h, h.c), [REFUSED, `person ${ADMIN}`, 'other'])
 })
+
+test('somebody writes into a turn that the end of a job started: the owner did not stand in there, so they do not count', async (t) => {
+  const h = await ready(t), job = JOB.start
+  // The member asks for the job in the session of the colleague, who wrote there last and owns it.
+  h.request(OTHER, 'admin'); const members = { ...POLICY.members, [OTHER]: 'admin' }
+  h.policy({ ...POLICY, members }); h.turn(h.c, byPerson(tenant(OTHER, 'tenant-admin')))
+  h.turn(h.c, queued(member, { sessionId: 'b', turn: h.turns.get('b') })); const id = job(h, h.c)
+  h.turn(h.c, JOB.notice(h, h.c, id))
+  h.c.session.append('step/end', { turn: h.turns.get('c'), step: 1 }); h.message(h.c, byPerson(admin))
+  h.policy({ ...POLICY, members, stoppedPeople: [OTHER] }); assert.equal((await outcomes(h, h.c, h.old)).send, 'ok')
+  h.policy({ ...POLICY, members, stoppedPeople: [MEMBER] }); assert.match((await outcomes(h, h.c, h.old)).send, /^person-stopped/, 'the one who asked for the job')
+})
