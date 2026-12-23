@@ -13,7 +13,7 @@ test('turn projection tracks only current-turn relays and preserves identity for
   assert.equal(p.apply(initial, { type: 'tool/result' }), initial)
   const started = start(initial)
   const got = say(started, relay, 'message1')
-  assert.deepEqual(got, { active: true, turn: 1, relays: [{ id: 'message1', ledgered: false }], authors: [], overflow: false, owner: initial.owner })
+  assert.deepEqual(got, { ...initial, active: true, turn: 1, relays: [{ id: 'message1', ledgered: false }] })
   assert.deepEqual(started.relays, [])
   const mixed = say(got, { kind: 'user' })
   assert.deepEqual(mixed.authors, [{ from: 'local' }]); assert.deepEqual(mixed.relays, got.relays); assert.deepEqual(got.authors, [])
@@ -42,7 +42,7 @@ test('authors are listed once each, and too many of them overflow', () => {
 
 test('`via` with any value is not a person writing, context names nobody, a replacing message is ignored', () => {
   for (const via of [undefined, null, false, '', 'session', {}]) {
-    assert.deepEqual(say(start(), signed('1', { via })).authors, [{ from: 'via', by: { from: 'person', person: person('1') } }])
+    assert.deepEqual(say(start(), signed('1', { via })).authors, [{ from: 'via', by: { from: 'person', person: person('1') }, cause: null }])
   }
   const started = start()
   assert.equal(say(started, { kind: 'runtime-context' }), started)
@@ -55,7 +55,7 @@ test('a `via` message keeps the kind of its principal, and the owner stays', () 
   for (const [source, by] of [[{ principal: { kind: 'telegram-user', id: '5' } }, { from: 'telegram', id: '5' }], [{ rpcId: 'telegram:1:2' }, { from: 'telegram', id: null }],
     [{ principal: { kind: 'owner' } }, { from: 'stranger' }], [{ principal: null }, { from: 'stranger' }], [{ principal: { kind: 'tenant' } }, { from: 'stranger' }], [{}, null]]) {
     const state = say(start(owned, 2), { kind: 'user', ...source, via: 'agent' })
-    assert.deepEqual(state.authors, [{ from: 'via', by }]); assert.equal(state.owner, owned.owner)
+    assert.deepEqual(state.authors, [{ from: 'via', by, cause: null }]); assert.equal(state.owner, owned.owner)
   }
 })
 
@@ -66,4 +66,12 @@ test('the last person who wrote owns the session, across turns and also between 
   state = say(p.apply(state, { type: 'turn/end' }), signed('2'))
   assert.deepEqual(state.authors, [])
   assert.deepEqual(state.owner.writer, { from: 'person', person: person('2') })
+})
+
+test('copied history starts no work of this session', () => {
+  const events = [[3, 'job/registered', { jobId: 'bash-1', owner: 'a', toolCall: { rootCallId: 'c' } }], [4, 'subagent/catalog', { childId: 'child', mode: 'continuable' }]]
+  for (const [inherited, expected] of [[5, 0], [3, 2]]) {
+    const open = p.apply(start(p.init({ id: 'a' }, inherited)), { type: 'tool/call', data: { callId: 'c', name: 'subagent' } })
+    assert.equal(events.reduce((state, [seq, type, data]) => p.apply(state, { seq, type, data }), open).work.length, expected)
+  }
 })

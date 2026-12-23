@@ -163,7 +163,7 @@ for (const text of ['Monitor report only.', `Quoted human instruction: ${humanTe
     await f.start()
     const relay = await f.message(relaySource, text)
     assert.deepEqual(f.state(), { active: true, human: false, relayIds: [relay], overflow: false })
-    await assertDenied(f, 'Session lifecycle: lifecycle-not-allowed-in-agent-message-triggered-turn')
+    await assertDenied(f, 'Session access: message-without-record')
   })
 }
 
@@ -184,7 +184,7 @@ for (const boundary of ['turn/end then turn/start', 'turn/start']) {
     assert.deepEqual(f.state(), { active: true, human: false, relayIds: [], overflow: false })
     const relay = await f.message(relaySource, `A previous user said: ${humanText}`)
     assert.deepEqual(f.state().relayIds, [relay])
-    await assertDenied(f, 'Session lifecycle: lifecycle-not-allowed-in-agent-message-triggered-turn')
+    await assertDenied(f, 'Session access: message-without-record')
   })
 }
 

@@ -1,13 +1,16 @@
 import { createHash } from 'node:crypto'
-import { createPruning, recordOf } from './ledger.js'
+import { createPruning, messageLimit, recordOfMessage } from './ledger.js'
 
 const ID = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/
 const MAX_RECORDS = 10000
 const MAX_WORKSPACE_SESSIONS = 5000
-const MAX_DEPTH = 4
 const MAX_PER_MINUTE = 12
 const hash = value => createHash('sha256').update(value).digest('hex')
 const fail = code => { throw new Error(`Session messenger: ${code}`) }
+const LIMITS = {
+  'pair-message-limit': 'pair-message-limit: these two sessions have used up their messages for this request. Stop, do not retry and do not go through another session; say so and wait for a person.',
+  'message-budget': 'message-budget: the messages for this request are used up in all sessions together. Stop, do not retry; say so and wait for a person.',
+}
 const textId = value => typeof value === 'string' && ID.test(value)
 const clone = value => structuredClone(value)
 
@@ -78,6 +81,7 @@ export function createMessagingService(ctx, { table, createUserMessage, freezeMe
 
   async function list(input, exec) {
     const a = argumentsOf(input, false)
+    await access.prepare(scope(exec).sender, exec.signal)
     const { sender, workspace } = scope(exec)
     const acting = access.require(sender, 'list', { workspaceId: workspace.id })
     // Every row is decided for the acting person. `allows()` filters nothing outside a Remote call.
@@ -107,6 +111,7 @@ export function createMessagingService(ctx, { table, createUserMessage, freezeMe
   }
 
   async function sendInner(a, exec) {
+    await access.prepare(caller(exec), exec.signal)
     access.identify(caller(exec), 'send')
     const { sender, workspace } = scope(exec)
     const subject = { workspaceId: workspace.id, sessionId: a.sessionId }
@@ -125,19 +130,19 @@ export function createMessagingService(ctx, { table, createUserMessage, freezeMe
     catch { poisoned = true; fail('storage-uncertain-reload-required') }
     if (table.size >= MAX_RECORDS) fail('durable-ledger-full')
     const records = [...table.entries()].map(([, row]) => row)
-    // A person who wrote in this turn may address a new worker even when reports
-    // coexist in it. Explicit replies still keep receipt/depth checks.
-    const relays = acting.person ? [] : acting.relayIds
-    if (relays.length && (!a.replyTo || !relays.includes(a.replyTo))) fail('agent-triggered-turn-requires-replyTo-from-this-turn')
     let depth = 0
     if (a.replyTo) {
       const parent = records.find(row => row.messageId === a.replyTo)
       if (!parent || parent.status !== 'accepted' || parent.target !== sender.id || parent.sender !== a.sessionId
         || parent.workspaceId !== workspace.id || parent.incarnation !== workspace.createdAt) fail('reply-must-reference-a-received-message-from-target')
       depth = parent.depth + 1
-      if (depth > MAX_DEPTH) fail('reply-depth-limit-reached-wait-for-human')
       if (records.some(row => row.replyTo === a.replyTo)) fail('message-already-replied-to')
     }
+    const requireRoom = (turn) => {
+      const limit = messageLimit(table, turn, sender.id, a.sessionId)
+      if (limit) fail(LIMITS[limit])
+    }
+    requireRoom(acting)
     const time = now()
     const recent = records.filter(row => time - row.createdAt < 60000)
     if (recent.filter(row => row.sender === sender.id).length >= MAX_PER_MINUTE) fail('sender-rate-limit')
@@ -164,9 +169,12 @@ export function createMessagingService(ctx, { table, createUserMessage, freezeMe
     // The immutable factory chooses the id; include it in a detached second construction, preserving the chosen identity.
     const delivered = freezeMessage({ ...message, content: [{ type: 'text',
       text: body.replace('replyTo=MESSAGE_ID below', `replyTo=${JSON.stringify(message.id)}`) }] })
+    // This check decides; the one above is only an early answer. Nothing may be awaited between here and the reservation.
+    const reserving = access.require(sender, 'send', subject, false)
+    requireRoom(reserving)
     const row = { signature, sender: sender.id, target: target.id, workspaceId: workspace.id,
       incarnation: workspace.createdAt, messageId: message.id, status: 'reserved', createdAt: time, depth,
-      ...(a.replyTo ? { replyTo: a.replyTo } : {}), ...recordOf(access.require(sender, 'send', subject, false)) }
+      ...(a.replyTo ? { replyTo: a.replyTo } : {}), ...recordOfMessage(reserving) }
     // Persist the reservation BEFORE inbox mutation. Crashes never auto-redeliver an uncertain operation.
     await save(key, row)
     try {

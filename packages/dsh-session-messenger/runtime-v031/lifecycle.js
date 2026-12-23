@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { createHash, randomUUID } from 'node:crypto'
-import { createPruning, recordOf } from './ledger.js'
+import { createLimitReached, createPruning, recordOfOperation } from './ledger.js'
 import { validateNaming, prepareNaming, applyNaming } from './naming.js'
 
 const ID = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/
@@ -13,6 +13,10 @@ export function createLifecycleService(ctx, { table, access, normalizeTitle, now
   let closed = false, poisoned = false, waiting = 0
   let tail = Promise.resolve()
   const archiveAdmission = new AsyncLocalStorage()
+  function requireRoom(acting) {
+    if (createLimitReached(table, acting)) fail('create-limit: the sessions that one request may create are used up. Stop, do not retry; say so and wait for a person.')
+  }
+
   // The row of a created session says whom its creator acted for, so it stays as long as the session is in use.
   const prune = createPruning(table, row => row.kind === 'create' && !ctx.workspaceRegistry.archivedSessionIds.includes(row.sessionId)
     && ctx.workspaceRegistry.get(row.workspaceId)?.sessionIds.includes(row.sessionId) === true)
@@ -84,6 +88,7 @@ export function createLifecycleService(ctx, { table, access, normalizeTitle, now
   }
 
   async function executeInner(kind, args, exec) {
+    await access.prepare(scope(exec).sender, exec.signal)
     access.identify(scope(exec).sender, kind)
     const { sender, workspace } = scope(exec)
     const subject = { workspaceId: workspace.id, ...(kind === 'archive' ? { sessionId: args.sessionId } : {}) }
@@ -99,14 +104,12 @@ export function createLifecycleService(ctx, { table, access, normalizeTitle, now
       if (old.signature !== signature) fail('operation-id-reused-with-different-operation')
       return result(old, true)
     }
-    // A person who wrote in this turn remains authoritative when a monitor
-    // reply arrives. Relay text alone never grants lifecycle permission.
-    if (acting.relayIds.length && !acting.person) fail('lifecycle-not-allowed-in-agent-message-triggered-turn')
     try { await prune(acting.policy.limits.receiptDays, now()) }
     catch { poisoned = true; fail('storage-uncertain-reload-required') }
     if (table.size >= 10000) fail('durable-ledger-full')
     const recent = [...table.entries()].map(([, row]) => row).filter(row => row.sender === sender.id && now() - row.createdAt < 60000 && row.kind === kind)
     if (recent.length >= (kind === 'create' ? acting.policy.limits.createsPerMinute : 12)) fail('rate-limit')
+    if (kind === 'create') requireRoom(acting)
 
     if (kind === 'archive') {
       await archiveObservation(args.sessionId, exec.signal)
@@ -121,8 +124,11 @@ export function createLifecycleService(ctx, { table, access, normalizeTitle, now
       if (found.length) fail('minted-session-id-already-exists')
       scope(exec, workspace)
     }
+    // This check decides; the one above is only an early answer. Nothing may be awaited between here and the reservation.
+    const reserving = access.require(sender, kind, subject, false)
+    if (kind === 'create') requireRoom(reserving)
     let row = { kind, sender: sender.id, sessionId, workspaceId: workspace.id, incarnation: workspace.createdAt,
-      signature, createdAt: now(), status: 'reserved', ...(naming ?? {}), ...recordOf(access.require(sender, kind, subject, false)) }
+      signature, createdAt: now(), status: 'reserved', ...(naming ?? {}), ...recordOfOperation(reserving) }
     await save(key, row)
     try {
       scope(exec, workspace, kind === 'archive' ? sessionId : undefined)

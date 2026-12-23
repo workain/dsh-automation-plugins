@@ -52,6 +52,7 @@ export const orgScopePlugin = await import(pluginRoot + 'org-scope/src/index.ts'
 // MESSENGER_DIR runs the same tests on another version of the package, for example 0.3.2, to see them fail there.
 export const messenger = await import(process.env.MESSENGER_DIR ? pathToFileURL(join(process.env.MESSENGER_DIR, 'runtime-v031/index.js')).href : '../runtime-v031/index.js')
 
+let operation = 0
 export const DAY = 24 * 60 * 60 * 1000
 export const ORG = '3', ADMIN = '7', MEMBER = '8', OTHER = '9'
 const KEY = Buffer.alloc(32, 5)
@@ -64,11 +65,13 @@ export const byPerson = principal => ({ kind: 'user', rpcId: 'request-1', princi
  * @param options.tenancy mounts the Workain plugins; `false` is a single-owner Host.
  * @param options.settle `false` leaves the loader loading until `host.settle()`.
  * @param options.files files for `DSH_HOME/.workain`, written before anything starts.
+ * @param options.stack mounts the real agent loop, tools and storage instead of the stand-ins (real-host.mjs).
+ * @param options.now the messenger's own clock, so that a test can move it without making the other plugins' data stale.
  * @param options.home an existing home: the same Host after a restart.
  */
-export async function startHost(t, { tenancy = true, settle = true, entries, config, home, more, files = {} } = {}) {
+export async function startHost(t, { tenancy = true, settle = true, entries, config, home, more, stack, now, files = {} } = {}) {
   const root = home ?? mkdtempSync(join(tmpdir(), 'messenger-host-'))
-  if (home === undefined) t.after(() => { rmSync(root, { recursive: true, force: true }) })
+  t.after(() => { rmSync(root, { recursive: true, force: true }) })
   const dir = join(root, '.workain')
   mkdirSync(dir, { recursive: true })
   writeFileSync(join(dir, 'identity.key'), JSON.stringify({ v: 1, ws: Number(ORG), hgen: 2, key: KEY.toString('base64url') }))
@@ -91,7 +94,8 @@ export async function startHost(t, { tenancy = true, settle = true, entries, con
   let resolver
   ctx.provide('connection', { registerPrincipalResolver: (value) => { resolver = value; return () => {} }, fetch: { registerAdmission: () => () => {} } })
   // Stand-ins: the workspace registry, the agents, the queries and the controller, without a model or a loop.
-  const agents = new Map(), workspaces = [], calls = { create: [], archive: [] }
+  let agents = new Map()
+  const workspaces = [], calls = { create: [], archive: [] }
   const archived = []
   const workspace = (id) => {
     const value = { id, createdAt: '2026-12-01T00:00:00Z', path: join(root, id), sessionIds: [] }
@@ -99,36 +103,43 @@ export async function startHost(t, { tenancy = true, settle = true, entries, con
     return value
   }
   const own = workspace('workspace-1')
-  function session(id, place = own, seed) {
+  let session = (id, place = own, seed) => {
     const value = ctx.sessions.create(id, seed === undefined ? {} : { seed: seed.snapshotEvents() })
     const agent = { id, session: value, status: 'idle', inbox: { nextTurn: [], nextStep: [] }, followup(message) { this.inbox.nextTurn.push(message) } }
     agents.set(id, agent)
     place.sessionIds.push(id)
     return agent
   }
-  ctx.provide('agents', { get: id => agents.get(id) })
+  if (!stack) ctx.provide('agents', { get: id => agents.get(id) })
   ctx.provide('workspaceRegistry', { list: () => workspaces, get: id => workspaces.find(item => item.id === id), archivedSessionIds: archived, pinnedSessionIds: [],
     async archiveSession(sessionId) {
       await ctx.waterfall('workspace/session-activity', { sessionId }, async () => undefined)
       calls.archive.push(sessionId); archived.push(sessionId)
     } })
-  ctx.provide('sessionQuery', {
+  if (!stack) ctx.provide('sessionQuery', {
     async listSessions() { return [...agents.values()].map(agent => ({ header: agent.session.header })) },
     async filterSessions([{ values }]) { return values.filter(id => agents.has(id)).map(id => ({ header: agents.get(id).session.header, formatStatus: 'current' })) },
+    // Like the real one, which also reads sessions that are not loaded.
+    async inspectSession(id, read) {
+      const session = agents.get(id)?.session ?? ctx.sessions.get(id)
+      if (!session) throw Error('unknown session')
+      return read(session)
+    },
     async readTitleSnapshots(ids) { return ids.map(id => ({ status: 'fulfilled', value: { session: agents.get(id).session.header, title: { title: `Title ${id}` } } })) },
     async observeSession(id) { return { header: agents.get(id).session.header, projections: { values: { inbox: { 'next-turn': [], 'next-step': [] } } }, [Symbol.dispose]() {} } },
   })
-  ctx.provide('systemPrompt', { getSectionOrder: () => 1, section: () => () => {} })
-  const tools = new Map()
-  ctx.provide('tools', { register: (tool) => { tools.set(tool.name, tool); return () => tools.delete(tool.name) } })
+  if (!stack) ctx.provide('systemPrompt', { getSectionOrder: () => 1, section: () => () => {} })
+  let tools = new Map()
+  if (!stack) ctx.provide('tools', { register: (tool) => { tools.set(tool.name, tool); return () => tools.delete(tool.name) } })
   ctx.provide('profileContext', { home: root, installAnchor: dshInstallAnchor() })
-  if (more) await more({ ctx, agents, session, own })
+  if (stack) ({ agents, session, tools } = await stack({ ctx, root, own, calls }))
+  else if (more) await more({ ctx, agents, session, own })
   else ctx.provide('sessionController', {
     async resolveAgent(id) { return { agent: agents.get(id) } },
     async create(request) { calls.create.push(request); session(request.sessionId); return { sessionId: request.sessionId, agentPreset: 'default' } },
   })
   // Without a persistence plugin nothing acknowledges a flush.
-  ctx.sessions.flush = async () => true
+  if (!stack) ctx.sessions.flush = async () => true
 
   const mount = {
     identity: () => ctx.plugin(identityPlugin, { keyFile: join(dir, 'identity.key') }),
@@ -136,7 +147,11 @@ export async function startHost(t, { tenancy = true, settle = true, entries, con
     orgScope: () => ctx.plugin(orgScopePlugin, { refreshMs: 10000, workspaceRoots: [] }),
   }
   if (tenancy) { await mount.identity(); await mount.tenancy(); await mount.orgScope() }
-  const plugin = await ctx.plugin(messenger, config ?? {})
+  const systemClock = Date.now
+  // The messenger takes its clock while it starts.
+  if (now) Date.now = now
+  let plugin
+  try { plugin = await ctx.plugin(messenger, config ?? {}) } finally { Date.now = systemClock }
   let stopped = false
   const stop = async () => {
     if (stopped) return
@@ -145,7 +160,7 @@ export async function startHost(t, { tenancy = true, settle = true, entries, con
   }
   t.after(stop)
 
-  let operation = 0
+
   const policyFile = join(dir, 'agent-policy.json')
   const host = {
     ctx, root, logs, calls, agents, own, workspace, archived, mount, plugin, stop, policyFile, tools, session,

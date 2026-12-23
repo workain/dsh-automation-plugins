@@ -335,14 +335,16 @@ for (const failedStatus of ['reserved', 'accepted', 'unknown']) test(`table save
   assert.equal(f.calls.followup.length, failedStatus === 'reserved' ? 0 : 1)
 })
 
+const LIMIT = 'pair-message-limit: these two sessions have used up their messages for this request. Stop, do not retry and do not go through another session; say so and wait for a person.'
 function relayTurn(agent, messageId) {
   agent.session.events = [{ type: 'turn/start' }, { type: 'user/message', data: { id: messageId, source: { kind: 'agent-message' } } }]
 }
 
-test('relay-triggered active turn cannot omit replyTo or cite unrelated id', async () => {
+test('a turn that a session message started may send a new message, but replyTo must still be a received message', async () => {
   const f = fixture(), first = await f.send()
   relayTurn(f.target, first.messageId)
-  for (const replyTo of [undefined, null, '', ' \t', 'unrelated']) await fails(() => f.send({ sessionId: 'sender', replyTo }, f.target), 'agent-triggered-turn-requires-replyTo-from-this-turn')
+  await fails(() => f.send({ sessionId: 'sender', replyTo: 'unrelated' }, f.target), 'reply-must-reference-a-received-message-from-target')
+  assert.equal((await f.send({ sessionId: 'sender' }, f.target)).depth, 0)
   const reply = await f.send({ sessionId: 'sender', replyTo: first.messageId }, f.target)
   assert.equal(reply.depth, 1); assert.equal(reply.replyTo, first.messageId)
 })
@@ -359,7 +361,7 @@ test('reply binding checks sender-target, existence, acceptance and allows only 
   await fails(() => g.send({ sessionId: 'sender', replyTo: unknown.messageId }, g.target), 'reply-must-reference-a-received-message-from-target')
 })
 
-test('reply depth four is accepted and depth five rejected', async () => {
+test('a chain of replies ends after the first message and four answers', async () => {
   const f = fixture(); let previous = await f.send()
   for (let depth = 1; depth <= 4; depth++) {
     const actor = depth % 2 ? f.target : f.sender, destination = depth % 2 ? 'sender' : 'target'
@@ -368,7 +370,7 @@ test('reply depth four is accepted and depth five rejected', async () => {
     assert.equal(previous.depth, depth); f.tick(60001)
   }
   relayTurn(f.target, previous.messageId)
-  await fails(() => f.send({ sessionId: 'sender', replyTo: previous.messageId }, f.target), 'reply-depth-limit-reached-wait-for-human')
+  await fails(() => f.send({ sessionId: 'sender', replyTo: previous.messageId }, f.target), LIMIT)
 })
 
 test('per-pair limit is four per minute, resets at exact minute boundary', async () => {

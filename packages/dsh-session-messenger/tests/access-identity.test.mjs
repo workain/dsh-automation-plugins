@@ -4,8 +4,8 @@ import assert from 'node:assert/strict'
 import { ADMIN, admin, all, byPerson, createUserMessage, DAY, member, MEMBER, OTHER, outcomes, startHost, tenant } from './workain-host.mjs'
 
 const NOBODY = all('no-identity')
-const RELAY_ONLY = { list: 'ok', send: 'agent-triggered-turn-requires-replyTo-from-this-turn',
-  create: 'lifecycle-not-allowed-in-agent-message-triggered-turn', archive: 'lifecycle-not-allowed-in-agent-message-triggered-turn' }
+/** A message that no ledger row explains lets the agent read and nothing else. */
+const READ_ONLY = { ...all('message-without-record'), list: 'ok' }
 const telegram = id => ({ kind: 'user', principal: { kind: 'telegram-user', channel: 'telegram', id } })
 const webhook = source => ({ kind: 'webhook', provider: 'github', source, deliveryId: 'd', ruleId: 'r', form: 'notice', summary: 's' })
 const LISTED = { members: { [ADMIN]: 'admin', [MEMBER]: 'member' } }
@@ -39,7 +39,7 @@ test('a message or a retry of an admin and of a member', async (t) => {
 test('turns that dsh records nobody for act for the session\'s owner', async (t) => {
   const h = await ready(t)
   const cases = [[{ kind: 'schedule' }, 'schedule'], [{ kind: 'extended-schedule', scheduleId: 's' }, 'schedule'], [{ kind: 'goal' }, 'goal'],
-    [{ kind: 'user' }, 'other'], [{ kind: 'subagent-settled', form: 'notice', summary: 's', senderSessionId: 'x' }, 'other'], [{ kind: 'never-heard-of' }, 'other']]
+    [{ kind: 'user' }, 'other'], [{ kind: 'never-heard-of' }, 'other']]
   for (const [source] of cases) { h.turn(h.a, source); assert.deepEqual(await outcomes(h, h.a, h.b), NOBODY, source.kind) }
   h.turn(h.a, byPerson(admin)); h.turn(h.a, byPerson(member))
   for (const [source, name] of cases) {
@@ -100,7 +100,7 @@ test('a message from another session acts for whom that session acted, not for t
   h.policy({ members: { [ADMIN]: 'admin' } })
   assert.deepEqual(await outcomes(h, h.b, h.a), all('person-not-a-member'), 'the member is checked, although an admin owns b')
   h.policy(LISTED)
-  assert.deepEqual(await outcomes(h, h.b, h.a), RELAY_ONLY)
+  assert.deepEqual(await outcomes(h, h.b, h.a), all('ok'), 'it may do what a person asked for there')
   assert.equal((await h.call(h.b, 'send', { sessionId: 'a', message: 'done', replyTo: message.id })).status, 'accepted')
   assert.deepEqual(actedFor(h), [`person ${MEMBER}`, 'session-message'])
 })
@@ -110,7 +110,9 @@ test('a session message without a usable row', async (t) => {
   h.turn(h.b, byPerson(member))
   const relay = { kind: 'agent-message', form: 'relay', senderSessionId: 'a' }
   h.turn(h.b, relay)
-  assert.deepEqual(await outcomes(h, h.b, h.a), RELAY_ONLY, '0.3.2 and other plugins: the owner here stands in')
+  assert.deepEqual(await outcomes(h, h.b, h.a), READ_ONLY, 'a subagent or another plugin: nobody knows whose work it is')
+  h.turn(h.b, relay, byPerson(member))
+  assert.deepEqual(await outcomes(h, h.b, h.a), all('ok'), 'a person also wrote')
   h.turn(h.b, { ...relay, ledgered: true })
   assert.deepEqual(await outcomes(h, h.b, h.a), NOBODY, 'ours, but the row is gone')
 })

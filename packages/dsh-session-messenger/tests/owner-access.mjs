@@ -24,5 +24,5 @@ export function ownerAccess(readTurnState, receipts) {
 
 /** The state of a turn; `person` says that the owner wrote in it, `relays` are ids of session messages. */
 export const turnOf = ({ person = false, relays = [], ...rest } = {}) => ({ active: true, turn: 1, overflow: false,
-  relays: relays.map(id => ({ id, ledgered: false })), authors: person ? [{ from: 'local' }] : [],
+  started: [], kept: [], relays: relays.map(id => ({ id, ledgered: false })), authors: person ? [{ from: 'local' }] : [],
   owner: { writer: null, local: person, webhook: null, via: null }, ...rest })
