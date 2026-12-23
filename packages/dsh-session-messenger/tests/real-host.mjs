@@ -189,6 +189,11 @@ export async function startRealHost(t, options = {}) {
     return home
   }
   h.events = (agent, type) => agent.session.snapshotEvents().filter(event => type === undefined || event.type === type)
+  /** A timer that fires in this session. Its first turn set it, or, if it had none yet, the first turn of its creator `from`. */
+  h.timer = (agent, from) => {
+    const first = [agent, h.ctx.agents.get(from)].flatMap(one => one ? h.events(one, 'turn/start').slice(0, 1).map(({ data }) => ({ sessionId: one.id, turn: data.turn })) : [])
+    return { kind: 'schedule', setBy: first.slice(0, 1) }
+  }
   /** The parsed answers of a tool, in order. A refusal is `{ refused }`. */
   h.answers = (agent, name) => {
     const calls = new Set(h.events(agent, 'tool/call').filter(event => event.data.name === name).map(event => event.data.callId))

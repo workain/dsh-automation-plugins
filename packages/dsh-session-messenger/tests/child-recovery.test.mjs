@@ -181,7 +181,6 @@ async function withChild(t, { limits, ...options } = {}) {
   const { sessionId } = await child(h, a, {}, byPerson(member))
   return { h, a, b, c: h.agents.get(sessionId), id: sessionId }
 }
-const SCHEDULE = { kind: 'schedule' }
 test('a child that lost its ledger row acts for nobody until a person writes there', async (t) => {
   const { h, b, c } = await withChild(t)
   const write = async () => { h.play('b', 'done'); b.followup(message(byPerson(admin))); await until(() => h.events(b, 'turn/end').length === 1 && b.status === 'idle') }
@@ -189,7 +188,7 @@ test('a child that lost its ledger row acts for nobody until a person writes the
   for (const [key, row] of h.table('operations').entries()) if (row.sessionId === c.id) await h.table('operations').deleteMany([key])
   const depth = h.ctx.sessionProjections.snapshot(c.session, [KEY]).values[KEY]
   assert.deepEqual(depth, { parentSessionId: 'a', depth: 1 }, 'the parent is in the log')
-  const timer = () => use(h, c, SEND, { sessionId: 'a', message: 'x' }, SCHEDULE)
+  const timer = () => use(h, c, SEND, { sessionId: 'a', message: 'x' }, h.timer(c, 'a'))
   assert.equal(reason(await timer()), 'no-identity')
   // Such a message acts for the person it names, as in every session. The turns after it do not.
   const queued = { ...byPerson(admin), via: 'x', cause: { sessionId: 'b', turn: 1 } }
@@ -198,7 +197,9 @@ test('a child that lost its ledger row acts for nobody until a person writes the
   h.play(c.id, 'done'); c.followup(message({ kind: 'webhook', channel: 'x' })); await until(() => c.status === 'idle')
   assert.equal(reason(await timer()), 'no-identity', 'after a webhook')
   assert.equal((await use(h, c, SEND, { sessionId: 'a', message: 'x' }, byPerson(member))).status, 'accepted')
-  assert.equal((await use(h, c, SEND, { sessionId: 'a', message: 'x' }, SCHEDULE)).status, 'accepted', 'for the person who wrote')
+  const [{ data: { turn } }] = h.events(c, 'turn/start').slice(-1)
+  assert.equal(reason(await timer()), 'timer-people-not-found', 'a timer that was set while the child acted for nobody')
+  assert.equal((await use(h, c, SEND, { sessionId: 'a', message: 'x' }, { kind: 'schedule', setBy: [{ sessionId: c.id, turn }] })).status, 'accepted', 'for the person who wrote')
   assert.equal(reason(await child(h, c, {}, byPerson(member))), 'depth-limit')
 })
 
@@ -210,7 +211,7 @@ test('a child that is archived longer than receipts are kept and then restored h
   const another = await use(h, a, CREATE, {}, byPerson(member)); assert.equal(another.status, 'completed', another.refused)
   assert.equal(rows(h).some(row => row.sessionId === id), false, 'the row went with the old receipts')
   h.archived.length = 0
-  assert.equal(reason(await use(h, c, SEND, { sessionId: 'a', message: 'x' }, SCHEDULE)), 'no-identity')
+  assert.equal(reason(await use(h, c, SEND, { sessionId: 'a', message: 'x' }, h.timer(c, 'a'))), 'no-identity')
   assert.equal((await use(h, c, SEND, { sessionId: 'a', message: 'x' }, byPerson(member))).status, 'accepted')
 })
 
@@ -225,6 +226,7 @@ test('forward again after a return to an older version: with its files a child h
     assert.equal(file.unit.version, 3)
     writeFileSync(path, JSON.stringify({ ...file, unit: { ...file.unit, version: 2 }, tables: {} }))
   }
+  const set = h.timer(a)
   await h.stop()
   for (const [home, expected] of [[older, 'no-identity'], [aside, 'accepted']]) {
     const next = await start(t, { tenancy: true, home, attached: [b.id, id] })
@@ -232,7 +234,7 @@ test('forward again after a return to an older version: with its files a child h
     next.request(MEMBER, 'member')
     const c = await next.session(id, true)
     await next.session('b', true)
-    const timer = () => use(next, c, SEND, { sessionId: b.id, message: 'x' }, SCHEDULE)
+    const timer = () => use(next, c, SEND, { sessionId: b.id, message: 'x' }, set)
     assert.equal(reason(await timer()), expected)
     assert.equal((await use(next, c, SEND, { sessionId: b.id, message: 'x' }, byPerson(member))).status, 'accepted')
     assert.equal(reason(await timer()), 'accepted')

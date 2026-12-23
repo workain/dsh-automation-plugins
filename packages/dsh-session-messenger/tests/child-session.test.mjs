@@ -3,12 +3,12 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { FOREVER, startRealHost, until } from './real-host.mjs'
-import { ADMIN, admin, byPerson, createUserMessage, load, MEMBER, member, messenger, ORG } from './workain-host.mjs'
+import { ADMIN, admin, byPerson, createUserMessage, load, MEMBER, member, messenger, ORG, OTHER, tenant } from './workain-host.mjs'
 
 const { buildForkSeed } = await load('@deepseek-ai/dsh-session')
 const { setApprovalPolicy } = await load('@deepseek-ai/dsh-user-approval')
 const KEY = 'workainSession/origin', RECORD = 'plugin:workain-session-messenger/origin'
-const OWNER = { kind: 'user' }, CREATE = 'create_workspace_session', SEND = 'send_session_message'
+const OWNER = { kind: 'user' }, CREATE = 'create_workspace_session', LIST = 'list_workspace_sessions', SEND = 'send_session_message'
 const start = (t, options = {}) => startRealHost(t, { tenancy: false, permissions: true, ...options })
 /** An organization's Host with an admin and a member. */
 async function organization(t, { limits, ...options } = {}) {
@@ -35,9 +35,18 @@ const view = (h, agent) => h.ctx.sessionProjections.snapshot(agent.session, [KEY
 const records = (h, agent) => h.events(agent, RECORD).map(event => event.data)
 /** Sandbox, preset and own approval policy of a session. */
 const may = (h, { session }) => [h.ctx.sandboxPolicy.resolve({ session }).mode, h.ctx.permissionPresets.current(session), h.ctx.approval.overrideOf(session)]
-const SCHEDULE = { kind: 'schedule' }
-/** A timer that fires is queued for a turn of its own. */
-const timer = (h, agent, tool, args) => use(h, agent, tool, args, SCHEDULE)
+/** A timer that fires is queued for a turn of its own. The session set it itself, or its creator did. */
+const timer = (h, agent, tool, args, source = h.timer(agent, records(h, agent)[0]?.parentSessionId ?? row(h, agent.id)?.sender)) => use(h, agent, tool, args, source)
+/** What each tool answers in a turn that `source` starts. `other` is a session to write to and to archive. */
+async function outcomes(h, agent, other, source) {
+  const found = { list: reason(await use(h, agent, LIST, { operationId: undefined }, source)) ?? 'ok', send: reason(await use(h, agent, SEND, { sessionId: other.id, message: 'x' }, source)),
+    create: reason(await use(h, agent, CREATE, {}, source)) }
+  await until(() => other.status === 'idle')
+  found.archive = reason(await use(h, agent, 'archive_workspace_session', { sessionId: other.id }, source))
+  h.archived.length = 0
+  return found
+}
+const all = code => ({ list: code, send: code, create: code, archive: code }), listOnly = code => ({ ...all(code), list: 'ok' })
 
 test('one call creates a titled child, and the list row knows its parent', async (t) => {
   const h = await start(t), a = await h.session('a')
@@ -278,8 +287,10 @@ for (const tenancy of [false, true]) test(`a schedule that creates a session eac
 test('the refusal names only sessions that this very turn may archive now', async (t) => {
   const limits = { createsPerMinute: 100, createsPerRootTurn: 100, liveChildren: 3 }
   const h = await organization(t, { limits }), a = await h.session('a'), b = await h.session('b'), made = []
+  // The first row, so that the limit cannot leave it out.
+  const other = (await child(h, b, {}, byPerson(member))).sessionId
   for (let i = 0; i < 3; i++) made.push((await child(h, a, { title: 'A secret title' }, byPerson(member))).sessionId)
-  const other = (await child(h, b, {}, byPerson(member))).sessionId, [hidden, busy, idle] = made
+  const [hidden, busy, idle] = made
   const refusal = async (source = byPerson(member)) => { const answer = await child(h, a, {}, source); assert.equal(reason(answer), 'child-limit'); assert.doesNotMatch(answer.refused, /secret/); return answer }
   assert.deepEqual(named(await refusal()), made, `not ${other}, which another session created`)
 
@@ -308,6 +319,10 @@ test('with a higher limit the refusal names eight and says how many more there a
   for (let i = 0; i < 10; i++) made.push((await child(h, a)).sessionId)
   const answer = await child(h, a)
   assert.deepEqual(named(answer), made.slice(0, 8)); assert.match(answer.refused, /\(2 more not listed\)/)
+  // One that works takes none of the eight places.
+  h.play(made[0], FOREVER); h.agents.get(made[0]).followup(message(OWNER)); await until(() => h.agents.get(made[0]).status === 'running')
+  const next = await child(h, a)
+  assert.deepEqual(named(next), made.slice(1, 9)); assert.match(next.refused, /\(1 more not listed\)/)
 })
 
 test('creates per minute and per request also hold for children', async (t) => {
@@ -345,13 +360,59 @@ test('nobody gets more through a child: its later turns act for the people of it
   assert.equal(reason(await timer(h, c, CREATE)), 'person-not-a-member')
 })
 
+for (const [setter, byWhom] of [['a turn that this person caused', h => h.timer(h.agents.get('b'))], ['this person', () => ({ kind: 'schedule', setBy: [{ principal: tenant(OTHER, 'tenant-admin') }] })]]) {
+  test(`a child that a timer created ends with the person who set the timer: ${setter}`, async (t) => {
+    const h = await organization(t, { limits: { createsPerMinute: 1000, createsPerRootTurn: 1000, liveChildren: 100 } }), a = await h.session('a'), b = await h.session('b')
+    const members = { [ADMIN]: 'admin', [MEMBER]: 'member', [OTHER]: 'admin' }, colleague = tenant(OTHER, 'tenant-admin')
+    h.request(OTHER, 'admin'); h.rules({ members })
+    // The member owns `a`, where the timer fires. The colleague is only behind the timer.
+    h.play('a', 'done'); a.followup(message(byPerson(member))); h.play('b', 'done'); b.followup(message(byPerson(colleague)))
+    await until(() => [a, b].every(one => h.events(one, 'turn/end').length === 1 && one.status === 'idle'))
+    const c = h.agents.get((await child(h, a, {}, byWhom(h))).sessionId), own = h.timer(c, 'a'), can = () => outcomes(h, c, b, own)
+    assert.deepEqual(row(h, c.id).actors.map(({ subjectId }) => subjectId), [MEMBER])
+    const works = { list: 'ok', send: 'accepted', create: 'depth-limit', archive: 'completed' }
+    assert.deepEqual(await can(), works)
+    for (const who of [OTHER, MEMBER]) { h.rules({ members, stoppedPeople: [who] }); assert.deepEqual(await can(), all('person-stopped'), who) }
+    const { [OTHER]: _, ...left } = members
+    h.rules({ members: left }); assert.deepEqual(await can(), all('person-not-a-member'))
+    h.rules({ members }); assert.deepEqual(await can(), works)
+  })
+}
+
+test('a timer in a child, with and without a record of who set it', async (t) => {
+  const h = await organization(t), a = await h.session('a'), b = await h.session('b')
+  const c = h.agents.get((await child(h, a, {}, byPerson(member))).sessionId), works = { list: 'ok', send: 'accepted', create: 'depth-limit', archive: 'completed' }
+  assert.deepEqual(await outcomes(h, c, b, h.timer(c, 'a')), works, 'the creator set it')
+  assert.deepEqual(await outcomes(h, c, b, h.timer(c)), works, 'the child set it')
+  assert.deepEqual(await outcomes(h, c, b, { kind: 'schedule' }), listOnly('timer-host-too-old'))
+  assert.deepEqual(await outcomes(h, c, b, { kind: 'schedule', setBy: [{ sessionId: 'gone', turn: 1 }] }), listOnly('timer-people-not-found'))
+})
+
+/** A fork of an idle session, as dsh makes it. */
+async function forkOf(h, source, id = 'fork') {
+  const events = source.session.snapshotEvents(), boundary = events.length - 1
+  const { agent } = await h.ctx.agents.create({ sessionId: id, seed: buildForkSeed(events, boundary), inheritedEventCount: boundary + 1, meta: { isSeeded: true, cwd: h.own.path }, agentOptions: { provider: 'played', model: 'played' } })
+  h.own.sessionIds.push(id); h.model.roots.add(id)
+  return agent
+}
+
+test('a fork of a child where nobody wrote may at most list', async (t) => {
+  const h = await organization(t), a = await h.session('a'), b = await h.session('b')
+  const c = h.agents.get((await child(h, a, {}, byPerson(member))).sessionId), set = h.timer(c, 'a')
+  h.play(c.id, 'done'); c.followup(message(set)); await until(() => h.events(c, 'turn/end').length === 1 && c.status === 'idle')
+  assert.deepEqual(await outcomes(h, await forkOf(h, c, 'one'), b, set), all('no-identity'), 'nothing in it names anybody')
+  // A message that a plugin queued in a person's name.
+  h.play(c.id, 'done'); c.followup(message({ ...byPerson(member), via: 'x', cause: { sessionId: 'a', turn: 1 } })); await until(() => h.events(c, 'turn/end').length === 2 && c.status === 'idle')
+  const fork = await forkOf(h, c, 'two')
+  assert.deepEqual(await outcomes(h, fork, b, set), listOnly('message-without-record'))
+  assert.equal(reason(await use(h, fork, SEND, { sessionId: 'b', message: 'x' }, byPerson(member))), 'accepted', 'a person writes in it')
+})
+
 test('a fork of a child is not a child', async (t) => {
   const h = await start(t), a = await h.session('a')
   const c = h.agents.get((await child(h, a)).sessionId)
   h.play(c.id, 'done'); c.followup(message(OWNER)); await until(() => h.events(c, 'turn/end').length === 1 && c.status === 'idle')
-  const events = c.session.snapshotEvents(), boundary = events.length - 1
-  const { agent: fork } = await h.ctx.agents.create({ sessionId: 'fork', seed: buildForkSeed(events, boundary), inheritedEventCount: boundary + 1, meta: { isSeeded: true, cwd: h.own.path }, agentOptions: { provider: 'played', model: 'played' } })
-  h.own.sessionIds.push('fork'); h.model.roots.add('fork')
+  const fork = await forkOf(h, c)
   assert.equal(records(h, fork).length, 1, 'the record is in the part that it inherited')
   assert.equal(view(h, fork), null)
   h.ctx.permissionPresets.set(fork.session, 'workspace-write')
