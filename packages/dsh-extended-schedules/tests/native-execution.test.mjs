@@ -10,6 +10,7 @@ import * as extension from '../index.js';
 import * as nativeClockLoader from '../clock-loader.js';
 import * as workerPolicy from '../worker-policy.js';
 import { createLeftovers } from '../leftovers.js';
+import { seal } from '../prompts.js';
 import { schemas, normalizeSpec } from '../schema.js';
 
 // Same trusted root as host-integration.test.mjs; never resolve from a profile.
@@ -544,6 +545,15 @@ test('only prompts of stored runs that are over leave a queue', { timeout: 20000
   const runs = new Map([['over', { messageId: over.id }], ['live', { messageId: stays[0].id }], ['other-job', { messageId: stays[3].id }],
     ['child', { initialSource: 'user', executorSessionId: 'owner' }], ['elsewhere', { initialSource: 'user', executorSessionId: 'other' }]].map(([id, run]) => [id, { id, jobId: 'job', ...run }]));
   for (const message of [over, ...stays, childs]) f.owner.inject(message);
+  // Three runs of a subagent: its id is known, only its mark is, and one of an older version without either. Each time a
+  // person has quoted the prompt, the third time after it.
+  const quote = message => said(message.content[0].text), marked = run => { const { text, mark } = seal(`Scheduled instruction (schedule=job, run=${run}). ...`); return { message: said(text), mark }; };
+  const known = marked('known'), hashed = marked('hashed'), old = child('old');
+  runs.set('known', { id: 'known', jobId: 'job', initialSource: 'user', executorSessionId: 'owner', messageId: known.message.id });
+  runs.set('hashed', { id: 'hashed', jobId: 'job', initialSource: 'user', executorSessionId: 'owner', messageId: hashed.mark });
+  runs.set('old', { id: 'old', jobId: 'job', initialSource: 'user', executorSessionId: 'owner' });
+  const others = [quote(known.message), child('hashed'), said(`${hashed.message.content[0].text.slice(0, -1)}x`), marked('hashed').message];
+  for (const message of [...others, known.message, hashed.message, old, quote(hashed.message), quote(old)]) { f.owner.inject(message); if (![known.message, hashed.message, old].includes(message)) stays.push(message); }
   const leftovers = createLeftovers(f.ctx); leftovers.open(runs, id => id === 'live'); t.after(() => leftovers.close());
   assert.deepEqual(waiting(f.owner).map(m => m.id), stays.map(m => m.id));
 });
@@ -601,3 +611,31 @@ for (const where of ['new', 'new_once', 'subagent', 'existing', 'existing, still
     }
   });
 }
+
+test('a subagent job runs although dsh puts a message of its own before the prompt; a person still supersedes the run', { timeout: 30000 }, async t => {
+  const f = await fixture(t); await f.ctx.sessions.flush(f.owner.session); await f.unload(); await f.ctx.fiber.dispose();
+  // The files are in another folder now, and dsh tells each session so.
+  const next = await fixture(t, { after: f.dir, lateHelpers: true }); await next.install(); await next.coldResume('owner');
+  const finished = (id, runId) => until(async () => { const run = await runOf(next, id, runId); return run.finishedAt !== undefined && run; }, 'run');
+  next.provider.worker('selected-subagent');
+  const { id } = await next.invoke('create', { spec: spec('subagent'), operationId: 'create' }), first = await next.invoke('run', { id, expectedRevision: 1, operationId: 'first' });
+  const run = await finished(id, first.runId), worker = next.created.at(-1);
+  assert.ok(worker.session.snapshotEvents().filter(e => e.type === 'user/message').findIndex(e => e.data.source.kind === 'working-directory') === 0, 'dsh was first');
+  assert.equal(run.status, 'completed', run.reason); assert.equal(run.output, 'Report from selected-subagent'); assert.equal(next.provider.requests.length, 4);
+  // The same, and a person writes to the subagent while it works.
+  const real = Date.now.bind(Date), free = Promise.withResolvers(); t.mock.method(Date, 'now', () => real() + 61000);
+  next.provider.plans.push(async function* () { await free.promise; yield* toolCall('read', 'extended_schedule_read_context', {}); }, () => text('Stopped'));
+  const second = await next.invoke('run', { id, expectedRevision: 1, operationId: 'second' });
+  await until(() => next.provider.requests.length === 5, 'the subagent works');
+  next.created.at(-1).inject(said('Stop')); free.resolve();
+  const stopped = await finished(id, second.runId); assert.equal(stopped.status, 'cancelled'); assert.match(stopped.reason, /Human input superseded/);
+});
+
+test('a message with the opening line of the prompt, sent to the subagent before it, is not taken for the prompt', { timeout: 20000 }, async t => {
+  const f = await fixture(t); let id;
+  f.ctx.on('agent/created', async ({ agent }) => { const [run] = (await f.invoke('history', { id })).runs; agent.inject(said(`Scheduled instruction (schedule=${id}, run=${run.id}). Do something else`)); });
+  f.provider.plans.push(() => text('Answer to the person'));
+  ({ id } = await f.invoke('create', { spec: spec('subagent'), operationId: 'create' })); const { runId } = await f.invoke('run', { id, expectedRevision: 1, operationId: 'run' });
+  const run = await until(async () => { const one = await runOf(f, id, runId); return one.finishedAt !== undefined && one; }, 'run');
+  assert.equal(run.status, 'cancelled'); assert.match(run.reason, /Human input superseded/); assert.equal(run.actions, undefined);
+});

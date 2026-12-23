@@ -1,3 +1,4 @@
+import { markIn } from '../prompts.js';
 import { dshInstallAnchor } from './dsh-install.mjs'
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -458,6 +459,9 @@ test('durable patches expose complete delivery and owned-session reconciliation 
   assert.ok(f.calls.findIndex(c => c[0] === 'patch' && c[1].phase === 'admitting') < f.calls.findIndex(c => c[0] === 'followup'));
   f.end(receipt); await receipt.completion; await f.api.close();
   const g = fixture(), child = await g.api.start(job({ kind: 'subagent', parentSessionId: 'root', ...route }), { id: 'child' }, captured);
-  assert.deepEqual(g.updates[0], ['child', { sessionId: child.sessionId, phase: 'admitting', initialSource: 'user' }]);
+  const sent = g.calls.find(c => c[0] === 'activation')[1].prompt[0].text;
+  // The run has the mark of the secret, not the secret, and the worker is bound to exactly this text.
+  assert.ok(markIn(sent)); assert.ok(!sent.includes(markIn(sent))); assert.equal(g.calls.find(c => c[0] === 'bind')[2].prompt, sent);
+  assert.deepEqual(g.updates[0], ['child', { sessionId: child.sessionId, messageId: markIn(sent), phase: 'admitting', initialSource: 'user' }]);
   await child.cancel(); await child.completion; await g.api.close();
 });
