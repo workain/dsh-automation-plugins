@@ -15,6 +15,8 @@ export const REQUESTS = {
   archive: ({ sessionId }, policy) => policy.memberArchive ? REQUESTS.send({ sessionId })
     : { action: 'workspace/archiveSession', resources: [session(sessionId)], args: { request: { sessionId } } },
 }
+const LOG_EVERY = 10 * 60 * 1000
+const LOG_KEYS = 1000
 const OPERATION = { list: 'read', send: 'send', create: 'create', archive: 'archive' }
 
 /**
@@ -43,7 +45,7 @@ export function createAccess(ctx, { hostType, policies, readTurnState, receivedB
     const rows = state?.relays.length ? receivedBy(agent.id) : new Map()
     const turn = actorsOf(state, { host, policy, organizationId: identity?.organizationId,
       rowOf: id => rows.get(id), origin: () => originOf(agent.id) })
-    const people = turn.actors.map(actor => vet(actor, { policy, identity, now: now() }))
+    const people = turn.actors.map(actor => about(actor, () => vet(actor, { policy, identity, now: now() })))
     return { ...turn, host, policy, people, relayIds: state.relays.map(relay => relay.id),
       rootTurns: rootTurnsOf(agent.id, state, rows) }
   }
@@ -53,18 +55,38 @@ export function createAccess(ctx, { hostType, policies, readTurnState, receivedB
     const answers = acting.person ? [] : acting.sources.flatMap(source => acting.people.map(({ role }) =>
       noPersonPolicy(acting.policy, { source, operation: OPERATION[tool], role, workspaceId: target.workspaceId })))
     if (answers.includes('deny')) throw new Refusal(acting.policy.unknown ? 'policy-unavailable' : 'no-person-policy')
-    for (const { principal } of acting.people) {
+    for (const { principal, record } of acting.people) about(record, () => {
       const reason = decide(principal, REQUESTS[tool](target, acting.policy))
       if (reason !== undefined) throw new Refusal(reason)
-    }
+    })
     return { ...acting, familyOnly: answers.includes('family') }
   }
 
-  const who = people => people.map(({ record }) => record.owner ? 'the owner' : `person ${record.subjectId}`).join(', ')
+  const nameOf = actor => actor.owner ? 'the owner' : `person ${actor.subjectId}`
+  const who = people => people.map(({ record }) => nameOf(record)).join(', ')
+
+  /** Note on a refusal whose rights it is about. */
+  function about(actor, run) {
+    try { return run() } catch (error) {
+      if (error instanceof Refusal) error.who = nameOf(actor)
+      throw error
+    }
+  }
+
+  const written = new Map()
+  /** Write a line at most once per period, with the number left out. An agent in a loop must not fill the log. */
+  function seldom(level, line) {
+    const time = now(), last = written.get(line)
+    if (last && time - last.time < LOG_EVERY) { last.more++; return }
+    written.delete(line)
+    if (written.size >= LOG_KEYS) written.delete(written.keys().next().value)
+    written.set(line, { time, more: 0 })
+    ctx.logger[level](`workspace-session-messenger: ${line}${last?.more ? ` (and ${last.more} times before)` : ''}`)
+  }
 
   function logged(agent, tool, run) {
     try { return run() } catch (error) {
-      if (error instanceof Refusal) ctx.logger.warn(`workspace-session-messenger: ${tool} by session ${agent.id} refused: ${error.code}`)
+      if (error instanceof Refusal) seldom('warn', `${tool} by session ${agent.id}${error.who ? ` for ${error.who}` : ''} refused: ${error.code}`)
       throw error
     }
   }
@@ -79,7 +101,12 @@ export function createAccess(ctx, { hostType, policies, readTurnState, receivedB
      */
     require(agent, tool, target, first = true) {
       const acting = logged(agent, tool, () => check(agent, tool, target))
-      if (first && !acting.person) ctx.logger.info(`workspace-session-messenger: ${tool} by session ${agent.id} for ${who(acting.people)}, without a person (${acting.sources.join(', ')})`)
+      if (first && !acting.person) {
+        const line = `${tool} by session ${agent.id} for ${who(acting.people)}, without a person (${acting.sources.join(', ')})`
+        // Only reads have no rate limit. Every other action is written each time.
+        if (tool === 'list') seldom('info', line)
+        else ctx.logger.info(`workspace-session-messenger: ${line}`)
+      }
       return acting
     },
     /** Whether everyone the turn acts for may see this one session. One decision per person and session. */

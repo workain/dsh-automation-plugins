@@ -85,9 +85,11 @@ export function createLifecycleService(ctx, { table, access, normalizeTitle, now
 
   async function executeInner(kind, args, exec) {
     access.identify(scope(exec).sender, kind)
-    const { sender, workspace } = scope(exec, undefined, kind === 'archive' ? args.sessionId : undefined)
+    const { sender, workspace } = scope(exec)
     const subject = { workspaceId: workspace.id, ...(kind === 'archive' ? { sessionId: args.sessionId } : {}) }
+    // Before anything is said about the target: a session the person may not see answers like an unknown one.
     const acting = access.require(sender, kind, subject)
+    if (kind === 'archive') scope(exec, workspace, args.sessionId)
     const key = hash(sender.id + '\0' + args.operationId)
     const signature = hash(JSON.stringify({ kind, target: args.sessionId ?? null, workspaceId: workspace.id, incarnation: workspace.createdAt,
       ...(args.title === undefined ? {} : {title:args.title}), ...(args.targetGroup === undefined ? {} : {targetGroup:args.targetGroup}),

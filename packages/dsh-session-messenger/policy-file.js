@@ -1,8 +1,12 @@
-import { readFileSync, statSync } from 'node:fs'
+import { closeSync, fsyncSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 import { z } from 'zod'
 
 /** The policy for agents: `DSH_HOME/.workain/agent-policy.json` on a tenancy Host, the plugin's settings on another. */
 export const POLICY_FILE = ['.workain', 'agent-policy.json']
+/** Beside the policy file: the last good one, so that a restart with an unusable file lifts no restriction. */
+const COPY = 'agent-policy.last-good.json'
+const REPEAT = 60 * 60 * 1000
 const MAX_BYTES = 4 * 1024 * 1024
 
 export const SOURCES = ['schedule', 'goal', 'webhook', 'session-message', 'other']
@@ -29,8 +33,8 @@ const settingsSchema = z.object({ ownerTelegramIds: z.array(z.string().regex(/^[
 
 /** The built-in policy: an organization that changed nothing. */
 export const DEFAULT_POLICY = Object.freeze(fileSchema.parse({ version: 1 }))
-/** Nothing usable is known, so turns without a person are refused. */
-const UNKNOWN_POLICY = Object.freeze({ ...DEFAULT_POLICY, unknown: true })
+/** Nothing usable is known: turns without a person are refused, and archiving follows the browser's rule. */
+const UNKNOWN_POLICY = Object.freeze({ ...DEFAULT_POLICY, memberArchive: false, unknown: true })
 
 /** @throws when a setting is wrong, so that the plugin does not start with a looser policy than was meant. */
 export function policyFromSettings(config) {
@@ -40,39 +44,85 @@ export function policyFromSettings(config) {
 // Per file and for the life of the process: reloading this plugin must not turn "gone" into "never there".
 const known = new Map()
 
+/** One file as a policy; `cause` says why it is none. */
+function load(path) {
+  if (statSync(path).size > MAX_BYTES) return { cause: 'too large' }
+  const text = readFileSync(path, 'utf8'), value = parse(text)
+  return typeof value === 'string' ? { cause: value } : { value, text }
+}
+
+function writeCopy(path, text) {
+  const temporary = `${path}.${process.pid}.tmp`
+  rmSync(temporary, { force: true })
+  try {
+    // `wx` with the mode: the file is never readable for others, and never somebody else's.
+    const file = openSync(temporary, 'wx', 0o600)
+    try { writeFileSync(file, text); fsyncSync(file) } finally { closeSync(file) }
+    renameSync(temporary, path)
+  } finally { rmSync(temporary, { force: true }) }
+}
+
 /**
- * Read the policy file again whenever it changed.
+ * Read the policy file again whenever it changed, and keep a copy of the last good one beside it.
  * @returns a function that answers the current policy. It never throws.
  */
-export function policyFileReader(path, warn) {
-  if (!known.has(path)) known.set(path, { identity: undefined, good: undefined, cause: undefined })
+export function policyFileReader(path, warn, now = Date.now) {
+  const copy = join(dirname(path), COPY)
+  if (!known.has(path)) known.set(path, { identity: undefined, good: undefined, cause: undefined, warned: 0, copy: undefined, unsaved: undefined, tried: 0 })
   const state = known.get(path)
+  /** Look at the copy once per process: `missing`, `damaged` or `good`. After that this process knows better. */
+  const readCopy = () => {
+    if (state.copy !== undefined) return state.copy
+    try {
+      const { value, text } = load(copy)
+      state.copy = value === undefined ? 'damaged' : 'good'
+      if (value !== undefined) { state.good ??= value; state.saved = text }
+    } catch (error) { state.copy = error?.code === 'ENOENT' ? 'missing' : 'damaged' }
+    return state.copy
+  }
   const broken = (cause) => {
-    if (state.cause !== cause) warn(`the agent policy file is ${cause}; ${state.good ? 'the last good values stay in use' : 'turns without a person are refused'}`)
+    readCopy()
+    if (state.cause !== cause || now() - state.warned >= REPEAT) {
+      state.warned = now()
+      warn(`the agent policy file is ${cause}; ${state.good ? 'the last good values stay in use' : 'no last good values are known, so turns without a person are refused and members cannot archive'}`)
+    }
     state.cause = cause
   }
+  const save = () => {
+    if (state.unsaved === undefined || now() - state.tried < 30000) return
+    state.tried = now()
+    try {
+      if (state.unsaved !== state.saved) writeCopy(copy, state.unsaved)
+      state.saved = state.unsaved
+      state.unsaved = undefined
+    } catch (error) {
+      if (now() - (state.failed ?? 0) < REPEAT) return
+      state.failed = now()
+      warn(`the last good agent policy could not be saved (${error?.code ?? 'unknown'}); a restart with an unusable file would not know it`)
+    }
+  }
   return () => {
-    let identity
     try {
       const stat = statSync(path)
-      identity = [stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs].join(':')
+      const identity = [stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs].join(':')
       if (identity !== state.identity) {
-        if (stat.size > MAX_BYTES) broken('too large')
+        const { value, text, cause } = load(path)
+        if (value === undefined) broken(cause)
         else {
-          const value = parse(readFileSync(path, 'utf8'))
-          if (typeof value === 'string') broken(value)
-          else { state.good = value; state.cause = undefined }
+          readCopy()
+          Object.assign(state, { good: value, cause: undefined, unsaved: text, tried: 0 })
         }
         state.identity = identity
-      }
+      } else if (state.cause !== undefined) broken(state.cause)
     } catch (error) {
       const missing = error?.code === 'ENOENT'
-      if (missing && state.identity === undefined && state.cause === undefined) return DEFAULT_POLICY
+      // A copy, even a damaged one, shows that there was a policy. Then a missing file is not "never set".
+      if (missing && state.identity === undefined && state.cause === undefined && state.good === undefined && readCopy() === 'missing') return DEFAULT_POLICY
       // Read it again on the next call, also when only the permissions change.
       state.identity = undefined
       broken(missing ? 'gone' : `unreadable (${error?.code ?? 'unknown'})`)
     }
-    if (state.cause === undefined) return state.good
+    save()
     return state.good ?? UNKNOWN_POLICY
   }
 }

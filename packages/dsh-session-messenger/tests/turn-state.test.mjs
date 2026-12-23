@@ -50,6 +50,14 @@ test('`via` with any value is not a person writing, context names nobody, a repl
   assert.deepEqual(say(started, { kind: 'something-new' }).authors, [{ from: 'timer', source: 'other' }])
 })
 
+test('`via` with a principal that is no person: nobody, and the owner stays', () => {
+  const owned = say(start(), signed('1'))
+  for (const principal of [{ kind: 'telegram-user', id: '5' }, { kind: 'owner' }, null, 'x', { kind: 'tenant' }]) {
+    const state = say(start(owned, 2), { kind: 'user', principal, via: 'agent' })
+    assert.deepEqual(state.authors, [{ from: 'nobody' }]); assert.equal(state.owner, owned.owner)
+  }
+})
+
 test('the last person who wrote owns the session, across turns and also between them', () => {
   let state = p.apply(say(start(), signed('1')), { type: 'turn/end' })
   state = say(start(state, 2), { kind: 'schedule' })

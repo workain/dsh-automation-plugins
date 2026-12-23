@@ -277,6 +277,41 @@ test('more messages in one turn than are kept: refused, also when a person wrote
   assert.deepEqual(await outcomes(h, h.b, h.a), all('ok'))
 })
 
+test('a `via` message of no person is refused, and later schedules still act for the owner', async (t) => {
+  const h = await ready(t)
+  h.turn(h.a, byPerson(member))
+  h.turn(h.a, { ...telegram('66'), via: 'agent' }); assert.deepEqual(await outcomes(h, h.a, h.b), NOBODY)
+  h.turn(h.a, { kind: 'schedule' }); assert.deepEqual(await outcomes(h, h.a, h.b), all('ok'))
+})
+
+test('an agent in a loop does not fill the log', async (t) => {
+  const h = await ready(t)
+  h.turn(h.a, byPerson(member)); h.policy({ ...LISTED, stoppedPeople: [MEMBER] })
+  for (let i = 0; i < 20; i++) await h.call(h.a, 'send', { sessionId: 'b', message: 'x' })
+  await h.call(h.a, 'create')
+  const refused = () => h.logs.filter(line => line.includes('refused:'))
+  assert.deepEqual(refused().map(line => line.split(': ').slice(1).join(': ')), ['send by session a for person 8 refused: person-stopped', 'create by session a for person 8 refused: person-stopped'])
+  h.policy(LISTED); h.turn(h.a, { kind: 'schedule' })
+  for (let i = 0; i < 20; i++) await h.call(h.a, 'list')
+  assert.equal(h.logs.filter(line => line.includes('list by session a')).length, 1)
+})
+
+test('a repeated refusal is written again after ten minutes, with the number left out', async () => {
+  const { createAccess } = await import('../access.js')
+  const lines = [], agent = id => ({ id, session: {} })
+  let time = 1e12
+  const access = createAccess({ logger: { warn: line => { lines.push(line) } } }, { hostType: () => undefined, now: () => time })
+  const refuse = id => assert.throws(() => access.identify(agent(id), 'send'), { code: 'host-starting' })
+  for (let i = 0; i < 5; i++) refuse('a')
+  refuse('b'); time += 9 * 60000; refuse('a')
+  assert.equal(lines.length, 2)
+  time += 60000; refuse('a')
+  assert.match(lines[2], /send by session a refused: host-starting \(and 5 times before\)$/)
+  // The memory is bounded: old entries go, nothing fails.
+  for (let i = 0; i < 1100; i++) refuse(`s-${i}`)
+  assert.equal(lines.length, 1103)
+})
+
 test('no log line holds a name or message text', async (t) => {
   const h = await ready(t)
   h.turn(h.a, byPerson(admin)); await outcomes(h, h.a, h.b)

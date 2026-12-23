@@ -13,7 +13,7 @@ const { SessionController } = await load('@deepseek-ai/dsh-api-session-controlle
 const { default: WorkspaceController } = await load('@deepseek-ai/dsh-api-workspace-controller')
 const viewer = tenant(OTHER)
 
-/** `hidden` is a session of the workspace that is not in the organization's scope. */
+/** `hidden` and `hidden-archived` are sessions of the workspace that are not in the organization's scope. */
 async function gatewayHost(t) {
   const h = await startHost(t, { async more({ ctx }) {
     // Stand-ins: what the controllers need for work these tests never reach.
@@ -23,7 +23,7 @@ async function gatewayHost(t) {
     await ctx.plugin(SessionController, {}); await ctx.plugin(WorkspaceController, {})
   } })
   const caller = h.session('caller')
-  for (const id of ['target', 'hidden']) h.session(id)
+  for (const id of ['target', 'hidden', 'hidden-archived']) h.session(id)
   h.session('elsewhere', h.workspace('workspace-2'))
   h.ctx.tenantScope.put({ tenantId: '3', sessionIds: ['caller', 'target', 'elsewhere'], workspaceIds: ['workspace-1', 'workspace-2'], roles: {}, fetchedAtMs: Date.now() })
   const invoke = (principal, action, args) => {
@@ -110,6 +110,20 @@ test('list_workspace_sessions returns exactly the sessions the Gateway returns t
     assert.deepEqual(expected, ['caller', 'target'])
     // The hidden one is not counted either: the two visible rows fill the page and nothing follows.
     assert.equal((await h.call(h.caller, 'list', { limit: 2 })).nextOffset, null)
+  }
+})
+
+test('a hidden session, a hidden archived one and an unknown id give the same answer', async (t) => {
+  const h = await gatewayHost(t)
+  h.archived.push('hidden-archived')
+  for (const policy of [{}, { memberArchive: false }]) for (const principal of [admin, member]) {
+    h.policy({ members: { [ADMIN]: 'admin', [MEMBER]: 'member' }, ...policy })
+    h.turn(h.caller, byPerson(principal))
+    for (const [name, args] of [['send', { message: 'x' }], ['send', { message: 'x', replyTo: 'some-message' }], ['archive', {}]]) {
+      const [hidden, ...others] = await Promise.all(['hidden', 'hidden-archived', 'unknown'].map(sessionId => h.call(h.caller, name, { sessionId, ...args })))
+      assert.match(hidden.refused, /^tenant-/)
+      for (const other of others) assert.deepEqual(other, hidden, `${name} ${principal.subjectId}`)
+    }
   }
 })
 

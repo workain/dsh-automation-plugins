@@ -57,6 +57,7 @@ export function actorsOf(state, { host, policy, organizationId, rowOf, origin })
     switch (author.from) {
       case 'person': case 'telegram': case 'stranger': add(written(author)); person = true; break
       case 'via': add(author.person ? [author.person] : owner()); sources.add('session-message'); break
+      case 'nobody': nobody(); break
       case 'webhook': add(webhook(author.source)); sources.add('webhook'); break
       case 'local':
         // On a tenancy Host this is `/plan`, a mod, ACP or the SDK: nobody signed it.

@@ -1,7 +1,8 @@
 // The policy for turns without a person (design 3.8), and the matrix of design 8.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { rmSync } from 'node:fs'
+import { mkdirSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 import { ADMIN, admin, all, byPerson, member, MEMBER, OTHER, outcomes, startHost, tenant } from './workain-host.mjs'
 
 const { noPersonPolicy, policyFromSettings } = await import('../policy-file.js')
@@ -41,7 +42,7 @@ test('matrix, tenancy Host: every actor by every source and target, with the def
   const targets = async (expected) => {
     assert.deepEqual(await outcomes(h, h.a, h.b), expected)
     if (expected.send !== 'ok') return
-    for (const id of ['foreign', 'does-not-exist']) assert.match((await h.call(h.a, 'send', { sessionId: id, message: 'x' })).refused, /^target-not-in-current-workspace$/)
+    for (const [id, code] of [['foreign', 'target-not-in-current-workspace'], ['does-not-exist', 'tenant-object-not-in-scope']]) assert.equal((await h.call(h.a, 'send', { sessionId: id, message: 'x' })).refused, code)
     h.archived.push('b')
     assert.equal((await h.call(h.a, 'send', { sessionId: 'b', message: 'x' })).refused, 'target-archived')
     h.archived.length = 0
@@ -142,11 +143,11 @@ test('a broken, vanished or unresolved file keeps the last good values, until th
   h.policy({ ...LISTED, somethingNew: 1, limits: { depth: 3, liveChildren: 8 } }); assert.deepEqual(await run(h, { kind: 'goal' }), all('ok'), 'additions are no error')
 })
 
-test('broken without any good values: turns without a person are refused, people go on', async (t) => {
+test('broken without any good values: turns without a person are refused, people go on, but members cannot archive', async (t) => {
   for (const value of ['{', { unresolved: true }]) {
     const h = await startHost(t, { files: { 'agent-policy.json': typeof value === 'string' ? value : { version: 1, ...value } } })
     h.a = h.session('a'); h.b = h.session('b'); h.request(MEMBER, 'member')
-    h.turn(h.a, byPerson(member)); assert.deepEqual(await outcomes(h, h.a, h.b), all('ok'))
+    h.turn(h.a, byPerson(member)); assert.deepEqual(await outcomes(h, h.a, h.b), { ...all('ok'), archive: 'tenant-admin-required' })
     assert.deepEqual(await run(h, { kind: 'schedule' }), all('policy-unavailable'))
     h.policy(LISTED); assert.deepEqual(await run(h, { kind: 'schedule' }), all('ok'))
     await h.stop()
@@ -161,6 +162,63 @@ test('no file: the defaults. A file that came and went counts as broken, also af
   rmSync(h.policyFile)
   await h.plugin.restart()
   assert.deepEqual(await run(h, { kind: 'schedule' }), DENIED)
+})
+
+/**
+ * A Host after a restart, with these files. The home is new, because this process remembers the last good values
+ * of a home, which a restarted one does not.
+ */
+async function restarted(t, file, copy) {
+  const h = await startHost(t, { files: { ...(file === undefined ? {} : { 'agent-policy.json': file }), ...(copy === undefined ? {} : { 'agent-policy.last-good.json': copy }) } })
+  h.a = h.session('a'); h.b = h.session('b'); h.request(MEMBER, 'member')
+  h.turn(h.a, byPerson(member))
+  return h
+}
+const UNUSABLE = { damaged: '{"version":1,', unresolved: { version: 1, unresolved: true },
+  'unknown key': { version: 1, ...LISTED, noPerson: { rules: [{ answer: 'deny', newCondition: 1 }] } }, gone: undefined }
+
+test('a restart with an unusable file keeps the restrictions of the last good one', async (t) => {
+  for (const [strict, person, unattended] of [
+    [{ memberArchive: false }, { ...all('ok'), archive: 'tenant-admin-required' }, { ...all('ok'), archive: 'tenant-admin-required' }],
+    [{ stoppedPeople: [MEMBER] }, all('person-stopped'), all('person-stopped')],
+    [{ noPerson: { default: 'deny' } }, all('ok'), DENIED]]) {
+    const first = await tenancyHost(t)
+    first.set(strict); await first.call(first.a, 'list')
+    const path = join(dirname(first.policyFile), 'agent-policy.last-good.json')
+    assert.equal(statSync(path).mode & 0o777, 0o600)
+    const copy = readFileSync(path, 'utf8')
+    assert.equal(copy, readFileSync(first.policyFile, 'utf8'))
+    await first.stop()
+    for (const [name, file] of Object.entries(UNUSABLE)) {
+      const h = await restarted(t, file, copy)
+      assert.deepEqual(await outcomes(h, h.a, h.b), person, name)
+      assert.deepEqual(await run(h, { kind: 'schedule' }), unattended, name)
+      assert.ok(h.logs.some(line => line.includes('the last good values stay in use')), name)
+      h.set = value => h.policy({ ...LISTED, ...value }); h.set({}); assert.deepEqual(await run(h, { kind: 'schedule' }), all('ok'), 'the next good file')
+      await h.stop()
+    }
+  }
+})
+
+test('a restart with an unusable file and no good copy: members cannot archive, turns without a person are refused', async (t) => {
+  for (const copy of [undefined, '{', { version: 1, unresolved: true }]) for (const [name, file] of Object.entries(UNUSABLE)) {
+    if (file === undefined && copy === undefined) continue // Never set: the defaults, tested above.
+    const h = await restarted(t, file, copy)
+    assert.deepEqual(await outcomes(h, h.a, h.b), { ...all('ok'), archive: 'tenant-admin-required' }, name)
+    assert.deepEqual(await run(h, { kind: 'schedule' }), all('policy-unavailable'), name)
+    h.request(ADMIN, 'admin'); h.turn(h.a, byPerson(admin)); assert.deepEqual(await outcomes(h, h.a, h.b), all('ok'), 'an admin may archive in the browser too')
+    await h.stop()
+  }
+})
+
+test('a copy that cannot be written is reported, and the policy still applies', async (t) => {
+  const h = await tenancyHost(t)
+  h.turn(h.a, byPerson(member))
+  const path = join(dirname(h.policyFile), 'agent-policy.last-good.json')
+  rmSync(path, { force: true }); mkdirSync(path)
+  h.set({ noPerson: { default: 'deny' } })
+  assert.deepEqual(await run(h, { kind: 'goal' }), DENIED)
+  assert.equal(h.logs.filter(line => line.includes('could not be saved')).length, 1)
 })
 
 test('the same broken file is reported once', async (t) => {

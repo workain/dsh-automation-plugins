@@ -32,7 +32,7 @@ function authorOf(source) {
     const { principal } = source
     const person = tenantPerson(principal)
     // Any value of `via` means that this person did not write the message themselves.
-    if (Object.hasOwn(source, 'via')) return principal === undefined || person ? { from: 'via', person: person ?? null } : { from: 'stranger' }
+    if (Object.hasOwn(source, 'via')) return principal === undefined || person ? { from: 'via', person: person ?? null } : { from: 'nobody' }
     if (person) return { from: 'person', person }
     if (principal?.kind === 'telegram-user') return { from: 'telegram', id: name(principal.id) ? principal.id : null }
     if (principal !== undefined) return { from: 'stranger' }
@@ -93,6 +93,7 @@ export function turnStateSchema(z) {
   ]
   const author = z.union([...writer,
     z.object({ from: z.literal('via'), person: person.nullable() }).strict(),
+    z.object({ from: z.literal('nobody') }).strict(),
     z.object({ from: z.literal('local') }).strict(),
     z.object({ from: z.literal('webhook'), source: text.nullable() }).strict(),
     z.object({ from: z.literal('timer'), source: z.enum(['schedule', 'goal', 'other']) }).strict()])

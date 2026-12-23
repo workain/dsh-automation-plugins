@@ -436,3 +436,17 @@ test('close cancels in-flight admission and queued work, waits, and rejects all 
   await fails(() => f.send(), 'plugin-unloaded'); await fails(() => f.service.list({}, f.exec()), 'plugin-unloaded')
   assert.deepEqual(f.calls.activate, []); assert.deepEqual(f.calls.followup, [])
 })
+
+test('list decides no further than the first row after the page', async () => {
+  const f = fixture()
+  for (let i = 0; i < 50; i++) f.add(`extra-${i}`)
+  let decided = 0
+  const access = ownerAccess(session => session.events.reduce(turnStateDefinition.apply, turnStateDefinition.init()), f.table)
+  const service = createMessagingService(f.ctx, { table: f.table, ...factories, access: { ...access, visible: (...args) => { decided++; return access.visible(...args) } } })
+  const first = await service.list({ limit: 2 }, f.exec())
+  assert.equal(first.nextOffset, 2); assert.equal(first.sessions.length, 2)
+  // Three rows to know that there is more, and the two returned ones again after the titles were read.
+  assert.equal(decided, 5)
+  const all = await service.list({ limit: 100 }, f.exec())
+  assert.equal(all.nextOffset, null); assert.equal(all.sessions.length, 52)
+})

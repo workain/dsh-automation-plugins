@@ -81,8 +81,13 @@ export function createMessagingService(ctx, { table, createUserMessage, freezeMe
     const { sender, workspace } = scope(exec)
     const acting = access.require(sender, 'list', { workspaceId: workspace.id })
     // Every row is decided for the acting person. `allows()` filters nothing outside a Remote call.
-    const ids = workspace.sessionIds.filter(id => !ctx.workspaceRegistry.archivedSessionIds.includes(id)
-      && ctx.remoteAccess.allows({ kind: 'session', id }) && access.visible(acting, sender.id, id))
+    // Each decision is costly, so it stops at the first row after the page, which says that there is more.
+    const ids = []
+    for (const id of workspace.sessionIds) {
+      if (ids.length > a.offset + a.limit) break
+      if (!ctx.workspaceRegistry.archivedSessionIds.includes(id) && ctx.remoteAccess.allows({ kind: 'session', id })
+        && access.visible(acting, sender.id, id)) ids.push(id)
+    }
     const page = ids.slice(a.offset, a.offset + a.limit)
     const titles = page.length ? await ctx.sessionQuery.readTitleSnapshots(page, exec.signal) : []
     const fresh = scope(exec, workspace).workspace
@@ -103,9 +108,11 @@ export function createMessagingService(ctx, { table, createUserMessage, freezeMe
 
   async function sendInner(a, exec) {
     access.identify(caller(exec), 'send')
-    const { sender, workspace } = scope(exec, undefined, a.sessionId)
+    const { sender, workspace } = scope(exec)
     const subject = { workspaceId: workspace.id, sessionId: a.sessionId }
+    // Before anything is said about the target: a session the person may not see answers like an unknown one.
     const acting = access.require(sender, 'send', subject)
+    scope(exec, workspace, a.sessionId)
     const key = hash(sender.id + '\0' + a.operationId)
     const signature = hash(JSON.stringify({ workspaceId: workspace.id, incarnation: workspace.createdAt,
       target: a.sessionId, message: a.message, replyTo: a.replyTo ?? null }))
