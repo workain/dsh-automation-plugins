@@ -67,12 +67,13 @@ export function createLimitReached(table, acting) {
 /** Whether the session of a creation row is still in its workspace and not archived. */
 export const inUse = (registry, row) => !registry.archivedSessionIds.includes(row.sessionId) && registry.get(row.workspaceId)?.sessionIds.includes(row.sessionId) === true
 
-/** Whether this session has as many live children as it may have. Without a person, a create without `child` counts too. */
-export function childLimitReached(table, registry, sender, limit) {
-  const live = [...table.entries()].filter(([, row]) => row.kind === 'create' && row.sender === sender && row.origin?.counted
-    && row.status !== 'rejected' && (row.status === 'reserved' || inUse(registry, row)))
-  return live.length >= limit
-}
+/**
+ * The rows of the live children of this session. Without a person, a create without `child` counts too.
+ * Creations run one at a time, so a row is `reserved` here only if a stop cut the creation off and it could not be settled since.
+ * Nobody knows whether its session exists, so it counts.
+ */
+export const liveChildren = (table, registry, sender) => [...table.entries()].map(([, row]) => row).filter(row => row.kind === 'create'
+  && row.sender === sender && row.origin?.counted && row.status !== 'rejected' && (row.status === 'reserved' || inUse(registry, row)))
 
 const SETTLED = new Set(['accepted', 'completed', 'rejected'])
 const EVERY = 60 * 60 * 1000

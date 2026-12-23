@@ -244,6 +244,31 @@ test('a session has only so many live children; archiving one makes room, and th
   assert.equal((await child(h, a, {}, byPerson(member))).status, 'completed')
 })
 
+for (const tenancy of [false, true]) test(`a schedule that creates a session each time can clean up after itself: ${tenancy ? 'member on an organization’s Host' : 'single owner'}`, async (t) => {
+  const limits = { createsPerMinute: 100 }, ARCHIVE = 'archive_workspace_session'
+  const h = tenancy ? await organization(t, { limits }) : await start(t, { config: { limits } }), a = await h.session('a')
+  // The owner of the session. Nobody writes there after that.
+  if (tenancy) assert.equal((await use(h, a, CREATE, {}, byPerson(member))).status, 'completed')
+  const made = []
+  let answer
+  while ((answer = await timer(h, a, CREATE)).status === 'completed') made.push(answer.sessionId)
+  assert.equal(made.length, 8); assert.equal(reason(answer), 'child-limit')
+  assert.match(answer.refused, /archive_workspace_session with the sessionId of one that this session created .* new operationId/)
+  if (tenancy) {
+    // It promises nothing that this turn may not do.
+    for (const rules of [{ memberArchive: false }, { noPerson: { default: 'allow', rules: [{ id: 'x', source: 'schedule', operation: 'archive', answer: 'deny' }] } }]) {
+      h.rules(rules)
+      const { refused } = await timer(h, a, CREATE)
+      assert.match(refused, /child-limit: .* a person has to archive one/); assert.doesNotMatch(refused, /archive_workspace_session/)
+      assert.notEqual((await timer(h, a, ARCHIVE, { sessionId: made[0] })).status, 'completed')
+    }
+    h.rules()
+  }
+  assert.equal((await timer(h, a, ARCHIVE, { sessionId: made[0] })).status, 'completed')
+  assert.equal((await timer(h, a, CREATE)).status, 'completed')
+  assert.equal(reason(await timer(h, a, CREATE)), 'child-limit')
+})
+
 test('creates per minute and per request also hold for children', async (t) => {
   const h = await organization(t, { limits: { createsPerMinute: 1 } }), a = await h.session('a')
   assert.equal((await child(h, a, {}, byPerson(member))).status, 'completed')

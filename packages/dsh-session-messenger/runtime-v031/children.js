@@ -90,7 +90,7 @@ export function createChildren(ctx, { operations, rowOf, recordOf, readTurnState
       if (known?.sandbox !== mode || approval.overrideOf(session) !== 'never') fail('custom-permissions: this session has permission settings that match no preset, so they cannot be passed on. A person can choose a preset for it.')
       preset = recorded; never = true
     }
-    if (mode === 'workspace-write' && workspaceRoot !== root) fail('sandbox-root-differs: this session may write in another folder than a new session here could.')
+    if (mode === 'workspace-write' && workspaceRoot !== root) fail('sandbox-root-differs: this session may write in another folder than a new session here could. Do not retry; a session whose folder is the folder of this workspace can create the child. Say so and wait for a person.')
     return { preset, sandbox: mode, never }
   }
 

@@ -184,6 +184,10 @@ export function createAccess(ctx, { hostType, policies, readTurnState, receivedB
       }
       return acting
     },
+    /** Whether `require` would admit this call now. For what a refusal of another tool may advise; nothing is logged. */
+    allows(agent, tool, target) {
+      try { check(agent, tool, target); return true } catch (error) { if (error instanceof Refusal) return false; throw error }
+    },
     /** Whether everyone the turn acts for may see this one session. One decision per person and session. */
     visible: (acting, agentId, sessionId) => (!acting.familyOnly || sessionId === agentId)
       && acting.people.every(({ principal }) => decide(principal, { action: 'session/list', resources: [session(sessionId)] }) === undefined),

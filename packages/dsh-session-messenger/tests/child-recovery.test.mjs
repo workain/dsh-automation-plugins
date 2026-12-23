@@ -280,6 +280,46 @@ for (const [name, { missing, ...change }] of Object.entries(COLD)) test(`after $
   assert.equal(ids.some(id => h.agents.get(id)), false, 'nothing was started')
 })
 
+test('the repair leaves out archived children, and one that is opened while its log is read', async (t) => {
+  const { home, ids } = await family(t, 3, { files: clearCache }), [archived, opened, other] = ids, cold = []
+  let h
+  h = await start(t, { home, attached: ids, settle: false, mount: (ctx) => {
+    ctx.workspaceRegistry.archivedSessionIds.push(archived)
+    const { open } = ctx.sessionPersistence, { coldSnapshot } = ctx.sessionProjectionCache
+    ctx.sessionProjectionCache.coldSnapshot = function (header, ...rest) { cold.push(header.id); return coldSnapshot.call(this, header, ...rest) }
+    ctx.sessionPersistence.open = async function (id, mode, ...rest) {
+      const handle = await open.call(this, id, mode, ...rest)
+      if (id !== opened || mode !== 'read' || h.agents.get(opened)) return handle
+      const { close } = handle
+      handle.close = async function () { await close.call(this); await h.session(opened, true) }
+      return handle
+    }
+  } })
+  await h.settle(); await until(() => report(h), 'the repair')
+  assert.ok(h.agents.get(opened), 'it was opened meanwhile')
+  assert.deepEqual([counts(h), cold], [[2, 2, 1, 0, 0], [other]])
+  assert.equal(await listed(h, archived), null, 'if it is restored now, the list does not know its parent')
+})
+
+test('a creation that could not be settled counts as a live child', async (t) => {
+  const { home, args } = await cutOffFiles(t, 'before dsh creates the session')
+  const h = await start(t, { home, config: { limits: { liveChildren: 1 } }, mount: (ctx) => {
+    const { filterSessions } = ctx.sessionQuery
+    ctx.sessionQuery.filterSessions = async function () { ctx.sessionQuery.filterSessions = filterSessions; throw Error('not readable') }
+  } })
+  const a = await h.session('a', true)
+  assert.equal(reason(await child(h, a)), 'child-limit')
+  assert.deepEqual(rows(h).map(row => [row.origin.operationId, row.status]), [[args.operationId, 'reserved']])
+})
+
+test('a child without a record has the depth of its row', async (t) => {
+  const { h, id } = await cutOff(t, 'before the child has its permissions')
+  h.ctx.profileContext.installAnchor = '/nowhere/package.json'
+  const c = await h.session(id, true)
+  assert.equal(records(h, c), 0)
+  assert.equal(reason(await child(h, c)), 'depth-limit')
+})
+
 test('a damaged log does not stop the repair of the others, or the start', async (t) => {
   const { home, ids } = await family(t, 3, { files: clearCache })
   const [file] = readdirSync(join(home, 'sessions'), { recursive: true }).map(String).filter(name => name.includes(ids[0]) && name.includes('.jsonl'))

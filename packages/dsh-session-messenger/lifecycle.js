@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { createHash, randomUUID } from 'node:crypto'
 import { MAX_DEPTH } from './children.js'
-import { childLimitReached, createLimitReached, createPruning, inUse, recordOfOperation } from './ledger.js'
+import { createLimitReached, createPruning, inUse, liveChildren, recordOfOperation } from './ledger.js'
 import { validateNaming, prepareNaming, applyNaming } from './naming.js'
 
 const ID = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/
@@ -26,7 +26,14 @@ export function createLifecycleService(ctx, { table, access, children, maxDepth 
   function place(sender, acting, child) {
     const counted = child || !acting.person, depth = counted ? children.depthOf(sender.session) + 1 : 0
     if (depth > Math.min(acting.policy.limits.depth, maxDepth)) fail('depth-limit: a session that an agent created cannot create sessions of its own here. Stop, do not retry; say so and wait for a person.')
-    if (counted && childLimitReached(table, ctx.workspaceRegistry, sender.id, acting.policy.limits.liveChildren)) fail('child-limit: this session has as many live sessions of its own as it may have. Archive one that is done, or say so and wait for a person.')
+    const live = counted ? liveChildren(table, ctx.workspaceRegistry, sender.id) : [], limit = acting.policy.limits.liveChildren
+    if (counted && live.length >= limit) {
+      // Say only what this very turn may do.
+      const mayArchive = live.some(row => row.status !== 'reserved' && access.allows(sender, 'archive', { workspaceId: row.workspaceId, sessionId: row.sessionId }))
+      fail(`child-limit: this session created ${live.length} sessions that are not archived, and it may have ${limit}. One counts until it is archived, also when its work is done. ${mayArchive
+        ? 'To free a place, call archive_workspace_session with the sessionId of one that this session created and that is done, and a new operationId; it must be idle and have no unread message. Its history stays. Then create again with a new operationId. If none is done, say so and wait for a person.'
+        : 'This turn may not archive sessions: a person has to archive one. Do not retry; say so and wait for a person.'}`)
+    }
     return { child, depth, counted }
   }
   /** The creator's agent preset, which decides the tools. The Host's default is never used in its place without a word. */
@@ -38,7 +45,7 @@ export function createLifecycleService(ctx, { table, access, children, maxDepth 
       name = presets.presetForSession(session)
       if (typeof name !== 'string' || (await presets.resolve(name)).broken !== undefined) name = undefined
     } catch { name = undefined }
-    return name ?? fail('agent-preset-unavailable: the agent preset of this session cannot be read or no longer works, so it cannot be passed on.')
+    return name ?? fail('agent-preset-unavailable: the agent preset of this session cannot be read or no longer works, so it cannot be passed on. Do not retry; a person can repair the preset, or start the work from a session with one that works. Say so and wait.')
   }
 
   // The row of a created session says whom its creator acted for, so it stays as long as the session is in use.
