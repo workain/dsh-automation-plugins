@@ -1,7 +1,7 @@
 // The limits per root turn (design 3.6, 3.7): what one request can set in motion, however many sessions pass it on.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { ADMIN, admin, byPerson, member, MEMBER, startHost } from './workain-host.mjs'
+import { ADMIN, admin, byPerson, createUserMessage, member, MEMBER, startHost } from './workain-host.mjs'
 
 // The clock moves with the test, so that the limits per minute never refuse first.
 let ahead = 0
@@ -27,6 +27,7 @@ async function pass(h, from, to, { reply = false, open = true, wait = true } = {
   const answer = await h.call(from, 'send', { sessionId: to.id, message: 'x', ...(reply ? { replyTo: from.received } : {}) })
   if (answer.status === 'accepted') {
     const message = to.inbox.nextTurn.pop()
+    h.last = message
     if (open) { h.turn(to, message); to.received = answer.messageId }
   }
   return code(answer)
@@ -183,11 +184,39 @@ test('a refusal tells the agent to stop, and leaves nothing in the ledger', asyn
   assert.match((await h.call(h.a, 'create')).refused, /Stop, do not retry.*wait for a person/)
 })
 
-test('a message with via is limited like one of a session, also without a row in the ledger', async (t) => {
+test('a message with via and no cause sends nothing', async (t) => {
   const h = await ready(t)
   h.turn(h.a, QUEUED)
-  // The first one counts here as well: no turn of a person sent it.
-  assert.deepEqual(await round(h, [h.a, h.b]), [4, 'pair-message-limit'])
+  assert.deepEqual(await round(h, [h.a, h.b]), [0, 'message-without-record'])
+})
+
+// What dsh itself can put into any turn. It must not start new counts there.
+const note = agent => { const message = createUserMessage({ content: [{ type: 'text', text: '[SCHEDULE CHANGE]' }], source: { kind: 'schedule' } }); agent.session.append('agent/inbox/spliced', { target: 'next-step', start: 0, inserted: [message] }); return message }
+for (const [name, made] of [['the answer to a question', () => ({ kind: 'user-question-reply' })], ['the message of a hook', () => ({ kind: 'hooks-codex' })], ['a note about a changed schedule', note]]) {
+  test(`${name} in every turn does not start new counts`, async (t) => {
+    const h = await ready(t)
+    // It comes after the message, or before it, as one that waited in an idle session; or beside a queued message.
+    for (const place of ['after', 'before', 'queued']) {
+      h.turn(h.a, byPerson(member))
+      let count = 0, answer
+      for (const [from, to] of Array.from({ length: 30 }, (_, index) => index % 2 ? [h.b, h.a] : [h.a, h.b])) {
+        answer = await pass(h, from, to, { open: place !== 'before' })
+        if (answer !== 'accepted') break
+        count++
+        if (place === 'before') h.turn(to, made(to), h.last)
+        if (place === 'queued') h.turn(to, { ...QUEUED, cause: { sessionId: to.id, turn: h.turns.get(to.id) } })
+        if (place !== 'before') h.message(to, made(to))
+      }
+      assert.deepEqual([count, answer], [5, 'pair-message-limit'], place)
+    }
+  })
+}
+
+test('a message of an unknown kind ends a loop, and with a person or a schedule the counts are those of their turn', async (t) => {
+  const h = await ready(t), unknown = { kind: 'something-new' }
+  h.turn(h.a, byPerson(member)); assert.equal(await pass(h, h.a, h.b), 'accepted')
+  h.message(h.b, unknown); h.message(h.b, byPerson(member)); assert.equal(await pass(h, h.b, h.a), 'accepted', 'a person also wrote')
+  h.message(h.a, unknown); assert.equal(await pass(h, h.a, h.b), 'message-without-record')
 })
 
 /** Two sessions whose agents ask a plugin to queue the next message, which then sends on. */

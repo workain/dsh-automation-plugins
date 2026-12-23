@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { ADMIN, admin, all, byPerson, member, MEMBER, OTHER, outcomes, startHost, tenant } from './workain-host.mjs'
 
-const { noPersonPolicy, policyFileReader } = await import('../policy-file.js')
+const { noPersonPolicy, policyFileReader, policyFromSettings } = await import('../policy-file.js')
 const NAMES = { file: 'agent-policy.json', copy: 'agent-policy.last-good.json' }
 const MISUNDERSTOOD = /has parts that this version does not understand \(noPerson: (.+)\); an earlier version of the rule or a refusal applies in their place/
 
@@ -103,10 +103,20 @@ test('the default: missing allows, unknown denies, whatever the copy says', (t) 
 })
 
 test('noPerson that cannot be read as a whole denies everything, and the rest of the file applies', (t) => {
-  for (const noPerson of [[], 'deny', 5, null, { rules: {} }, { rules: [], new: 1 }, { rules: Array(1001).fill(DENY_SCHEDULE) }]) {
+  for (const noPerson of [[], 'deny', 5, null, { rules: {} }, { default: 'allow', rules: null }, { rules: [], new: 1 }, { rules: Array(1001).fill(DENY_SCHEDULE) }]) {
     const f = files(t, { file: { stoppedPeople: ['8'], noPerson } })
     assert.deepEqual([f.answer(), f.answer({ operation: 'read' }), f.read().stoppedPeople], ['deny', 'deny', ['8']], JSON.stringify(noPerson)?.slice(0, 40))
   }
+})
+
+test('rules that are null do not lift the rules before them, also after a restart with an unusable file', (t) => {
+  const f = files(t)
+  f.rules({ id: 'r', answer: 'deny' }); assert.equal(f.answer(), 'deny')
+  f.write({ noPerson: { default: 'allow', rules: null } })
+  assert.equal(f.answer(), 'deny'); assert.match(f.warnings.at(-1), /noPerson: all/); assert.equal(f.copied().noPerson.default, 'deny')
+  const next = f.restarted({ file: 'broken' }); assert.equal(next.answer(), 'deny')
+  f.write({ noPerson: { default: 'allow' } }); assert.equal(f.answer(), 'allow', 'missing rules are no rules')
+  assert.throws(() => policyFromSettings({ noPerson: { rules: null } }))
 })
 
 test('family: for reads, also without an operation and as the default; everything else is refused', (t) => {

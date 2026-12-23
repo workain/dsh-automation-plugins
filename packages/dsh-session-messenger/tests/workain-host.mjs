@@ -71,7 +71,6 @@ export const byPerson = principal => ({ kind: 'user', rpcId: 'request-1', princi
  */
 export async function startHost(t, { tenancy = true, settle = true, entries, config, home, more, stack, now, files = {} } = {}) {
   const root = home ?? mkdtempSync(join(tmpdir(), 'messenger-host-'))
-  t.after(() => { rmSync(root, { recursive: true, force: true }) })
   const dir = join(root, '.workain')
   mkdirSync(dir, { recursive: true })
   writeFileSync(join(dir, 'identity.key'), JSON.stringify({ v: 1, ws: Number(ORG), hgen: 2, key: KEY.toString('base64url') }))
@@ -158,7 +157,8 @@ export async function startHost(t, { tenancy = true, settle = true, entries, con
     stopped = true
     await ctx.fiber.dispose(); await facility.closeAll(); await backend.close()
   }
-  t.after(stop)
+  // The folder goes last: while it stops, the Host still writes.
+  t.after(async () => { try { await stop() } finally { rmSync(root, { recursive: true, force: true }) } })
 
 
   const policyFile = join(dir, 'agent-policy.json')
@@ -191,6 +191,8 @@ export async function startHost(t, { tenancy = true, settle = true, entries, con
     },
     message(agent, source) {
       const message = source.id ? source : createUserMessage({ content: [{ type: 'text', text: 'text' }], source })
+      // A schedule that fired is queued for a turn of its own. A test that means dsh's note about a change queues it itself.
+      if (source.kind === 'schedule' && !source.id) agent.session.append('agent/inbox/spliced', { target: 'next-turn', start: 0, inserted: [message] })
       agent.session.append('user/message', message, { surfaceOp: 'append' })
       return message
     },

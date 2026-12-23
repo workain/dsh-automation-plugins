@@ -49,7 +49,7 @@ function fixture() {
   const registry = { list: () => [workspace, other], archivedSessionIds: [] }
   const denied = new Set()
   function add(id, { live = true, origin = 'root', status = 'idle', foreign = false } = {}) {
-    const session = { id, header: { id, origin }, events: [{ type: 'turn/start' }] }
+    const session = { id, header: { id, origin }, events: [{ type: 'turn/start' }, { type: 'user/message', data: { id: 'opening', source: { kind: 'user' } } }] }
     const agent = { id, session, status, inbox: { nextTurn: [], nextStep: [] },
       followup(message) {
         calls.followup.push({ id, message })

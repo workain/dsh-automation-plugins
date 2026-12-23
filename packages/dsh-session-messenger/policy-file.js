@@ -78,7 +78,7 @@ function understand(value, earlier) {
   const denyAll = { default: 'deny', rules: [] }
   if (value === undefined) return { noPerson: noPerson.parse({}), unclear: [] }
   if (typeof value !== 'object' || value === null || Array.isArray(value) || Object.keys(value).some(key => key !== 'default' && key !== 'rules')
-    || !Array.isArray(value.rules ?? []) || value.rules?.length > MAX_RULES) return { noPerson: denyAll, unclear: ['all'] }
+    || (value.rules !== undefined && !Array.isArray(value.rules)) || value.rules?.length > MAX_RULES) return { noPerson: denyAll, unclear: ['all'] }
   const raw = value.rules ?? [], unclear = []
   const rules = raw.map((item, index) => {
     const id = ruleId.safeParse(item?.id).data

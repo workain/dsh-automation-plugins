@@ -25,17 +25,17 @@ class TooFar extends Error {}
 /**
  * Find everyone the active turn acts for, and which root turns it belongs to.
  * @param state the turn state of the session `sessionId`.
- * @param facts `host`, `policy`, `organizationId`; `rowsOf(sessionId)` reads the ledger rows of the messages a session
+ * @param facts `host`, `policy`, `identity`, `now`; `rowsOf(sessionId)` reads the ledger rows of the messages a session
  *   received, by message id; `originOf(sessionId)` lists whom the agent that created a session acted for;
  *   `causeOf(cause)` answers the turn state of another turn, `oneTask(child, at)` whether a subagent had one task only.
  *   Both answer `undefined` when nobody has looked yet.
- * @returns `actors`, the `sources` the policy is asked with, whether a `person` wrote in the turn, whether a message
- *   that the ledger does not know is behind it (`unrecorded`), the `rootTurns`
+ * @returns `actors`, the `sources` the policy is asked with, whether a `person` wrote in the turn, whether something
+ *   of unknown origin is behind it (`readOnly`: it may only list), the `rootTurns`
  *   that a create counts for and the `messageRoots` that a message counts for, whether its messages are `counted`,
  *   what the log `shows`, and `notes` on what was not found.
  * @throws {Refusal} when one of the people cannot be determined: all must be known.
  */
-export function actorsOf(state, { sessionId, host, policy, organizationId, rowsOf, originOf, causeOf, oneTask }) {
+export function actorsOf(state, { sessionId, host, policy, identity, now, rowsOf, originOf, causeOf, oneTask }) {
   if (!state?.active) refuse('no-active-turn')
   const single = host === 'single-owner'
   const notes = new Set(), busy = new Set(), done = new Map()
@@ -45,6 +45,7 @@ export function actorsOf(state, { sessionId, host, policy, organizationId, rowsO
   const behindWebhook = (source) => {
     if (single) return [OWNER]
     const { webhook: people } = policy.identities
+    const organizationId = identity?.organizationId
     if (source === null || organizationId === undefined || !Object.hasOwn(people, source)) nobody()
     // Nothing recorded a role for this person, so only the member list counts.
     return [{ tenantId: organizationId, subjectId: people[source], roles: null }]
@@ -54,8 +55,13 @@ export function actorsOf(state, { sessionId, host, policy, organizationId, rowsO
     if (single && author.from === 'telegram' && policy.ownerTelegramIds?.includes(author.id)) return [OWNER]
     return nobody()
   }
-  const isMember = actor => actor.cap === true || (actor.roles === null
-    ? policy.members?.[actor.subjectId] !== 'admin' : !actor.roles?.includes('tenant-admin'))
+  /** The role this person has right now, whatever was recorded, or `undefined` if they may not act any more. */
+  const roleNow = (actor) => {
+    try { return vet(actor, { policy, identity, now }).role } catch (error) {
+      if (error instanceof Refusal) return undefined
+      throw error
+    }
+  }
 
   /** One turn: the active one, or one that it goes back to. `log` is the state that keeps the turns of its session. */
   function read(id, log, node, step) {
@@ -72,7 +78,7 @@ export function actorsOf(state, { sessionId, host, policy, organizationId, rowsO
 
   function readTurn(id, log, node, step, own) {
     const known = new Map(), sources = new Set(), shows = new Set(), rootTurns = new Set(), messageRoots = new Set()
-    let person = false, steps = 0, direct = false, unrecorded = false
+    let person = false, steps = 0, direct = false, counted = false, readOnly = false
     const add = (actors) => {
       if (!actors?.length) nobody()
       for (const actor of actors) {
@@ -128,16 +134,21 @@ export function actorsOf(state, { sessionId, host, policy, organizationId, rowsO
     }
 
     for (const author of node.authors) {
-      if (author.from !== 'via') direct = true
+      if (author.from !== 'via' && author.from !== 'reply') direct = true
       switch (author.from) {
         case 'person': case 'telegram': case 'stranger': add(written(author)); person = true; break
         case 'via': {
           const cause = causing(author.cause)
           const people = author.by ? written(author.by) : owner()
           // The principal is a copy, so it brings no more than the turn that asked for the message had.
-          add(cause === undefined || cause.actors.some(isMember) ? capped(people) : people)
-          if (cause) { root(cause.rootTurns, cause.messageRoots); unrecorded ||= cause.unrecorded; steps = Math.max(steps, cause.steps + 1) }
-          else { root([own]); notes.add(`the turn behind a queued message of session ${id} was not found`) }
+          const roles = cause?.actors.map(roleNow)
+          add(roles?.every(role => role === 'admin') ? people : capped(people))
+          counted = true
+          if (cause) { root(cause.rootTurns, cause.messageRoots); readOnly ||= cause.readOnly; steps = Math.max(steps, cause.steps + 1) } else root([own])
+          if (!cause || roles.includes(undefined)) {
+            readOnly = true
+            notes.add(`the turn behind a queued message of session ${id} ${cause ? 'is one of somebody who may not act any more' : 'was not found'}, so this turn may only list sessions`)
+          }
           from('session-message')
           break
         }
@@ -148,42 +159,51 @@ export function actorsOf(state, { sessionId, host, policy, organizationId, rowsO
           if (single) person = true
           else from('other')
           break
+        case 'reply': break
         default: add(owner()); from(author.source)
       }
     }
     const rows = node.relays.length > 0 ? rowsOf(id) : undefined
     for (const relay of node.relays) {
+      counted = true
       const row = rows.get(relay.id)
       // A row says for whom the sender acted. One from 0.3.2 does not, nor does a message of another plugin.
       if (row?.actors === undefined && relay.ledgered) nobody()
       add(row?.actors ?? owner())
-      if (row === undefined) unrecorded = true
+      if (row === undefined) readOnly = true
       root(row ? row.rootTurns ?? [`message:${relay.id}`] : [own])
       from('session-message')
     }
     for (const item of node.started) {
       const start = starting(item)
       if (start === 'this turn') continue
+      counted = true
       if (start) {
         add(start.actors)
         root(start.rootTurns, start.messageRoots)
         // Nobody wrote now, whoever wrote then. Without a person there either, both sources must be allowed.
         if (!start.person) for (const source of start.sources) sources.add(source)
-        unrecorded ||= start.unrecorded
+        readOnly ||= start.readOnly
         steps = Math.max(steps, start.steps + 1)
       } else {
-        add(owner()); root([own])
-        notes.add(`the turn that started a ${item.by} of session ${id} was not found, so the session's owner stands in`)
+        // An agent can bring this about, so it must not lead out of a turn that may only read.
+        add(owner()); root([own]); readOnly = true
+        notes.add(`the turn that started a ${item.by} of session ${id} was not found, so the turn after it may only list sessions`)
       }
       from('session-message', item.by)
     }
-    if (known.size === 0) { add(owner()); from('other'); direct = true }
+    if (known.size === 0) {
+      add(owner()); from('other')
+      // Nothing but context, which starts no turn in the normal course. Only the answer to an agent's question does.
+      if (!node.authors.some(author => author.from === 'reply')) readOnly = true
+    }
     // Beyond the bound some identities are unknown. On a single-owner Host they could only be the owner.
     if (node.overflow && !(single && person)) refuse('active-turn-unavailable-or-over-limit')
     // A turn that a person, a timer or a webhook also started is a root turn: what it sends starts new counts.
+    if (!counted) direct = true
     if (direct) { messageRoots.clear(); root([own]) }
     if (known.size > 64 || rootTurns.size > 128) refuse('active-turn-unavailable-or-over-limit')
-    return { actors: [...known.values()], sources: [...sources], shows: [...shows], person, unrecorded, steps, counted: !direct,
+    return { actors: [...known.values()], sources: [...sources], shows: [...shows], person, readOnly, steps, counted: !direct,
       rootTurns: [...rootTurns], messageRoots: [...messageRoots] }
   }
 

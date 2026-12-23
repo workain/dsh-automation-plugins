@@ -10,7 +10,7 @@ const LISTED = { members: { [ADMIN]: 'admin', [MEMBER]: 'member' }, identities: 
 const DENIED = all('no-person-policy')
 /** Every source of the policy, as a message, and what it may do by default. */
 const SOURCES = {
-  schedule: [{ kind: 'schedule' }, all('ok')], goal: [{ kind: 'goal' }, all('ok')], other: [{ kind: 'unknown-kind' }, all('ok')],
+  schedule: [{ kind: 'schedule' }, all('ok')], goal: [{ kind: 'goal' }, all('ok')], other: [{ kind: 'user-question-reply' }, all('ok')],
   webhook: [{ kind: 'webhook', source: 'hook' }, all('ok')],
   'session-message': ['message', all('ok')],
 }

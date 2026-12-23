@@ -2,9 +2,14 @@
 // Only the model is a stand-in. If one of these fails after an update of dsh, turn-state.js reads the log wrongly.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { cpSync } from 'node:fs'
+import { cpSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync } from 'node:fs'
+import { createRequire } from 'node:module'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import { KNOWN_KINDS } from '../turn-state.js'
 import { FOREVER, startRealHost, until } from './real-host.mjs'
-import { ADMIN, admin, byPerson, createUserMessage, member, MEMBER } from './workain-host.mjs'
+import { ADMIN, admin, byPerson, createUserMessage, load, member, MEMBER } from './workain-host.mjs'
 
 const LISTED = { members: { [ADMIN]: 'admin', [MEMBER]: 'member' }, memberArchive: false }
 const SUBAGENT = ['subagent', { description: 'a subagent', prompt: 'do it' }]
@@ -65,7 +70,8 @@ test('contract: with a small output limit the notice still begins with the id, w
     say(a, member); await turns(h, a, index * 2 + 1)
     finish(); await turns(h, a, index * 2 + 2)
     assert.match(from(h, a, 'tool-jobs').at(-1).data.content[0].text, pattern)
-    assert.equal(h.answers(a, 'send_session_message').at(-1).status, 'accepted')
+    const answer = h.answers(a, 'send_session_message').at(-1)
+    assert.equal(answer.status ?? answer.refused, index === 0 ? 'accepted' : 'Session access: message-without-record')
     assert.equal(lost(), index === 1)
   }
 })
@@ -190,4 +196,79 @@ test('a subagent that ends after a restart in between still works for the person
   await until(() => archived(h, loaded).length > 0, 'the archive call')
   assert.deepEqual(archived(h, loaded), [REFUSED])
   assert.equal(h.logs.some(line => line.includes('was not found')), false)
+})
+
+/** The folder that holds the installed packages of dsh. */
+const PACKAGES = join(dirname(createRequire(join(process.env.DSH_INSTALL_DIR ?? import.meta.dirname, 'package.json')).resolve('@deepseek-ai/dsh-llm/message')).split('/dsh-llm/')[0])
+/** A copy of dsh's scheduler, loaded from where it finds the packages of dsh. */
+async function copied(t, file) {
+  const folder = mkdtempSync(join(tmpdir(), 'messenger-scheduler-'))
+  t.after(() => { rmSync(folder, { recursive: true, force: true }) })
+  cpSync(new URL(`../../dsh-extended-schedules/${file}`, import.meta.url), join(folder, 'scheduler.mjs'))
+  symlinkSync(dirname(PACKAGES), join(folder, 'node_modules'))
+  return import(pathToFileURL(join(folder, 'scheduler.mjs')).href)
+}
+const SCHEDULERS = { 'dsh-schedule': () => load('@deepseek-ai/dsh-schedule'), ...Object.fromEntries(['clock-source.js', 'runtime-v030/clock-source.js'].map(file => [`the copy ${file} in dsh-extended-schedules`, t => copied(t, file)])) }
+for (const [name, get] of Object.entries(SCHEDULERS)) test(`contract: ${name} queues what fires for the next turn, and its note about a change for the next step`, async (t) => {
+  const { ScheduleService } = await get(t)
+  const h = await ready(t), a = await h.session('a'), b = await h.session('b')
+  await h.session('old')
+  await h.ctx.plugin(ScheduleService, {})
+  const schedule = h.ctx.get('schedule')
+  const make = (timing, title) => schedule.create({ title, prompt: 'do it', timing, target: { kind: 'session', sessionId: 'a' } }, 'b')
+  say(a, admin); await turns(h, a, 1)
+  // How each message was queued and how it begins.
+  const queued = () => h.events(a, 'agent/inbox/spliced').flatMap(({ data }) => data.inserted.filter(({ source }) => source.kind === 'schedule')
+    .map(({ source, content }) => [data.target, content[0].text.split('\n')[0], Object.keys(source).join()]))
+  const NOTE = ['next-step', '[SCHEDULE CHANGE]', 'kind']
+  const repeated = [await make({ kind: 'every', every_seconds: 60 }, 'one'), await make({ kind: 'every', every_seconds: 60 }, 'two')]
+  await until(() => a.inbox.nextStep.length === 2, 'the notes')
+  assert.deepEqual(queued(), [NOTE, NOTE]); assert.equal(a.status, 'idle', 'a note starts nothing')
+
+  // The notes waited in the idle session; now a message of the member's session starts the turn. It stays a counted one.
+  h.play('b', [send('a')], 'done'); h.play('a', [send('b'), archive('old')], 'done')
+  say(b, member); await turns(h, a, 2); await turns(h, b, 2)
+  const kinds = h.events(a, 'user/message').slice(-3).map(event => event.data.source.kind)
+  assert.deepEqual(kinds, ['schedule', 'schedule', 'agent-message'], 'the notes come first')
+  assert.deepEqual(archived(h, a), [REFUSED])
+  assert.equal([...h.table('receipts').entries()].find(([, row]) => row.sender === 'a')[1].counted, true)
+
+  // The clock moves on only until a reminder is queued: with a moved clock the other plugins' data would be stale.
+  const system = Date.now
+  t.after(() => { Date.now = system })
+  h.ctx.on('session/event', (session, { type, data }) => { if (type === 'agent/inbox/spliced' && data.target === 'next-turn' && data.inserted.some(({ source }) => source.kind === 'schedule')) Date.now = system })
+  const fires = async (ms, title, turn) => {
+    h.play('a', [send('b')], 'done')
+    Date.now = () => system() + ms
+    // A new one makes the scheduler look at what is due.
+    await make({ kind: 'after', after_seconds: 3600 }, title); await turns(h, a, turn)
+    assert.equal(h.answers(a, 'send_session_message').at(-1).status, 'accepted')
+    assert.ok(h.logs.findLast(line => line.includes('send by session a')).includes(`for person ${ADMIN}, without a person (schedule)`))
+  }
+  // Both schedules are due: one message for both, in a turn of its own, which is a schedule's turn.
+  await fires(61000, 'three', 3)
+  assert.deepEqual(queued().filter(([target]) => target === 'next-turn'), [['next-turn', '[SCHEDULE REMINDER BATCH]', 'kind']])
+  // And a single one.
+  for (const { id } of repeated) await schedule.edit({ id, action: 'delete' }, 'b')
+  await fires(3700000, 'four', 4)
+  assert.deepEqual(queued().filter(([target]) => target === 'next-turn').at(-1), ['next-turn', '[SCHEDULE REMINDER]', 'kind'])
+  assert.ok(queued().every(([target, first]) => (target === 'next-step') === (first === '[SCHEDULE CHANGE]')))
+})
+
+test('every message kind that the installed dsh declares is on the messenger\'s list, or is left out on purpose', () => {
+  const declared = new Set()
+  for (const name of readdirSync(PACKAGES)) {
+    let files
+    try { files = readdirSync(join(PACKAGES, name, 'lib'), { recursive: true }).filter(file => file.endsWith('.d.ts')) } catch { continue }
+    for (const file of files) {
+      const text = readFileSync(join(PACKAGES, name, 'lib', file), 'utf8')
+      for (const [, indent, body] of text.matchAll(/^( *)(?:export )?interface MessageSourceMap \{\n([\s\S]*?)\n\1\}/gm)) for (const [, kind] of body.matchAll(new RegExp(`^${indent} {4}'?([a-z-]+)'?: `, 'gm'))) declared.add(kind)
+    }
+  }
+  assert.ok(declared.size > 25, `found ${declared.size}`)
+  // `model` and `tool` are no messages to an agent, the two with `-rpc` are type names of `user` and `retry`.
+  const without = ['cordis-host-runner', 'model', 'retry-rpc', 'team-message', 'tool', 'user-rpc']
+  assert.deepEqual([...declared].filter(kind => !KNOWN_KINDS.includes(kind)).sort(), without)
+  const readme = readFileSync(new URL('../README.md', import.meta.url), 'utf8')
+  for (const kind of [...KNOWN_KINDS, 'cordis-host-runner', 'team-message', 'extended-schedule-notice']) assert.ok(readme.includes(`\`${kind}\``), kind)
 })

@@ -2,7 +2,7 @@
 // and where the session's owner stands in. In every test a member and an admin have to be told apart.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { ADMIN, admin, byPerson, createUserMessage, load, member, MEMBER, outcomes, startHost } from './workain-host.mjs'
+import { ADMIN, admin, byPerson, createUserMessage, load, member, MEMBER, OTHER, outcomes, startHost, tenant } from './workain-host.mjs'
 
 const { buildForkSeed } = await load('@deepseek-ai/dsh-session')
 const POLICY = { members: { [ADMIN]: 'admin', [MEMBER]: 'member' }, memberArchive: false, identities: { webhook: { hook: MEMBER } }, limits: { createsPerRootTurn: 1000, createsPerMinute: 1000 } }
@@ -29,12 +29,14 @@ async function ready(t, options) {
 async function acts(h, agent) {
   h.logs.length = 0
   ahead += 11 * 60 * 1000
-  const { archive, create } = await outcomes(h, agent, h.old)
-  if (create !== 'ok') return [create]
+  const { list, archive, create } = await outcomes(h, agent, h.old)
+  if (create !== 'ok') return [create, ...(list === 'ok' ? ['may list'] : [])]
   const line = h.logs.filter(item => item.includes('create by session')).at(-1)
   const [, who, shows] = / for (.+), without a person \((.+)\)/.exec(line) ?? [undefined, 'a person wrote']
   return [archive, who, ...(shows ? [shows] : [])]
 }
+/** What `acts` answers for a turn that may only list. */
+const LOST = ['message-without-record', 'may list']
 const notFound = h => h.logs.some(line => line.includes('not found'))
 /** The member's session writes to `a`, and the turn that this starts is open. */
 async function memberWrites(h, to = h.a) {
@@ -108,7 +110,7 @@ test('the owner stands in as a member at most, and everything that turn starts k
   schedule()
   const cause = { sessionId: 'a', turn: h.turns.get('a') }
   h.turn(h.a, queued(admin, cause)); assert.deepEqual(await acts(h, h.a), standIn('session-message')); assert.equal(notFound(h), false)
-  h.turn(h.a, queued(admin)); assert.deepEqual(await acts(h, h.a), standIn('session-message')); assert.equal(notFound(h), true)
+  h.turn(h.a, queued(admin)); assert.deepEqual(await acts(h, h.a), LOST); assert.equal(notFound(h), true)
   h.turn(h.a, byPerson(admin)); assert.deepEqual(await acts(h, h.a), ['ok', 'a person wrote'], 'the admin\'s own next message')
   await first.stop()
 
@@ -146,20 +148,55 @@ test('a queued message has at most the role of the turn that asked for it', asyn
   h.turn(h.c, queued(member, { sessionId: 'a', turn: 1 })); assert.deepEqual(await acts(h, h.c), [REFUSED, `person ${MEMBER}`, 'session-message'])
 })
 
-test('a cause that cannot be used: a member at most, counts of its own, a line in the log, and nothing fails', async (t) => {
+test('a cause that cannot be used: list only, with a member\'s rights at most, a line in the log, and nothing fails', async (t) => {
   const h = await ready(t)
   h.ctx.sessions.create('sub', { meta: { parentSession: 'a', origin: 'subagent' } }).append('turn/start', { turn: 1 })
   const bad = { missing: undefined, null: null, text: 'a#1', 'no turn': { sessionId: 'a' }, 'no session': { turn: 1 }, 'turn as text': { sessionId: 'a', turn: '1' }, 'negative turn': { sessionId: 'a', turn: -1 },
     'empty id': { sessionId: '', turn: 1 }, 'long id': { sessionId: 'x'.repeat(300), turn: 1 }, 'a list': ['a', 1], 'unknown session': { sessionId: 'nowhere', turn: 1 }, 'unknown turn': { sessionId: 'a', turn: 99 }, 'a subagent': { sessionId: 'sub', turn: 1 } }
   for (const [name, cause] of Object.entries(bad)) {
-    const { turns } = h
-    h.turn(h.c, queued(admin, cause))
-    assert.deepEqual([await acts(h, h.c), notFound(h)], [[REFUSED, `person ${ADMIN}`, 'session-message'], true], name)
-    await h.call(h.c, 'send', { sessionId: 'b', message: 'x' })
-    const row = [...h.table('receipts').entries()].at(-1)[1]
-    assert.deepEqual([row.rootTurns, row.counted], [[`c#${turns.get('c')}`], true], name)
-    await h.table('receipts').deleteMany([...h.table('receipts').keys()]); h.b.inbox.nextTurn.length = 0
+    h.turn(h.c, queued(admin, cause)); assert.deepEqual([await acts(h, h.c), notFound(h)], [LOST, true], name)
+    // What this turn starts may not do more, and a person who writes in it lifts it.
+    for (const kind of [JOB, SUBAGENT]) { through(h, h.c, kind); assert.deepEqual(await acts(h, h.c), LOST, name) }
+    h.turn(h.c, queued(admin, cause), byPerson(admin)); assert.deepEqual(await acts(h, h.c), [REFUSED, 'a person wrote'], name)
   }
+  // It lists for the person it names, not for the owner of the session.
+  h.turn(h.a, queued(member)); h.policy({ ...POLICY, stoppedPeople: [MEMBER] }); assert.deepEqual(await acts(h, h.a), ['person-stopped'])
+})
+
+test('the way out through a queued message without a cause is closed', async (t) => {
+  const h = await ready(t), all = { list: 'ok', send: LOST[0], create: LOST[0], archive: LOST[0] }
+  h.policy({ ...POLICY, memberArchive: true })
+  h.turn(h.a, bare); assert.deepEqual(await outcomes(h, h.a, h.old), all)
+  h.turn(h.a, queued(admin)); assert.deepEqual(await outcomes(h, h.a, h.old), all)
+  h.turn(h.a, bare); for (let i = 0; i < 20; i++) through(h, h.a, JOB)
+  h.turn(h.c, queued(admin, { sessionId: 'a', turn: h.turns.get('a') })); assert.deepEqual(await outcomes(h, h.c, h.old), all, 'with one that is too far back')
+})
+
+test('the people behind a cause count with what they may do now, not with what was recorded', async (t) => {
+  const h = await ready(t), both = { [ADMIN]: 'admin', [OTHER]: 'admin' }, other = tenant(OTHER, 'tenant-admin')
+  const policy = more => { h.policy({ ...POLICY, members: both, ...more }) }
+  const create = role => ({ noPerson: { rules: [{ id: 'r', operation: 'create', role, answer: 'deny' }] } })
+  h.request(OTHER, 'admin'); policy()
+  // The other admin's session writes to `a`, where the admin has written. A plugin then queues a message in the admin's name.
+  h.turn(h.b, byPerson(other)); await memberWrites(h)
+  const relayed = { sessionId: 'a', turn: h.turns.get('a') }
+  // The same without a row: both write in one turn.
+  h.turn(h.old, byPerson(other), byPerson(admin)); const together = { sessionId: 'old', turn: h.turns.get('old') }
+  for (const cause of [relayed, together]) {
+    h.turn(h.c, queued(admin, cause))
+    policy(); assert.equal((await acts(h, h.c))[0], 'ok', 'both are admins')
+    const demoted = { members: { ...both, [OTHER]: 'member' } }
+    policy(demoted); assert.deepEqual(await acts(h, h.c), [REFUSED, `person ${ADMIN}`, 'session-message'])
+    policy({ ...demoted, ...create('member') }); assert.deepEqual(await acts(h, h.c), ['no-person-policy', 'may list'])
+    policy({ ...demoted, ...create('admin') }); assert.equal((await acts(h, h.c))[0], REFUSED)
+    policy({ members: { [ADMIN]: 'admin' } }); assert.deepEqual(await acts(h, h.c), LOST, 'removed')
+    assert.ok(h.logs.some(line => line.includes('may not act any more')))
+    policy({ stoppedPeople: [OTHER] }); assert.deepEqual(await acts(h, h.c), LOST, 'stopped')
+    // What it starts, and a message queued from there.
+    through(h, h.c, JOB); assert.deepEqual(await acts(h, h.c), LOST)
+    h.turn(h.c, queued(admin, { sessionId: 'c', turn: h.turns.get('c') })); assert.deepEqual(await acts(h, h.c), LOST)
+  }
+  policy(); h.turn(h.c, queued(admin, relayed)); assert.equal((await acts(h, h.c))[0], 'ok', 'once they may act again')
 })
 
 test('a chain of queued messages is followed for 20 steps, and a circle ends', async (t) => {
@@ -168,11 +205,11 @@ test('a chain of queued messages is followed for 20 steps, and a circle ends', a
   for (let turn = 2; turn <= 21; turn++) h.turn(h.a, queued(admin, { sessionId: 'a', turn: turn - 1 }))
   assert.deepEqual([(await acts(h, h.a))[0], notFound(h)], ['ok', false], '20 steps')
   h.turn(h.a, queued(admin, { sessionId: 'a', turn: 21 }))
-  assert.deepEqual([(await acts(h, h.a))[0], notFound(h)], [REFUSED, true], '21 steps')
+  assert.deepEqual([await acts(h, h.a), notFound(h)], [LOST, true], '21 steps')
   h.turn(h.c, queued(admin, { sessionId: 'c', turn: 1 }))
-  assert.deepEqual([(await acts(h, h.c))[0], notFound(h)], [REFUSED, true], 'a turn that names itself')
+  assert.deepEqual([await acts(h, h.c), notFound(h)], [LOST, true], 'a turn that names itself')
   h.turn(h.c, queued(admin, { sessionId: 'c', turn: 3 })); h.turn(h.c, queued(admin, { sessionId: 'c', turn: 2 }))
-  assert.deepEqual([(await acts(h, h.c))[0], notFound(h)], [REFUSED, true], 'two that name each other')
+  assert.deepEqual([await acts(h, h.c), notFound(h)], [LOST, true], 'two that name each other')
 })
 
 for (const kind of [JOB, SUBAGENT]) {
@@ -253,7 +290,7 @@ for (const kind of [JOB, SUBAGENT]) {
     for (let step = 1; step <= 20; step++) through(h, h.a, kind)
     assert.deepEqual([await acts(h, h.a), notFound(h)], [[REFUSED, `person ${MEMBER}`, name], false])
     through(h, h.a, kind)
-    assert.deepEqual([await acts(h, h.a), notFound(h)], [[REFUSED, `person ${ADMIN}`, name], true])
+    assert.deepEqual([await acts(h, h.a), notFound(h)], [LOST, true])
     // Steps of both sorts add up.
     await memberWrites(h)
     for (let step = 1; step <= 10; step++) through(h, h.a, kind)
@@ -264,15 +301,17 @@ for (const kind of [JOB, SUBAGENT]) {
   })
 }
 
-/** Not found: the admin, who owns the session, stands in as a member at most, with counts of the turn's own. */
+/** Not found: the agent may only list sessions, and what it starts from there may not do more. */
 async function lost(h, agent, kind, name) {
-  assert.deepEqual([await acts(h, agent), notFound(h)], [[REFUSED, `person ${ADMIN}`, kind.name], true], name)
+  assert.deepEqual([await acts(h, agent), notFound(h)], [LOST, true], name)
+  assert.deepEqual(await outcomes(h, agent, h.old), { list: 'ok', send: LOST[0], create: LOST[0], archive: LOST[0] }, name)
+  h.policy({ ...POLICY, memberArchive: true }); assert.equal((await outcomes(h, agent, h.old)).archive, LOST[0], name)
   h.policy({ ...POLICY, noPerson: { rules: [{ id: 'r', source: 'session-message', answer: 'deny' }] } })
   assert.deepEqual(await acts(h, agent), ['no-person-policy'], name); h.policy(POLICY)
-  await h.call(agent, 'send', { sessionId: 'c', message: 'x' }); h.c.inbox.nextTurn.length = 0
-  const row = [...h.table('receipts').entries()].map(([, value]) => value).find(value => value.sender === agent.id && value.target === 'c')
-  assert.deepEqual([row.rootTurns, row.counted], [[`${agent.id}#${h.turns.get(agent.id)}`], true], name)
-  await h.table('receipts').deleteMany([...h.table('receipts').entries()].filter(([, value]) => value.target === 'c').map(([key]) => key))
+  // The turn after another one, and a queued message that names this turn.
+  const cause = { sessionId: agent.id, turn: h.turns.get(agent.id) }
+  through(h, agent, kind); assert.deepEqual(await acts(h, agent), LOST, name)
+  h.turn(h.c, queued(admin, cause)); assert.deepEqual(await acts(h, h.c), LOST, name)
 }
 
 test('job: when the turn that started it is not found', async (t) => {
@@ -441,4 +480,88 @@ test('a message without a row on a single-owner Host: read only as well, and pas
   for (const kind of [JOB, SUBAGENT]) { through(h, h.a, kind); await check(h.a) }
   h.turn(h.a, bare, { kind: 'user' })
   assert.deepEqual(await outcomes(h, h.a, h.old), { list: 'ok', send: 'ok', create: 'ok', archive: 'ok' }, 'the owner also wrote')
+})
+
+test('the way out through a second task is closed: a refused turn, a subagent, more work for it', async (t) => {
+  const h = await ready(t)
+  h.policy({ ...POLICY, memberArchive: true })
+  h.turn(h.a, bare); assert.equal((await outcomes(h, h.a, h.old)).create, 'message-without-record')
+  const id = SUBAGENT.start(h, h.a)
+  SUBAGENT.queue(h.ctx.sessions.get(id), text('more', { kind: 'agent-message', form: 'relay', senderSessionId: 'a' }))
+  const notice = SUBAGENT.notice(h, h.a, id)
+  h.turn(h.a, notice)
+  const { list, ...rest } = await outcomes(h, h.a, h.old)
+  assert.equal(list, 'ok'); assert.deepEqual(rest, { send: LOST[0], create: LOST[0], archive: LOST[0] })
+  // A person who writes in the same turn lifts it, for that turn.
+  h.message(h.a, byPerson(admin)); assert.equal((await outcomes(h, h.a, h.old)).create, 'ok')
+  h.turn(h.a, notice); assert.equal((await outcomes(h, h.a, h.old)).create, LOST[0])
+})
+
+for (const source of [{ kind: 'extended-schedule-notice', form: 'notice', summary: 'Scheduled execution diagnostic.' },
+  { kind: 'team-message', teamId: 't', messageId: 'm', senderId: 's', senderName: 'n' }, { kind: 'cordis-host-runner' }, { kind: 'invented-by-a-new-plugin', ledgered: true }]) test(`${source.kind}: list only, like an agent's message without a row`, async (t) => {
+  const h = await ready(t), check = readOnly(h)
+  h.turn(h.a, source); await check(h.a)
+  h.policy({ ...POLICY, noPerson: { rules: [{ id: 'r', source: 'other', answer: 'deny' }] } }); await check(h.a)
+  h.policy({ ...POLICY, noPerson: { rules: [{ id: 'r', source: 'session-message', answer: 'deny' }] } }); assert.deepEqual(await acts(h, h.a), ['no-person-policy'])
+  h.policy(POLICY)
+  through(h, h.a, JOB); await check(h.a)
+  // In a person's turn it takes nothing away but an admin's own rights; in a schedule's turn it does.
+  h.turn(h.a, source, byPerson(admin)); assert.deepEqual(await acts(h, h.a), [REFUSED, 'a person wrote'])
+  h.turn(h.a, { kind: 'schedule' }); assert.equal((await acts(h, h.a))[0], REFUSED); h.message(h.a, source); await check(h.a)
+})
+
+test('an extended schedule that runs is a schedule', async (t) => {
+  const h = await ready(t)
+  h.turn(h.a, { kind: 'extended-schedule' }); assert.deepEqual(await acts(h, h.a), [REFUSED, `person ${ADMIN}`, 'schedule'])
+})
+
+test('dsh\'s note about a changed schedule names nobody and is no schedule', async (t) => {
+  const h = await ready(t)
+  h.policy({ ...POLICY, noPerson: { rules: [{ id: 'r', source: 'schedule', answer: 'deny' }] } })
+  const note = (target) => {
+    const message = text('[SCHEDULE CHANGE]', { kind: 'schedule' })
+    if (target) h.a.session.append('agent/inbox/spliced', { target, start: 0, inserted: [message] })
+    return message
+  }
+  // Also one whose queue the log does not show. An admin's own turn keeps all its rights.
+  for (const target of ['next-step', undefined]) {
+    h.turn(h.a, byPerson(admin), note(target)); assert.deepEqual(await acts(h, h.a), ['ok', 'a person wrote'])
+    await memberWrites(h); h.message(h.a, note(target)); assert.deepEqual(await acts(h, h.a), [REFUSED, `person ${MEMBER}`, 'session-message'])
+  }
+  h.turn(h.a, note('next-turn')); assert.deepEqual(await acts(h, h.a), ['no-person-policy'], 'one that fired')
+})
+
+const HOOKS = ['hooks-claude-code', 'hooks-codex'].map(kind => ({ kind }))
+test('context changes nothing in the turn of something else, and a turn of context alone may only list', async (t) => {
+  const h = await ready(t)
+  for (const context of [...HOOKS, { kind: 'time-context' }]) for (const place of ['first', 'last']) {
+    const turn = source => { h.turn(h.a, ...(place === 'first' ? [context, source] : [source, context])) }
+    turn(byPerson(admin)); assert.deepEqual(await acts(h, h.a), ['ok', 'a person wrote'])
+    turn({ kind: 'schedule' }); assert.deepEqual(await acts(h, h.a), [REFUSED, `person ${ADMIN}`, 'schedule'])
+    turn(bare); assert.deepEqual(await acts(h, h.a), LOST, 'a refused turn stays refused')
+    h.turn(h.a, context); assert.deepEqual(await acts(h, h.a), LOST)
+    through(h, h.a, JOB); assert.deepEqual(await acts(h, h.a), LOST)
+  }
+  const note = text('[SCHEDULE CHANGE]', { kind: 'schedule' })
+  h.a.session.append('agent/inbox/spliced', { target: 'next-step', start: 0, inserted: [note] })
+  h.turn(h.a, note); assert.deepEqual(await acts(h, h.a), LOST, 'only the note about a changed schedule')
+  const single = await ready(t, { tenancy: false })
+  single.turn(single.a, HOOKS[0]); assert.deepEqual(await acts(single, single.a), LOST)
+})
+
+test('known gap: the answer to a question starts a turn of the owner, and adds nobody to another turn', async (t) => {
+  const h = await ready(t), reply = { kind: 'user-question-reply', callId: 'c', outcome: 'answered' }
+  h.turn(h.a, bare); h.turn(h.a, reply); assert.deepEqual(await acts(h, h.a), [REFUSED, `person ${ADMIN}`, 'other'])
+  h.turn(h.a, byPerson(admin), reply); assert.deepEqual(await acts(h, h.a), ['ok', 'a person wrote'])
+  h.turn(h.a, bare, reply); assert.deepEqual(await acts(h, h.a), LOST)
+})
+
+test('subagent: context that dsh or a hook adds to its queue is no second task, an answer to its question is', async (t) => {
+  const h = await ready(t)
+  for (const [source, expected] of [[HOOKS[0], [REFUSED, `person ${MEMBER}`, 'subagent']], [{ kind: 'user-approval' }, [REFUSED, `person ${MEMBER}`, 'subagent']],
+    [{ kind: 'user-question-reply' }, LOST], [{ kind: 'invented-by-a-new-plugin' }, LOST]]) {
+    await memberWrites(h)
+    const id = SUBAGENT.start(h, h.a); SUBAGENT.queue(h.ctx.sessions.get(id), text('x', source))
+    h.turn(h.a, SUBAGENT.notice(h, h.a, id)); assert.deepEqual(await acts(h, h.a), expected, source.kind)
+  }
 })

@@ -45,12 +45,12 @@ function makeAgent(id) {
   agent.inbox = new ReactLoopInbox(state, session, { emit() {} })
   return agent
 }
-function openTurn(agent, message) {
+function openTurn(agent, message = factories.createUserMessage({ content: [{ type: 'text', text: 'x' }], source: { kind: 'user' } })) {
   const turn = 1
   agent.phase = { kind: 'running', turn, step: 1, abort: new AbortController() }
   agent.session.append('turn/start', { turn })
   agent.session.append('step/start', { turn, step: 1 })
-  if (message) agent.session.append('user/message', message, { surfaceOp: 'append' })
+  agent.session.append('user/message', message, { surfaceOp: 'append' })
 }
 
 test('two isolated real Sessions exchange messages through actual loop followup/send and durable Inbox', async () => {

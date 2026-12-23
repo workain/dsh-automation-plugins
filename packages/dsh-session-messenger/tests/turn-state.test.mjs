@@ -47,7 +47,9 @@ test('`via` with any value is not a person writing, context names nobody, a repl
   const started = start()
   assert.equal(say(started, { kind: 'runtime-context' }), started)
   assert.equal(say(started, signed('1'), 'x', { surfaceOp: { replace: 1 } }), started)
-  assert.deepEqual(say(started, { kind: 'something-new' }).authors, [{ from: 'timer', source: 'other' }])
+  // A kind that is not on the list is like an agent's message that no row explains, whatever it says about a row.
+  for (const more of [{}, { ledgered: true }]) assert.deepEqual(say(started, { kind: 'something-new', ...more }).relays, [{ id: 'message', ledgered: false }])
+  assert.deepEqual(say(started, { kind: 'user-question-reply' }).authors, [{ from: 'reply' }])
 })
 
 test('a `via` message keeps the kind of its principal, and the owner stays', () => {
@@ -61,11 +63,23 @@ test('a `via` message keeps the kind of its principal, and the owner stays', () 
 
 test('the last person who wrote owns the session, across turns and also between them', () => {
   let state = p.apply(say(start(), signed('1')), { type: 'turn/end' })
-  state = say(start(state, 2), { kind: 'schedule' })
+  state = say(start(state, 2), { kind: 'goal' })
   assert.deepEqual(state.owner.writer, { from: 'person', person: person('1') })
   state = say(p.apply(state, { type: 'turn/end' }), signed('2'))
   assert.deepEqual(state.authors, [])
   assert.deepEqual(state.owner.writer, { from: 'person', person: person('2') })
+})
+
+test('a schedule that fired is told from the note about a change by the queue it came through', () => {
+  const queue = (target, state = p.init()) => p.apply(state, { type: 'agent/inbox/spliced', data: { target, inserted: [{ id: 'm', source: { kind: 'schedule' } }] } })
+  const authors = state => say(start(state), { kind: 'schedule' }, 'm').authors
+  assert.deepEqual(authors(queue('next-turn')), [{ from: 'timer', source: 'schedule' }])
+  // Taken out and queued again, as after a restart.
+  assert.deepEqual(queue('next-turn', queue('next-turn')).fired, ['m'])
+  for (const state of [queue('next-step'), queue(undefined), p.init()]) assert.deepEqual(authors(state), [], 'the note, or nobody knows')
+  let state = queue('next-turn')
+  for (let i = 0; i < 300; i++) state = p.apply(state, { type: 'agent/inbox/spliced', data: { target: 'next-step', inserted: [{ id: `n${i}`, source: { kind: 'schedule' } }] } })
+  assert.deepEqual(authors(state), [{ from: 'timer', source: 'schedule' }], 'notes do not push it out')
 })
 
 test('copied history starts no work of this session', () => {

@@ -97,7 +97,7 @@ export function createAccess(ctx, { hostType, policies, readTurnState, receivedB
     // Through ctx.get each time: a kept reference would go on answering after the plugin was reloaded.
     const identity = ctx.get('workainIdentity')
     const state = readTurnState(agent.session)
-    const turn = actorsOf(state, { sessionId: agent.id, host, policy, organizationId: identity?.organizationId,
+    const turn = actorsOf(state, { sessionId: agent.id, host, policy, identity, now: now(),
       rowsOf: receivedBy, originOf, causeOf: cause => lookups.get(causeKey(cause))?.value,
       oneTask: (child, at) => lookups.get(childKey(child, at))?.value ?? (lookups.has(childKey(child, at)) ? false : undefined) })
     const people = turn.actors.map(actor => about(actor, () => vet(actor, { policy, identity, now: now() })))
@@ -109,9 +109,12 @@ export function createAccess(ctx, { hostType, policies, readTurnState, receivedB
     const answers = acting.person ? [] : acting.sources.flatMap(source => acting.people.map(({ role }) =>
       noPersonPolicy(acting.policy, { source, operation: OPERATION[tool], role, workspaceId: target.workspaceId })))
     if (answers.includes('deny')) throw new Refusal(acting.policy.unknown ? 'policy-unavailable' : 'no-person-policy')
-    // A subagent's message to its parent, or one of another plugin. Nobody knows whose work it is, so it lets the agent
-    // read, as on 0.3.2, but not act in the owner's name.
-    if (acting.unrecorded && !acting.person && tool !== 'list') throw new Refusal('message-without-record')
+    // A message that the ledger does not know, or a job, subagent or queued message whose turn is not found. Nobody
+    // knows whose work it is, so it lets the agent read, but not act in the owner's name.
+    if (acting.readOnly && !acting.person && tool !== 'list') {
+      for (const note of acting.notes) seldom('warn', note)
+      throw new Refusal('message-without-record')
+    }
     for (const { principal, record } of acting.people) about(record, () => {
       const reason = decide(principal, REQUESTS[tool](target, acting.policy))
       if (reason !== undefined) throw new Refusal(reason)

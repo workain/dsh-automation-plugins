@@ -10,14 +10,16 @@ const MAX_WORK = 256
 const MAX_NAME = 256
 
 /**
- * Context that core or a plugin adds to a running turn. It starts nothing by itself, so it names nobody.
- * A turn that holds nothing else counts as one from an unknown source. A kind missing here does so too.
+ * The message kinds that the messenger knows. A kind that is missing here gets the least: nobody can tell who wrote such
+ * a message, so its turn may only list sessions. The README has this list with what each kind means; keep both equal.
  */
+/** Context that dsh or a hook adds to a running turn. It names nobody and starts nothing by itself. */
 const CONTEXT_KINDS = new Set(['action-cards', 'agent-instructions', 'compact-checkpoint', 'dsh-session-title-llm',
-  'model-selection', 'plan-mode', 'ptc-mode', 'repeat-tool-reminder', 'runtime-context', 'session-reference',
-  'skill-catalog', 'skill-invocation', 'system-prompt', 'time-context', 'tmux-context', 'tool-goal',
-  'tool-registry', 'user-approval', 'user-question-reply', 'working-directory'])
+  'hooks-claude-code', 'hooks-codex', 'model-selection', 'plan-mode', 'ptc-mode', 'repeat-tool-reminder', 'runtime-context',
+  'session-reference', 'skill-catalog', 'skill-invocation', 'system-prompt', 'time-context', 'tmux-context', 'tool-goal',
+  'tool-registry', 'user-approval', 'working-directory'])
 const TIMERS = new Map([['schedule', 'schedule'], ['extended-schedule', 'schedule'], ['goal', 'goal']])
+export const KNOWN_KINDS = [...CONTEXT_KINDS, ...TIMERS.keys(), 'user', 'retry', 'webhook', 'user-question-reply', 'tool-jobs', 'subagent-settled', 'agent-message']
 
 const name = value => typeof value === 'string' && value.length > 0 && value.length <= MAX_NAME
 const turnNumber = value => Number.isSafeInteger(value) && value >= 0
@@ -42,7 +44,7 @@ function writerOf({ principal, rpcId }) {
   return { from: 'local' }
 }
 
-/** Read one message source. `undefined` means context, which names nobody. */
+/** Read one message source: `undefined` for context, which names nobody, `null` for a kind that says nothing about whose work it is. */
 function authorOf(source) {
   const kind = source?.kind
   if (kind === 'user' || kind === 'retry') {
@@ -55,7 +57,9 @@ function authorOf(source) {
   }
   if (kind === 'webhook') return { from: 'webhook', source: name(source.source) ? source.source : null }
   if (CONTEXT_KINDS.has(kind)) return undefined
-  return { from: 'timer', source: TIMERS.get(kind) ?? 'other' }
+  // Somebody answered an agent's question. dsh does not record who.
+  if (kind === 'user-question-reply') return { from: 'reply' }
+  return TIMERS.has(kind) ? { from: 'timer', source: TIMERS.get(kind) } : null
 }
 
 const WRITERS = new Set(['person', 'telegram', 'stranger'])
@@ -84,7 +88,7 @@ function close(state) {
     for (const record of records) kept.set(record.turn, record)
     level = records.flatMap(record => record.started.map(item => item.turn))
   }
-  return { ...idle, session: state.session, owner: state.owner, work: state.work, arrived: state.arrived, kept: [...kept.values()] }
+  return { ...idle, session: state.session, owner: state.owner, work: state.work, arrived: state.arrived, fired: state.fired, kept: [...kept.values()] }
 }
 
 /** Remember which turn started this job or subagent; `null` when the log does not show it. The first record counts. */
@@ -116,10 +120,20 @@ function noteEnd(state, message, time) {
     work: by === 'job' ? state.work.filter(other => other !== item) : state.work }
 }
 
+/** Note how the messages that need it were queued. */
+function noteQueued(state, { data, time }) {
+  const ids = kind => (data?.inserted ?? []).filter(message => message?.source?.kind === kind && name(message.id)).map(({ id }) => id)
+  const ends = turnNumber(time) ? ids('subagent-settled').map(id => ({ id, time })) : []
+  const fired = data?.target === 'next-turn' ? ids('schedule') : []
+  if (ends.length + fired.length === 0) return state
+  // After a restart dsh can queue the same reminder again.
+  return { ...state, arrived: [...state.arrived, ...ends].slice(-MAX_WORK), fired: [...new Set([...state.fired, ...fired])].slice(-MAX_WORK) }
+}
+
 export const turnStateDefinition = {
   key: 'workspaceSessionMessengerTurn',
-  stateVersion: 4,
-  init: (header, inherited = 0) => ({ ...idle, session: { id: header?.id ?? null, inherited }, work: [], arrived: [], kept: [],
+  stateVersion: 5,
+  init: (header, inherited = 0) => ({ ...idle, session: { id: header?.id ?? null, inherited }, work: [], arrived: [], fired: [], kept: [],
     owner: { writer: null, local: false, webhook: null, via: null } }),
   apply(state, event) {
     const { type, data } = event
@@ -140,24 +154,24 @@ export const turnStateDefinition = {
       case 'subagent/catalog':
         if (event.seq < state.session.inherited) return state
         return startWork(state, 'subagent', data?.childId, data?.mode !== 'external' && state.calls.some(call => call.subagents))
-      case 'agent/inbox/spliced': {
-        const ends = (data?.inserted ?? []).filter(message => message?.source?.kind === 'subagent-settled' && name(message.id) && turnNumber(event.time))
-        return ends.length === 0 ? state : { ...state, arrived: [...state.arrived, ...ends.map(({ id }) => ({ id, time: event.time }))].slice(-MAX_WORK) }
-      }
+      case 'agent/inbox/spliced': return noteQueued(state, event)
       case 'user/message': break
       default: return state
     }
     // A message that replaces an earlier one is a rewrite of the history, not somebody writing.
     if (typeof event.surfaceOp === 'object') return state
     const source = data?.source
-    if (source?.kind === 'agent-message') {
-      if (!state.active || state.overflow) return state
-      if (state.relays.length >= MAX_RELAYS) return { ...state, overflow: true }
-      return { ...state, relays: [...state.relays, { id: data.id, ledgered: source.ledgered === true }] }
-    }
     if (source?.kind === 'tool-jobs' || source?.kind === 'subagent-settled') return state.active ? noteEnd(state, data, event.time) : state
+    // dsh's note that somebody changed a schedule has the same source as a schedule that fired. Only the latter is queued
+    // for a turn of its own. The note goes into the next step and starts nothing, so it is context.
+    if (source?.kind === 'schedule' && !state.fired.includes(data.id)) return state
     const author = authorOf(source)
     if (author === undefined) return state
+    if (author === null) {
+      if (!state.active || state.overflow) return state
+      if (state.relays.length >= MAX_RELAYS) return { ...state, overflow: true }
+      return { ...state, relays: [...state.relays, { id: data.id, ledgered: source?.kind === 'agent-message' && source.ledgered === true }] }
+    }
     const next = { ...state, owner: remember(state.owner, author) }
     if (!state.active) return next.owner === state.owner ? state : next
     const text = JSON.stringify(author)
@@ -190,11 +204,11 @@ export function hadOneTask(session, at) {
   for (const event of session.snapshotEvents(session.inheritedEventCount)) {
     if (event.time > at) continue
     const queued = event.type === 'agent/inbox/spliced' ? event.data.inserted
-      : event.type === 'user/message' && typeof event.surfaceOp !== 'object' && !seen.has(event.data.id) && !CONTEXT_KINDS.has(event.data.source?.kind) ? [event.data] : []
+      : event.type === 'user/message' && typeof event.surfaceOp !== 'object' && !seen.has(event.data.id) ? [event.data] : []
     for (const message of queued) {
       seen.add(message.id)
-      // The end of one of its own jobs is no new work.
-      if (message.source?.kind !== 'tool-jobs') tasks++
+      // Context and the end of one of its own jobs are no new work.
+      if (message.source?.kind !== 'tool-jobs' && !CONTEXT_KINDS.has(message.source?.kind)) tasks++
     }
   }
   return tasks === 1
@@ -214,7 +228,8 @@ export function turnStateSchema(z) {
       cause: z.object({ sessionId: text, turn: z.number().int().nonnegative() }).strict().nullable() }).strict(),
     z.object({ from: z.literal('local') }).strict(),
     z.object({ from: z.literal('webhook'), source: text.nullable() }).strict(),
-    z.object({ from: z.literal('timer'), source: z.enum(['schedule', 'goal', 'other']) }).strict()])
+    z.object({ from: z.literal('timer'), source: z.enum(['schedule', 'goal']) }).strict(),
+    z.object({ from: z.literal('reply') }).strict()])
   const turn = z.number().int().nonnegative().nullable()
   const by = z.enum(['job', 'subagent'])
   const facts = {
@@ -230,6 +245,7 @@ export function turnStateSchema(z) {
     calls: z.array(z.object({ id: text, subagents: z.boolean() }).strict()).max(MAX_WORK),
     work: z.array(z.object({ by, id: text, turn }).strict()).max(MAX_WORK),
     arrived: z.array(z.object({ id: text, time: z.number().int().nonnegative() }).strict()).max(MAX_WORK),
+    fired: z.array(text).max(MAX_WORK),
     kept: z.array(z.object(facts).strict()),
   }).strict()
 }

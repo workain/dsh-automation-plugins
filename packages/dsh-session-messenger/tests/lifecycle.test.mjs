@@ -292,7 +292,7 @@ for (const status of ['reserved', 'completed', 'unknown', 'rejected']) test(`sto
 
 for (const [name, setup] of [
   ['inactive', f => { f.turn.active = false }], ['missing state', f => f.readTurnState.mock.mockImplementation(() => undefined)],
-  ['overflow', f => { f.turn.overflow = true }], ['relay driven', f => Object.assign(f.turn, turnOf({ relays: ['relay-message'] }))],
+  ['overflow', f => { Object.assign(f.turn, turnOf({ person: false, overflow: true })) }], ['relay driven', f => Object.assign(f.turn, turnOf({ relays: ['relay-message'] }))],
 ]) test(`${name} turn rejects lifecycle actions`, async () => {
   const f = fixture(); setup(f)
   const message = { inactive: 'Session access: no-active-turn', 'missing state': 'Session access: no-active-turn',

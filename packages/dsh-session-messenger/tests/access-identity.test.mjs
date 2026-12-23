@@ -39,7 +39,7 @@ test('a message or a retry of an admin and of a member', async (t) => {
 test('turns that dsh records nobody for act for the session\'s owner', async (t) => {
   const h = await ready(t)
   const cases = [[{ kind: 'schedule' }, 'schedule'], [{ kind: 'extended-schedule', scheduleId: 's' }, 'schedule'], [{ kind: 'goal' }, 'goal'],
-    [{ kind: 'user' }, 'other'], [{ kind: 'never-heard-of' }, 'other']]
+    [{ kind: 'user' }, 'other'], [{ kind: 'user-question-reply', callId: 'c' }, 'other']]
   for (const [source] of cases) { h.turn(h.a, source); assert.deepEqual(await outcomes(h, h.a, h.b), NOBODY, source.kind) }
   h.turn(h.a, byPerson(admin)); h.turn(h.a, byPerson(member))
   for (const [source, name] of cases) {
@@ -48,8 +48,8 @@ test('turns that dsh records nobody for act for the session\'s owner', async (t)
     assert.deepEqual(actedFor(h), [`person ${MEMBER}`, name], 'the last one who wrote')
   }
   h.turn(h.a, { kind: 'runtime-context', form: 'snapshot', sections: [] })
-  assert.equal((await h.call(h.a, 'create')).status, 'completed')
-  assert.deepEqual(actedFor(h), [`person ${MEMBER}`, 'other'], 'context alone names nobody')
+  assert.deepEqual(await outcomes(h, h.a, h.b), READ_ONLY, 'context alone')
+  h.turn(h.a, { kind: 'never-heard-of' }); assert.deepEqual(await outcomes(h, h.a, h.b), READ_ONLY)
 })
 
 test('Telegram on a tenancy Host: nobody, and the session has no owner until a member writes', async (t) => {
@@ -128,14 +128,16 @@ test('several identities in one turn: every one must be allowed', async (t) => {
   assert.deepEqual(await outcomes(h, h.a, h.b), all('ok'))
 })
 
-test('the exact message regulation-request queues, with the marker, is a turn without a person', async (t) => {
+test('the exact message regulation-request queues, with the marker, is a turn without a person that may only list until it sends `cause`', async (t) => {
   const h = await ready(t)
   // packages/regulation-request/src/index.ts at 196aebb4, promptAsRequester, plus `via` (dsh-workain-plugins#29).
-  const queued = via => createUserMessage({ content: [{ type: 'text', text: 'request' }],
-    source: { kind: 'user', rpcId: 'request-id', principal: admin, ...(via === undefined ? {} : { via }) } })
+  const queued = (via, cause) => createUserMessage({ content: [{ type: 'text', text: 'request' }],
+    source: { kind: 'user', rpcId: 'request-id', principal: admin, via, ...(cause ? { cause } : {}) } })
+  h.turn(h.b, byPerson(admin)); const cause = { sessionId: h.b.id, turn: h.turns.get(h.b.id) }
   for (const via of ['agent', 'later-value', '', null, false]) {
     h.policy(LISTED)
-    h.turn(h.a, queued(via)); assert.deepEqual(await outcomes(h, h.a, h.b), all('ok'), String(via))
+    h.turn(h.a, queued(via)); assert.deepEqual(await outcomes(h, h.a, h.b), READ_ONLY, String(via))
+    h.turn(h.a, queued(via, cause)); assert.deepEqual(await outcomes(h, h.a, h.b), all('ok'), String(via))
     assert.deepEqual(actedFor(h), [`person ${ADMIN}`, 'session-message'])
     h.policy({ ...LISTED, noPerson: { rules: [{ source: 'session-message', answer: 'deny' }] } })
     assert.deepEqual(await outcomes(h, h.a, h.b), all('no-person-policy'))
@@ -279,14 +281,14 @@ test('more messages in one turn than are kept: refused, also when a person wrote
   assert.deepEqual(await outcomes(h, h.b, h.a), all('ok'))
 })
 
-test('a `via` message of a Telegram sender has their rights, and later schedules still act for the owner', async (t) => {
+test('a `via` message of a Telegram sender names them, and later schedules still act for the owner', async (t) => {
   const queued = id => ({ ...telegram(id), via: 'agent' })
   const h = await ready(t)
   h.turn(h.a, byPerson(member))
   h.turn(h.a, queued('66')); assert.deepEqual(await outcomes(h, h.a, h.b), NOBODY)
   h.turn(h.a, { kind: 'schedule' }); assert.deepEqual(await outcomes(h, h.a, h.b), all('ok'))
   const single = await ready(t, { tenancy: false, config: { ownerTelegramIds: ['55'] } })
-  for (const [id, expected] of [['55', all('ok')], ['66', NOBODY]]) {
+  for (const [id, expected] of [['55', READ_ONLY], ['66', NOBODY]]) {
     single.turn(single.a, { kind: 'user' })
     single.turn(single.a, queued(id)); assert.deepEqual(await outcomes(single, single.a, single.b), expected, id)
     single.turn(single.a, { kind: 'schedule' }); assert.deepEqual(await outcomes(single, single.a, single.b), all('ok'))
