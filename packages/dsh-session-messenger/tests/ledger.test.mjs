@@ -33,6 +33,19 @@ test('rows of 0.3.2 are read, new rows are added beside them, and 0.3.2 then ref
   await withDomains(first.root, spec => spec, async ([receipts]) => { assert.equal(receipts.table('receipts').size, 2) })
 })
 
+test('the way back from rows with `behind`: 0.3.2 and the code before that field refuse the ledger and leave it as it is', async (t) => {
+  const first = await startHost(t), a = first.session('a'); first.session('b'); first.request(MEMBER, 'member')
+  first.turn(a, byPerson(member))
+  assert.equal((await first.call(a, 'send', { sessionId: 'b', message: 'x' })).status, 'accepted'); assert.equal((await first.call(a, 'create')).status, 'completed')
+  const rows = host => ['receipts', 'operations'].map(name => [...host.table(name).entries()]), written = rows(first)
+  assert.deepEqual(written.flat().map(([, row]) => row.behind), [[], []])
+  await first.stop()
+  const before = spec => ({ ...spec, tables: Object.fromEntries(Object.entries(spec.tables).map(([name, { valueSchema }]) => [name, { valueSchema: valueSchema.omit({ behind: true }) }])) })
+  await assert.rejects(withDomains(first.root, old, async () => {}), { code: 'version-mismatch' })
+  await assert.rejects(withDomains(first.root, before, async () => {}), { code: 'invalid-record' })
+  assert.deepEqual(rows(await startHost(t, { home: first.root })), written, 'nothing is lost')
+})
+
 test('a row says for whom, from which source and in which root turn; a relayed one keeps those of its sender', async (t) => {
   const h = await startHost(t), a = h.session('a'), b = h.session('b')
   h.request(ADMIN, 'admin'); h.request(MEMBER, 'member')

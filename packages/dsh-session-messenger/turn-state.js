@@ -7,6 +7,10 @@ export const MAX_AUTHORS = 64
 /** How many turns back the turn behind a job, a subagent or a queued message is looked for (design 3.1). */
 export const MAX_STEPS = 20
 const MAX_WORK = 256
+/** How many waiting messages of one queue are followed. dsh has no limit of its own. */
+const MAX_QUEUE = 1000
+/** The longest queue after `counted`: MAX_WORK jobs, as many ends of subagents, and a count before, between and after them. */
+const MAX_COUNTED = 4 * MAX_WORK + 1
 const MAX_NAME = 256
 
 /**
@@ -79,6 +83,8 @@ export const origins = node => [...node.started, ...node.relays.flatMap(relay =>
 
 /** Keep the facts of a finished turn while a job or a subagent that it started can still report. */
 function close(state) {
+  // What a turn took and did not read, because something stopped it first.
+  if (state.taken.length > 0) state = remove({ ...state, taken: [] }, state.taken)
   const all = new Map(state.kept.map(record => [record.turn, record]))
   if (state.active) {
     const { turn, relays, authors, started, overflow, owner } = state
@@ -93,7 +99,7 @@ function close(state) {
     for (const record of records) kept.set(record.turn, record)
     level = records.flatMap(record => origins(record).map(item => item.turn))
   }
-  return { ...idle, session: state.session, owner: state.owner, work, arrived: state.arrived, fired: state.fired, kept: [...kept.values()] }
+  return { ...idle, session: state.session, owner: state.owner, work, queue: state.queue, taken: state.taken, removed: state.removed, untraced: state.untraced, fired: state.fired, kept: [...kept.values()] }
 }
 
 /** Remember which turn started this job or subagent; `null` when the log does not show it. The first record counts. */
@@ -118,23 +124,67 @@ function jobOf({ content }) {
   return typeof first?.text === 'string' ? /^background job ([A-Za-z0-9_-]{1,256})(?![A-Za-z0-9_-])/.exec(first.text)?.[1] : undefined
 }
 
+/** What the queue showed of a message that was not read yet. An id is in one of the lists at most. */
+const seen = (state, id) => [state.taken, state.removed, state.queue['next-turn'], state.queue['next-step']].flat().find(entry => entry.id === id)
+/** Forget a message once a turn has read it. */
+const forget = (state, id) => state.taken.some(entry => entry.id === id) ? { ...state, taken: state.taken.filter(entry => entry.id !== id) } : state
+/** The first `places` of a queue, and the rest. An entry with a `count` stands for that many messages. */
+function divide(queue, places) {
+  let index = 0
+  while (index < queue.length && places >= (queue[index].count ?? 1)) places -= queue[index++].count ?? 1
+  const rest = queue.slice(index)
+  if (places <= 0 || rest.length === 0) return [queue.slice(0, index), rest]
+  const [{ count, ...entry }, ...more] = rest
+  return [[...queue.slice(0, index), { ...entry, count: places }], [{ ...entry, count: count - places }, ...more]]
+}
+/**
+ * Keep only one notice of each job that this session still knows and the first MAX_WORK end notices of subagents, whose
+ * time of arrival counts. The others are counted, so the length has a bound.
+ */
+function counted(state, queue) {
+  const jobs = new Set(state.work.filter(item => item.by === 'job').map(({ id }) => id)), short = []
+  let ends = 0
+  for (const entry of queue) {
+    if (jobs.delete(entry.job)) short.push({ id: null, job: entry.job })
+    else if (entry.end && ends < MAX_WORK) { ends++; short.push(entry) }
+    else if (short.at(-1)?.count) short.push({ id: null, count: short.pop().count + (entry.count ?? 1) })
+    else short.push({ id: null, count: entry.count ?? 1 })
+  }
+  return short
+}
+/**
+ * Beyond a limit something is forgotten, and a rewritten message could then look like a new one. So from there on no
+ * message of a subagent is traced in this session any more. The notices of jobs and the ends of subagents are still
+ * followed. `limit` says which one it was: too many messages `waiting`, `removed` unread, or `taken` by one turn and not read.
+ */
+const untraced = (state, limit) => ({ ...state, untraced: state.untraced ?? limit, taken: state.taken.filter(entry => entry.end).slice(0, MAX_WORK), removed: [],
+  queue: { 'next-turn': counted(state, state.queue['next-turn']), 'next-step': counted(state, state.queue['next-step']) } })
+/** Remember messages that left the queue without being read. dsh's "steer" removes one and then adds it again. */
+function remove(state, entries) {
+  if (state.untraced) return state
+  const removed = [...state.removed, ...entries.filter(entry => entry.time !== undefined)]
+  return removed.length > MAX_WORK ? untraced(state, 'removed') : { ...state, removed }
+}
+
 /** When the message arrived in the queue, or when it was read if the log does not show that. */
-const arrival = (state, id, time) => state.arrived.find(item => item.id === id)?.time ?? (turnNumber(time) ? time : 0)
-const read = (state, id) => state.arrived.filter(item => item.id !== id)
+const arrival = (state, id, time) => seen(state, id)?.time ?? (turnNumber(time) ? time : 0)
 
 /**
- * The subagent that wrote this message to its parent, or `null`. dsh sets `senderSessionId` from the agent that sends
+ * The subagent that wrote this message to its parent, `null`, or `beyond` when a limit of the queue hides that. dsh sets `senderSessionId` from the agent that sends
  * (dsh, packages/subagent/subagent/src/continuation-messages.ts:53 at bd1cafb3, called from manager.ts:572). Extended
  * schedules writes the same source, so the first block counts too: dsh puts one of its own, with the
  * name from this session's record of the subagent, before the agent's text. After a change of these words in dsh the
  * message is one without a row, which may only list.
  */
 function originOf(state, { id, source, content }, time) {
-  // A person can rewrite a message in the queue. It keeps its id and its source, so it is no longer the subagent's word.
-  if (state.arrived.find(item => item.id === id)?.again) return null
   if (source.ledgered === true || Object.hasOwn(source, 'via') || !Array.isArray(content) || content.length < 2) return null
   const item = state.work.find(entry => entry.by === 'subagent' && entry.id === source.senderSessionId)
-  return item?.name && content[0]?.type === 'text' && content[0].text === `Agent ${item.name} sent a message: ` ? { by: 'subagent', turn: item.turn, child: item.id, at: arrival(state, id, time) } : null
+  if (!item?.name || content[0]?.type !== 'text' || content[0].text !== `Agent ${item.name} sent a message: `) return null
+  if (state.untraced) return 'beyond'
+  // A person can rewrite a message in the queue. It keeps its id and its source, but it is no longer the subagent's word.
+  // One that the queue did not show could be such a message too.
+  const entry = seen(state, id)
+  return entry && !entry.again ? { by: 'subagent', turn: item.turn, child: item.id, at: arrival(state, id, time) } : null
 }
 
 /** The end of a job or a subagent, which names nobody itself: note the turn that started it. */
@@ -151,20 +201,44 @@ function noteEnd(state, message, time) {
   const entry = { by, turn: item?.turn ?? null, child: by === 'subagent' ? id ?? null : null, at }
   if (state.started.some(other => JSON.stringify(other) === JSON.stringify(entry))) return next
   if (state.started.length >= MAX_AUTHORS) return { ...next, overflow: true }
-  return { ...next, started: [...state.started, entry], arrived: read(state, message.id) }
+  return { ...next, started: [...state.started, entry] }
 }
 
-/** Note how the messages that need it were queued. */
+/** Follow dsh's queue by the ids of its messages, so that it is known which one left it and which one was put in again. */
 function noteQueued(state, { data, time }) {
-  const ids = kind => (data?.inserted ?? []).filter(message => message?.source?.kind === kind && message.source.ledgered !== true && name(message.id)).map(({ id }) => id)
-  const timed = turnNumber(time) ? [...ids('subagent-settled'), ...ids('agent-message')].map(id => ({ id, time })) : []
-  const fired = data?.target === 'next-turn' ? ids('schedule') : []
+  const queue = state.queue[data?.target]
+  if (!queue) return state
+  const { target, start = 0, removedCount = 0, inserted = [], outcome } = data
+  const [before, after] = divide(queue, start), [out, rest] = divide(after, removedCount)
+  const entries = inserted.map((message) => {
+    const id = name(message?.id) ? message.id : null, kind = message?.source?.kind
+    if (kind === 'tool-jobs') return { id, job: jobOf(message) ?? null }
+    if (kind !== 'agent-message' && kind !== 'subagent-settled') return { id }
+    const known = seen(state, id)
+    // A message that arrives takes no other one's place and was not there before.
+    return { id, time: known?.time ?? (turnNumber(time) ? time : 0), ...(kind === 'subagent-settled' ? { end: true } : {}), ...(known || out.length > 0 ? { again: true } : {}) }
+  })
+  if (target === 'next-turn') {
+    const fired = inserted.filter(message => message?.source?.kind === 'schedule' && name(message.id)).map(({ id }) => id)
+    // After a restart dsh can queue the same reminder again.
+    if (fired.length > 0) state = { ...state, fired: [...new Set([...state.fired, ...fired])].slice(-MAX_WORK) }
+  }
+  // The agent can also collect the result of a job itself; dsh then takes the notice back out.
+  for (const { job } of out) if (job) state = mark(state, 'job', job, { waiting: false })
   // The notice of a job comes after the record of its end.
-  for (const message of data?.inserted ?? []) if (message?.source?.kind === 'tool-jobs') state = mark(state, 'job', jobOf(message), { waiting: true })
-  if (timed.length + fired.length === 0) return state
-  const again = new Set(ids('agent-message').filter(id => state.arrived.some(item => item.id === id)))
-  // After a restart dsh can queue the same reminder again.
-  return { ...state, arrived: [...state.arrived.map(item => again.has(item.id) ? { ...item, again: true } : item), ...timed.filter(item => !again.has(item.id))].slice(-MAX_WORK), fired: [...new Set([...state.fired, ...fired])].slice(-MAX_WORK) }
+  for (const { job } of entries) if (job) state = mark(state, 'job', job, { waiting: true })
+  const next = [...before, ...entries, ...rest], back = new Set(entries.map(({ id }) => id))
+  if (state.untraced || next.length > MAX_QUEUE) {
+    // The turn that takes an end notice reads it right after that.
+    const ends = outcome === undefined ? out.filter(entry => entry.end) : []
+    return untraced({ ...state, queue: { ...state.queue, [target]: next }, taken: [...state.taken, ...ends] }, 'waiting')
+  }
+  const gone = out.filter(entry => !back.has(entry.id))
+  state = { ...state, queue: { ...state.queue, [target]: next }, removed: state.removed.filter(entry => !back.has(entry.id)) }
+  // What a turn takes has no `outcome`. The turn reads it right after that.
+  if (outcome !== undefined) return remove(state, gone)
+  const taken = [...state.taken, ...gone.filter(entry => entry.time !== undefined)]
+  return taken.length > MAX_QUEUE ? untraced({ ...state, taken }, 'taken') : { ...state, taken }
 }
 
 function openCall(state, seq, id, root, tool) {
@@ -188,8 +262,8 @@ function closeCall(state, test, isError, meta) {
 
 export const turnStateDefinition = {
   key: 'workspaceSessionMessengerTurn',
-  stateVersion: 5,
-  init: (header, inherited = 0) => ({ ...idle, session: { id: header?.id ?? null, inherited }, work: [], arrived: [], fired: [], kept: [],
+  stateVersion: 6,
+  init: (header, inherited = 0) => ({ ...idle, session: { id: header?.id ?? null, inherited }, work: [], queue: { 'next-turn': [], 'next-step': [] }, taken: [], removed: [], untraced: null, fired: [], kept: [],
     owner: { writer: null, local: false, webhook: null, via: null } }),
   apply(state, event) {
     const { type, data } = event
@@ -217,32 +291,38 @@ export const turnStateDefinition = {
         // The result of the call that started it adds the turn.
         return startWork(state, 'subagent', data?.childId, null, { name: data?.mode !== 'external' && name(data?.name) ? data.name : null, seq: event.seq })
       case 'agent/inbox/spliced': return noteQueued(state, event)
-      case 'user/message': break
+      case 'user/message': return forget(readMessage(state, event), data?.id)
       default: return state
     }
-    // A message that replaces an earlier one is a rewrite of the history, not somebody writing.
-    if (typeof event.surfaceOp === 'object') return state
-    const source = data?.source
-    if (source?.kind === 'tool-jobs' || source?.kind === 'subagent-settled') return state.active ? noteEnd(state, data, event.time) : state
-    // dsh's note that somebody changed a schedule has the same source as a schedule that fired. Only the latter is queued
-    // for a turn of its own. The note goes into the next step and starts nothing, so it is context.
-    if (source?.kind === 'schedule' && !state.fired.includes(data.id)) return state
-    const author = authorOf(source)
-    if (author === undefined) return state
-    if (author === null) {
-      if (!state.active || state.overflow) return state
-      if (state.relays.length >= MAX_RELAYS) return { ...state, overflow: true }
-      const known = source?.kind === 'agent-message'
-      const relay = { id: data.id, ledgered: known && source.ledgered === true, known, origin: known ? originOf(state, data, event.time) : null }
-      return { ...state, relays: [...state.relays, relay], arrived: read(state, data.id) }
-    }
-    const next = { ...state, owner: remember(state.owner, author) }
-    if (!state.active) return next.owner === state.owner ? state : next
-    const text = JSON.stringify(author)
-    if (state.authors.some(other => JSON.stringify(other) === text)) return next.owner === state.owner ? state : next
-    if (state.authors.length >= MAX_AUTHORS) return { ...next, overflow: true }
-    return { ...next, authors: [...state.authors, author] }
   },
+}
+
+/** A message that entered the history: who is behind it. */
+function readMessage(state, event) {
+  const { data } = event
+  // A message that replaces an earlier one is a rewrite of the history, not somebody writing.
+  if (typeof event.surfaceOp === 'object') return state
+  const source = data?.source
+  if (source?.kind === 'tool-jobs' || source?.kind === 'subagent-settled') return state.active ? noteEnd(state, data, event.time) : state
+  // dsh's note that somebody changed a schedule has the same source as a schedule that fired. Only the latter is queued
+  // for a turn of its own. The note goes into the next step and starts nothing, so it is context.
+  if (source?.kind === 'schedule' && !state.fired.includes(data.id)) return state
+  const author = authorOf(source)
+  if (author === undefined) return state
+  if (author === null) {
+    if (!state.active || state.overflow) return state
+    if (state.relays.length >= MAX_RELAYS) return { ...state, overflow: true }
+    const known = source?.kind === 'agent-message'
+    const origin = known ? originOf(state, data, event.time) : null, beyond = origin === 'beyond'
+    const relay = { id: data.id, ledgered: known && source.ledgered === true, known, origin: beyond ? null : origin, ...(beyond ? { beyond } : {}) }
+    return { ...state, relays: [...state.relays, relay] }
+  }
+  const next = { ...state, owner: remember(state.owner, author) }
+  if (!state.active) return next.owner === state.owner ? state : next
+  const text = JSON.stringify(author)
+  if (state.authors.some(other => JSON.stringify(other) === text)) return next.owner === state.owner ? state : next
+  if (state.authors.length >= MAX_AUTHORS) return { ...next, overflow: true }
+  return { ...next, authors: [...state.authors, author] }
 }
 
 /**
@@ -300,17 +380,19 @@ export function turnStateSchema(z) {
   const origin = z.object({ by, turn, child: text.nullable(), at: z.number().int().nonnegative().nullable() }).strict()
   const facts = {
     turn, overflow: z.boolean(),
-    relays: z.array(z.object({ id: text, ledgered: z.boolean(), known: z.boolean(), origin: origin.nullable() }).strict()).max(MAX_RELAYS),
+    relays: z.array(z.object({ id: text, ledgered: z.boolean(), known: z.boolean(), origin: origin.nullable(), beyond: z.literal(true).optional() }).strict()).max(MAX_RELAYS),
     authors: z.array(author).max(MAX_AUTHORS),
     started: z.array(origin).max(MAX_AUTHORS),
     owner: z.object({ writer: z.union(writer).nullable(), local: z.boolean(), webhook: text.nullable(), via: person.nullable() }).strict(),
   }
+  const entry = z.object({ id: text.nullable(), time: seq.optional(), again: z.literal(true).optional(), job: text.nullable().optional(), end: z.literal(true).optional(), count: seq.optional() }).strict()
   return z.object({
     ...facts, active: z.boolean(),
     session: z.object({ id: text.nullable(), inherited: z.number().int().nonnegative() }).strict(),
     calls: z.array(z.object({ id: text, root: text, seq, subagents: z.boolean() }).strict()).max(MAX_WORK),
     work: z.array(z.object({ by, id: text, turn, name: text.nullable().optional(), seq: seq.optional(), done: z.boolean().optional(), waiting: z.boolean().optional() }).strict()).max(2 * MAX_WORK),
-    arrived: z.array(z.object({ id: text, time: z.number().int().nonnegative(), again: z.literal(true).optional() }).strict()).max(MAX_WORK),
+    queue: z.object({ 'next-turn': z.array(entry).max(MAX_COUNTED), 'next-step': z.array(entry).max(MAX_COUNTED) }).strict(),
+    taken: z.array(entry).max(MAX_QUEUE), removed: z.array(entry).max(MAX_WORK), untraced: z.enum(['waiting', 'removed', 'taken']).nullable(),
     fired: z.array(text).max(MAX_WORK),
     kept: z.array(z.object(facts).strict()),
   }).strict()

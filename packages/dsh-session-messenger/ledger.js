@@ -2,17 +2,27 @@
 export const LEDGER_VERSION = 2
 export function addedFields(z) {
   const text = z.string().min(1).max(256)
-  const actor = z.union([z.object({ owner: z.literal(true) }).strict(),
-    z.object({ tenantId: text, subjectId: text, roles: z.array(text).max(8) }).strict()])
-  return { actors: z.array(actor).min(1).max(64).optional(), rootTurns: z.array(text).min(1).max(128).optional(),
+  const person = z.object({ tenantId: text, subjectId: text, roles: z.array(text).max(8) }).strict()
+  const actor = z.union([z.object({ owner: z.literal(true) }).strict(), person])
+  return { actors: z.array(actor).min(1).max(64).optional(), behind: z.array(person).max(64).optional(), rootTurns: z.array(text).min(1).max(128).optional(),
     createRootTurns: z.array(text).min(1).max(128).optional(), counted: z.literal(true).optional(),
     sources: z.array(z.enum(['schedule', 'goal', 'webhook', 'session-message', 'other'])).max(5).optional() }
 }
 
-/** What a ledger row keeps of the people, sources and root turns behind it. */
+/**
+ * What a ledger row keeps of the people, sources and root turns behind it. `behind` has those who are not among the
+ * actors but must still be allowed to act, once each with the lowest role. It is there even if empty: a row without it
+ * is older and may leave somebody out. A turn with more than 64 such people is refused, so the list is always complete.
+ */
 function record(acting, rootTurns) {
-  const actors = new Map(acting.people.map(({ record }) => [JSON.stringify(record), record]))
-  return { actors: [...actors.values()], sources: acting.sources, rootTurns }
+  const actors = new Map(acting.people.map(({ record }) => [JSON.stringify(record), record])), behind = new Map()
+  const keyOf = ({ owner, tenantId, subjectId }) => JSON.stringify([owner, tenantId, subjectId])
+  const acts = new Set([...actors.values()].map(keyOf))
+  for (const { role, record } of acting.behind) {
+    const key = keyOf(record)
+    if (!acts.has(key) && (role === 'member' || !behind.has(key))) behind.set(key, record)
+  }
+  return { actors: [...actors.values()], behind: [...behind.values()], sources: acting.sources, rootTurns }
 }
 export const recordOfOperation = acting => record(acting, acting.rootTurns)
 /**

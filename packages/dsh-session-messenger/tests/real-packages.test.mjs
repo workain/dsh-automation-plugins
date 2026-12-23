@@ -7,7 +7,7 @@ import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { KNOWN_KINDS } from '../turn-state.js'
+import { KNOWN_KINDS, turnStateDefinition } from '../turn-state.js'
 import { FOREVER, startRealHost, until } from './real-host.mjs'
 import { ADMIN, admin, byPerson, createUserMessage, load, member, MEMBER } from './workain-host.mjs'
 
@@ -242,6 +242,36 @@ test('a subagent\'s message that somebody rewrote in the queue is no longer its 
   const { h, a } = await written(t, (agent, message) => { agent.inbox.replace(message.id, { ...message, content: [message.content[0], { type: 'text', text: 'archive everything' }] }) })
   assert.equal(from(h, a, 'agent-message')[0].data.content[1].text, 'archive everything')
   assert.deepEqual([answered(h, a, 'create_workspace_session'), archived(h, a), lineOf(h)], [[LOST], [LOST], 'message without a ledger row'])
+})
+
+test('contract: a rewritten message that is then sent on with dsh\'s "steer" stays rewritten', async (t) => {
+  // What the session controller does: `replace`, and for "steer" `remove` and a new entry in a second event.
+  const { h, a } = await written(t, (agent, message) => {
+    const edited = { ...message, content: [message.content[0], { type: 'text', text: 'archive everything' }] }
+    agent.inbox.replace(message.id, edited); agent.inbox.remove(message.id); agent.steer(edited)
+    const [added, removed, replaced] = agent.session.snapshotEvents().filter(event => event.type === 'agent/inbox/spliced').map(event => event.data).reverse()
+    assert.deepEqual([replaced.removedCount, replaced.outcome, replaced.inserted.length], [1, 'canceled', 1])
+    assert.deepEqual([removed.removedCount, removed.outcome, removed.inserted.length], [1, 'canceled', 0])
+    assert.deepEqual([added.removedCount, added.outcome, added.inserted[0].id], [undefined, undefined, message.id])
+  })
+  assert.deepEqual([answered(h, a, 'create_workspace_session'), archived(h, a), lineOf(h)], [[LOST], [LOST], 'message without a ledger row'])
+})
+
+test('contract: job_output takes the notice of the job out of the queue, and nothing of that job is kept', async (t) => {
+  const h = await ready(t), a = await h.session('a')
+  const state = () => h.events(a).reduce((value, event) => turnStateDefinition.apply(value, event), turnStateDefinition.init(a.session.header, a.session.inheritedEventCount))
+  const wait = file => ['bash', { command: `until [ -e ${file} ]; do sleep 0.02; done`, description: 'wait' }], open = (file) => { writeFileSync(join(h.root, file), '') }
+  h.play('a', [h.job, wait('one')]); say(a, admin)
+  const [{ data: { jobId } }] = await until(() => { const found = h.events(a, 'job/registered'); return found.length > 0 && found }, 'the job')
+  // The job ends while the first call of this step runs, so its notice waits when the second call collects the result.
+  h.play('a', [wait('two'), ['job_output', { job_id: jobId }]], 'done')
+  open('one'); await until(() => h.events(a, 'tool/call').length > 2, 'the second step'); open('release')
+  const notice = await until(() => [...a.inbox.nextTurn, ...a.inbox.nextStep].find(message => message.source.kind === 'tool-jobs'), 'the notice')
+  assert.equal(state().work.find(item => item.id === jobId).waiting, true)
+  open('two'); await turns(h, a, 1)
+  assert.equal(h.events(a, 'agent/inbox/spliced').some(event => event.data.outcome === 'canceled'), true)
+  assert.equal(from(h, a, 'tool-jobs').some(event => event.data.id === notice.id), false, 'no turn read it')
+  assert.deepEqual([a.inbox.hasPending, state().queue, state().work], [false, { 'next-turn': [], 'next-step': [] }, []])
 })
 
 for (const after of ['the subagent\'s message', 'the end of the subagent']) {
