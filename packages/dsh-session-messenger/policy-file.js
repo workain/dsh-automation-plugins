@@ -28,6 +28,8 @@ const applied = z.object({ default: answer, rules: z.array(rule.extend({ strict:
 // harness-control enforces the ceilings. These bounds only catch nonsense, so a raised ceiling does not break the file.
 const limits = z.object({ createsPerRootTurn: z.number().int().min(1).max(1000).default(10),
   messagesPerRootTurn: z.number().int().min(1).max(10000).default(200),
+  depth: z.number().int().min(1).max(1000).default(3),
+  liveChildren: z.number().int().min(1).max(1000).default(8),
   createsPerMinute: z.number().int().min(1).max(1000).default(4),
   receiptDays: z.number().int().min(1).max(3650).default(30) })
 const shared = { limits: limits.prefault({}) }

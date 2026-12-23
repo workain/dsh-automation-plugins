@@ -1,5 +1,5 @@
-/** What version 2 of both ledgers adds. Everything is optional, because rows of version 1 stay readable. */
-export const LEDGER_VERSION = 2
+/** What version 2 of both ledgers adds. Everything is optional, because rows of version 1 stay readable. Version 3 adds `origin` (children.js). */
+export const LEDGER_VERSION = 3
 export function addedFields(z) {
   const text = z.string().min(1).max(256)
   const person = z.object({ tenantId: text, subjectId: text, roles: z.array(text).max(8) }).strict()
@@ -62,6 +62,16 @@ export function createLimitReached(table, acting) {
     for (const root of row.rootTurns ?? []) if (counts.has(root)) counts.set(root, counts.get(root) + 1)
   }
   return Math.max(...counts.values()) >= acting.policy.limits.createsPerRootTurn
+}
+
+/** Whether the session of a creation row is still in its workspace and not archived. */
+export const inUse = (registry, row) => !registry.archivedSessionIds.includes(row.sessionId) && registry.get(row.workspaceId)?.sessionIds.includes(row.sessionId) === true
+
+/** Whether this session has as many live children as it may have. Without a person, a create without `child` counts too. */
+export function childLimitReached(table, registry, sender, limit) {
+  const live = [...table.entries()].filter(([, row]) => row.kind === 'create' && row.sender === sender && row.origin?.counted
+    && row.status !== 'rejected' && (row.status === 'reserved' || inUse(registry, row)))
+  return live.length >= limit
 }
 
 const SETTLED = new Set(['accepted', 'completed', 'rejected'])

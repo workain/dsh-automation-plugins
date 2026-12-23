@@ -31,7 +31,7 @@ function argumentsOf(args, sending) {
 }
 
 /** Live runtime dependencies are injected so tests use the exact service without a second implementation. */
-export function createMessagingService(ctx, { table, createUserMessage, freezeMessage, access, now = Date.now }) {
+export function createMessagingService(ctx, { table, createUserMessage, freezeMessage, access, unfinished = () => false, now = Date.now }) {
   if (typeof access?.require !== 'function') fail('access-check-required')
   const prune = createPruning(table)
   let closed = false, poisoned = false, waiting = 0
@@ -172,6 +172,7 @@ export function createMessagingService(ctx, { table, createUserMessage, freezeMe
     // This check decides; the one above is only an early answer. Nothing may be awaited between here and the reservation.
     const reserving = access.require(sender, 'send', subject, false)
     requireRoom(reserving)
+    if (unfinished(target.session)) fail('child-unfinished: the creation of this session did not finish, so it may have wider permissions than its creator. Do not retry; a person can write in it.')
     const row = { signature, sender: sender.id, target: target.id, workspaceId: workspace.id,
       incarnation: workspace.createdAt, messageId: message.id, status: 'reserved', createdAt: time, depth,
       ...(a.replyTo ? { replyTo: a.replyTo } : {}), ...recordOfMessage(reserving) }

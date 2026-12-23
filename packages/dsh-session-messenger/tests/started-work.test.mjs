@@ -17,7 +17,7 @@ const queued = (principal, cause) => ({ ...byPerson(principal), via: 'agent', ..
 /** `a` is the admin's session, `b` the member's. Nobody has written in `c`. */
 async function ready(t, options) {
   if (options?.home === undefined) ahead = 0
-  const h = await startHost(t, { now, ...options })
+  const h = await startHost(t, { now, maxDepth: 3, ...options })
   for (const id of ['a', 'b', 'c', 'old']) h[id] = h.session(id)
   if (options?.tenancy === false) return h
   h.request(ADMIN, 'admin'); h.request(MEMBER, 'member')
@@ -766,7 +766,7 @@ test('a result counts for a subagent that was recorded while that call was open,
 for (const [name, reason, change] of [['stopped', 'person-stopped', { stoppedPeople: [MEMBER] }], ['removed', 'person-not-a-member', { members: { [ADMIN]: 'admin' } }], ['absent', 'person-absent', {}]]) {
   test(`somebody behind the starting turn is ${name}: every tool is refused, listing too`, async (t) => {
     const old = system() - 9 * 24 * 60 * 60 * 1000
-    const h = await startHost(t, { now, files: name === 'absent' ? { 'last-seen.json': { v: 1, ws: '3', since: old, seen: { [MEMBER]: old } } } : {} })
+    const h = await startHost(t, { now, maxDepth: 3, files: name === 'absent' ? { 'last-seen.json': { v: 1, ws: '3', since: old, seen: { [MEMBER]: old } } } : {} })
     for (const id of ['a', 'b', 'c', 'old']) h[id] = h.session(id)
     h.request(ADMIN, 'admin'); if (name !== 'absent') h.request(MEMBER, 'member')
     const cases = {
@@ -903,7 +903,7 @@ for (const [name, reason, change] of [['stopped', 'person-stopped', { stoppedPeo
   for (const [what, run] of Object.entries(LATER)) test(`somebody behind a stored row is ${name}, seen after ${what}`, async (t) => {
     const old = system() - 9 * 24 * 60 * 60 * 1000
     ahead = 0
-    const h = await startHost(t, { now, files: name === 'absent' ? { 'last-seen.json': { v: 1, ws: '3', since: old, seen: { [OTHER]: old } } } : {} })
+    const h = await startHost(t, { now, maxDepth: 3, files: name === 'absent' ? { 'last-seen.json': { v: 1, ws: '3', since: old, seen: { [OTHER]: old } } } : {} })
     for (const id of ['a', 'b', 'c', 'd', 'old']) h[id] = h.session(id)
     h.request(ADMIN, 'admin'); if (name !== 'absent') h.request(OTHER, 'admin')
     h.policy({ ...BOTH, absentDays: 10 })

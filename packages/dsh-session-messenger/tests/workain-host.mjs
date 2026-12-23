@@ -67,9 +67,10 @@ export const byPerson = principal => ({ kind: 'user', rpcId: 'request-1', princi
  * @param options.files files for `DSH_HOME/.workain`, written before anything starts.
  * @param options.stack mounts the real agent loop, tools and storage instead of the stand-ins (real-host.mjs).
  * @param options.now the messenger's own clock, so that a test can move it without making the other plugins' data stale.
+ * @param options.maxDepth lets sessions that agents created create their own, which the plugin does not allow yet.
  * @param options.home an existing home: the same Host after a restart.
  */
-export async function startHost(t, { tenancy = true, settle = true, entries, config, home, more, stack, now, files = {} } = {}) {
+export async function startHost(t, { tenancy = true, settle = true, maxDepth, entries, config, home, more, stack, now, files = {} } = {}) {
   const root = home ?? mkdtempSync(join(tmpdir(), 'messenger-host-'))
   const dir = join(root, '.workain')
   mkdirSync(dir, { recursive: true })
@@ -150,7 +151,7 @@ export async function startHost(t, { tenancy = true, settle = true, entries, con
   // The messenger takes its clock while it starts.
   if (now) Date.now = now
   let plugin
-  try { plugin = await ctx.plugin(messenger, config ?? {}) } finally { Date.now = systemClock }
+  try { plugin = await ctx.plugin(maxDepth === undefined ? messenger : { ...messenger, apply: (ctx, config) => messenger.apply(ctx, config, { maxDepth }) }, config ?? {}) } finally { Date.now = systemClock }
   let stopped = false
   const stop = async () => {
     if (stopped) return

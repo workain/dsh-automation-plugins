@@ -31,8 +31,9 @@ const OPERATION = { list: 'read', send: 'send', create: 'create', archive: 'arch
  * @param readTurnState reads the turn state of a session.
  * @param receivedBy reads the ledger rows of the messages a session received, by message id.
  * @param originOf reads the ledger row of the call that created a session.
+ * @param recorded whether a session has an origin record of its own (children.js).
  */
-export function createAccess(ctx, { hostType, policies, readTurnState, receivedBy, originOf, now = Date.now }) {
+export function createAccess(ctx, { hostType, policies, readTurnState, receivedBy, originOf, recorded = () => false, now = Date.now }) {
   /** One decision. An empty list of resources would be allowed by `decide()`, so it is refused here. */
   function decide(principal, { action, resources, args }) {
     if (resources.length === 0) throw new Refusal('resource-invalid')
@@ -83,7 +84,7 @@ export function createAccess(ctx, { hostType, policies, readTurnState, receivedB
           const found = await look(causeKey(cause), cause.sessionId, signal, (session) => {
             // A subagent's turn does not say for whom it works.
             const at = session.header.origin === 'subagent' ? undefined : turnAt(session, cause.turn)
-            return { value: at?.state ?? null, final: at?.ended === true }
+            return { value: at ? { ...at.state, recorded: recorded(session) } : null, final: at?.ended === true }
           })
           if (found) go(cause.sessionId, found, found)
         }
@@ -107,7 +108,7 @@ export function createAccess(ctx, { hostType, policies, readTurnState, receivedB
     // Through ctx.get each time: a kept reference would go on answering after the plugin was reloaded.
     const identity = ctx.get('workainIdentity')
     const state = readTurnState(agent.session)
-    const turn = actorsOf(state, { sessionId: agent.id, host, policy, identity, now: now(),
+    const turn = actorsOf(state && { ...state, recorded: recorded(agent.session) }, { sessionId: agent.id, host, policy, identity, now: now(),
       rowsOf: receivedBy, originOf, causeOf: cause => lookups.get(causeKey(cause))?.value,
       oneTask: (child, at) => lookups.has(childKey(child, at)) ? lookups.get(childKey(child, at)).value ?? null : undefined })
     const vetted = actor => about(actor, () => vet(actor, { policy, identity, now: now() }))

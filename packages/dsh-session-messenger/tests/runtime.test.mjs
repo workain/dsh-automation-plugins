@@ -50,17 +50,24 @@ test('real DSH domain contract and JSON backend accept the production spec', asy
 })
 
 test('production apply registers four tools and prompt, and disposes both real domains', async () => {
-  const f = await fixture(), registered = new Map(), cleanups = [], sections = new Map()
+  const f = await fixture(), registered = new Map(), cleanups = [], sections = new Map(), units = [], events = []
   const ctx = {
     root: { get: () => undefined }, get: () => undefined, inject() {}, logger: { info() {}, warn() {} },
     profileContext: { home: f.root }, storageDomain: f.facility,
     sessionProjections: { async register(definition) {
+      units.push(definition.key)
+      if (definition.key === 'workainSession/origin') {
+        // The session list and dsh-better-workspace read this key and this view.
+        assert.equal(definition.stateVersion, 1)
+        assert.equal(definition.wire.viewSchema.parse(definition.wire.view(definition.stateSchema.parse(definition.init({}, 0)))), null)
+        return { stateOf() { throw Error('not exercised') }, async dispose() { units.splice(units.indexOf(definition.key), 1) } }
+      }
       assert.equal(definition.key, 'workspaceSessionMessengerTurn')
       // When the state below changes, this must go up. Otherwise dsh goes on with the state that an older version stored.
       assert.equal(definition.stateVersion, 6)
       assert.deepEqual(definition.stateSchema.parse(definition.init()), { active: false, turn: null, relays: [], authors: [], started: [], calls: [], overflow: false,
         session: { id: null, inherited: 0 }, work: [], queue: { 'next-turn': [], 'next-step': [] }, taken: [], removed: [], untraced: null, fired: [], kept: [], owner: { writer: null, local: false, webhook: null, via: null } })
-      return { stateOf() { throw Error('not exercised') }, async dispose() {} }
+      return { stateOf() { throw Error('not exercised') }, async dispose() { units.splice(units.indexOf(definition.key), 1) } }
     } },
     tools: { register(definition) {
       assert.ok(definition.parameters.type === 'object' && definition.parameters.additionalProperties === false)
@@ -71,11 +78,13 @@ test('production apply registers four tools and prompt, and disposes both real d
       getSectionOrder: name => { assert.equal(name, 'TOOL_SESSION_QUERY'); return 2300 },
       section(definition) { sections.set(definition.name, definition); return () => sections.delete(definition.name) },
     },
-    on(event, listener) { assert.equal(event, 'workspace/session-activity'); assert.equal(typeof listener, 'function'); return () => {} },
+    on(event, listener) { events.push(event); assert.equal(typeof listener, 'function'); return () => {} },
     effect(fn) { cleanups.push(fn()) },
   }
   try {
     await plugin.apply(ctx)
+    assert.deepEqual(units, ['workspaceSessionMessengerTurn', 'workainSession/origin'])
+    assert.deepEqual(events, ['agent/created', 'workspace/session-activity'])
     assert.deepEqual([...registered.keys()].sort(), ['archive_workspace_session', 'create_workspace_session', 'list_workspace_sessions', 'send_session_message'])
     assert.ok(sections.has('tool:workspace-session-messenger'))
     const sender = registered.get('send_session_message')
@@ -83,7 +92,7 @@ test('production apply registers four tools and prompt, and disposes both real d
     assert.deepEqual(sender.parameters.properties.replyTo.type, ['string', 'null'])
     assert.ok(sender.finalizeContent({}, { isError: true, error: { info: { code: 'ABORTED' } } })[0].text.includes('unknown'))
     for (const dispose of cleanups.splice(0).reverse()) await dispose()
-    assert.equal(registered.size, 0); assert.equal(sections.size, 0)
+    assert.equal(registered.size, 0); assert.equal(sections.size, 0); assert.deepEqual(units, [])
     assert.equal(f.facility.get(plugin.domainSpec.name), undefined)
     assert.equal(f.facility.get(plugin.lifecycleDomainSpec.name), undefined)
   } finally { for (const dispose of cleanups.reverse()) await dispose(); await f.close() }

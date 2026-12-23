@@ -1,7 +1,7 @@
 import test, { mock } from 'node:test'
 import assert from 'node:assert/strict'
 import { createLifecycleService } from '../lifecycle.js'
-import { ownerAccess, turnOf } from './owner-access.mjs'
+import { ownerAccess, recordsOnly, turnOf } from './owner-access.mjs'
 
 function deferred() {
   let resolve
@@ -53,6 +53,8 @@ function fixture() {
     }),
   }
   const ctx = {
+    // No agent presets here: child-session.test.mjs has them, with the real permissions and records.
+    get: name => name === 'sessionTitle' ? {} : undefined,
     agents: { get: mock.fn(id => agents.get(id)) }, workspaceRegistry: registry,
     remoteAccess: { allows: mock.fn(({ id }) => !denied.has(id)) },
     sessionQuery: {
@@ -80,7 +82,7 @@ function fixture() {
   }
   const mint = mock.fn(() => hooks.mint ? hooks.mint() : `minted-${++minted}`)
   const readTurnState = mock.fn(() => turn)
-  const makeService = () => createLifecycleService(ctx, { table, access: ownerAccess(session => readTurnState(session)), normalizeTitle:text=>text.trim().replace(/\s+/gu,' '), now: () => clock, mint })
+  const makeService = () => createLifecycleService(ctx, { table, access: ownerAccess(session => readTurnState(session)), children: recordsOnly(), normalizeTitle:text=>text.trim().replace(/\s+/gu,' '), now: () => clock, mint })
   service = makeService()
   const exec = (agent = sender, signal = new AbortController().signal) => ({ agent, signal })
   const run = (kind = 'create', args = {}, execution = exec(), svc = service) => svc.execute(kind,

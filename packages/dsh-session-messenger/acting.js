@@ -99,6 +99,8 @@ export function actorsOf(state, { sessionId, host, policy, identity, now, rowsOf
       if (writer) return capped(written(writer))
       const creator = originOf(id)
       if (creator?.actors) { checkRow(creator); return capped(creator.actors) }
+      // An agent created this session and nobody knows any more for whom. No later message without a person changes that.
+      if (log.recorded) nobody()
       if (webhook !== null) return capped(behindWebhook(webhook))
       return via ? capped([via]) : nobody()
     }
