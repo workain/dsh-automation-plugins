@@ -1,6 +1,6 @@
 import { actorsOf, listOnly, Refusal, vet } from './acting.js'
 import { noPersonPolicy } from './policy-file.js'
-import { causes, hadOneTask, MAX_STEPS, origins, turnAt } from './turn-state.js'
+import { causes, hadOneTask, MAX_SETTING_TURNS, MAX_STEPS, origins, turnAt } from './turn-state.js'
 
 const session = id => ({ kind: 'session', id })
 /**
@@ -22,6 +22,9 @@ const LOOKUPS = 1000
 /** Which limit of the queue a session has passed (turn-state.js). */
 const LIMITS = { waiting: 'more than 1000 messages waited in one queue', removed: 'more than 256 messages and end notices of subagents left the queue unread',
   taken: 'one turn took more than 1000 messages and end notices of subagents without reading them' }
+/** What helps if a person writes into a turn that also works for somebody who may not act any more. */
+const NEW_TURN = 'This turn also works for somebody who may not act any more. Once it has ended, a new message from a person starts a turn without them.'
+const GONE = new Set(['person-stopped', 'person-not-a-member', 'person-absent', 'person-without-role', 'no-identity'])
 const OPERATION = { list: 'read', send: 'send', create: 'create', archive: 'archive' }
 
 /**
@@ -45,12 +48,19 @@ export function createAccess(ctx, { hostType, policies, readTurnState, receivedB
   const lookups = new Map()
   // The sessions whose passed limit is in the log already.
   const passed = new Set()
+  // The agents whose active turn has more turns behind its timers than `prepare` reads.
+  const cut = new WeakSet()
   const causeKey = ({ sessionId, turn }) => `turn ${sessionId}#${turn}`
   const childKey = (id, at) => `child ${id}@${at}`
 
   async function look(key, sessionId, signal, read) {
-    if (lookups.get(key)?.final) return lookups.get(key).value
-    let found = { value: null, final: false }
+    let found = lookups.get(key)
+    if (found?.final) {
+      // Kept as the newest, so that the next lookup of the same check does not push it out.
+      lookups.delete(key); lookups.set(key, found)
+      return found.value
+    }
+    found = { value: null, final: false }
     try { found = await ctx.sessionQuery.inspectSession(sessionId, read, signal) } catch { signal?.throwIfAborted() }
     lookups.delete(key)
     if (lookups.size >= LOOKUPS) lookups.delete(lookups.keys().next().value)
@@ -70,7 +80,10 @@ export function createAccess(ctx, { hostType, policies, readTurnState, receivedB
       ctx.logger.warn(`workspace-session-messenger: session ${agent.id} passed a queue limit, ${LIMITS[state.untraced]}: messages of its subagents are not traced any more`)
     }
     if (!state?.active) return
-    const seen = new Set()
+    const seen = new Set(), asked = new Set()
+    // There the people behind a timer are not checked, so nobody can be missing either.
+    const single = hostType() === 'single-owner'
+    let tooMany = false
     let level = [{ id: agent.id, log: state, node: state }]
     for (let step = 0; step < MAX_STEPS && level.length > 0; step++) {
       const next = []
@@ -79,8 +92,13 @@ export function createAccess(ctx, { hostType, policies, readTurnState, receivedB
         if (!seen.has(key)) { seen.add(key); next.push({ id, log, node }) }
       }
       for (const { id, log, node } of level) {
-        for (const cause of node.authors.flatMap(causes)) {
-          const found = await look(causeKey(cause), cause.sessionId, signal, (session) => {
+        for (const author of node.authors) for (const cause of single && author.setBy !== undefined ? [] : causes(author)) {
+          const asking = causeKey(cause)
+          if (asked.has(asking)) continue
+          // Only who set a timer can lead to so many turns.
+          if (author.setBy !== undefined && asked.size >= MAX_SETTING_TURNS) { tooMany = true; continue }
+          asked.add(asking)
+          const found = await look(asking, cause.sessionId, signal, (session) => {
             // A subagent's turn does not say for whom it works.
             const at = session.header.origin === 'subagent' ? undefined : turnAt(session, cause.turn)
             return { value: at?.state ?? null, final: at?.ended === true }
@@ -97,6 +115,8 @@ export function createAccess(ctx, { hostType, policies, readTurnState, receivedB
       }
       level = next
     }
+    if (tooMany) cut.add(agent)
+    else cut.delete(agent)
   }
 
   /** Who the active turn of this agent acts for, right now. Read again for every check; nothing is kept. */
@@ -107,11 +127,20 @@ export function createAccess(ctx, { hostType, policies, readTurnState, receivedB
     // Through ctx.get each time: a kept reference would go on answering after the plugin was reloaded.
     const identity = ctx.get('workainIdentity')
     const state = readTurnState(agent.session)
+    // What was left out counts as not found.
+    const partial = cut.has(agent), missing = partial ? null : undefined
     const turn = actorsOf(state, { sessionId: agent.id, host, policy, identity, now: now(), recordsSetters: recordsSetters(),
-      rowsOf: receivedBy, originOf, causeOf: cause => lookups.get(causeKey(cause))?.value,
-      oneTask: (child, at) => lookups.has(childKey(child, at)) ? lookups.get(childKey(child, at)).value ?? null : undefined })
+      rowsOf: receivedBy, originOf, cut: partial,
+      causeOf: cause => lookups.has(causeKey(cause)) ? lookups.get(causeKey(cause)).value : missing,
+      oneTask: (child, at) => lookups.has(childKey(child, at)) ? lookups.get(childKey(child, at)).value ?? null : missing })
     const vetted = actor => about(actor, () => vet(actor, { policy, identity, now: now() }))
-    const behind = turn.behind.map(vetted)
+    const wrote = state.authors.filter(({ from }) => from === 'person').map(({ person }) => person.subjectId)
+    const behind = turn.behind.map((actor) => {
+      try { return vetted(actor) } catch (error) {
+        if (!(error instanceof Refusal) || !GONE.has(error.code) || wrote.length === 0 || wrote.includes(actor.subjectId)) throw error
+        throw Object.assign(new Refusal(error.code, NEW_TURN), { who: error.who })
+      }
+    })
     const people = turn.actors.map(vetted)
     return { ...turn, host, policy, people, behind }
   }

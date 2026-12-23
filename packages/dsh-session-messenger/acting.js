@@ -2,8 +2,9 @@ import { MAX_STEPS } from './turn-state.js'
 
 /** Who a turn acts for (design 3.1), and with which role (design 3.2). Nothing here reads tool arguments. */
 export class Refusal extends Error {
-  constructor(code) { super(`Session access: ${code}`); this.code = code }
+  constructor(code, hint) { super(`Session access: ${code}${hint ? `. ${hint}` : ''}`); this.code = code }
 }
+const keyOf = ({ sessionId, turn }) => `${sessionId}#${turn}`
 const refuse = code => { throw new Refusal(code) }
 const nobody = () => refuse('no-identity')
 
@@ -13,6 +14,7 @@ const LISTED = { member: 'tenant-member', admin: 'tenant-admin' }
 /** Why a turn may only list sessions. The log says it with these words, so that somebody can count them. */
 const WHY = { row: 'message without a ledger row', kind: 'message of an unlisted kind', task: 'subagent with a second task', start: 'starting turn not found',
   cause: 'via without a usable cause', context: 'context only',
+  owner: 'earlier owner of a turn unknown',
   answer: 'answer from an unknown person or without the asking turn', fork: 'fork where nobody wrote',
   old: 'row without the people behind it', limit: 'subagent message beyond a queue limit' }
 /** The same for a timer. These are the codes that the tools answer with, too. */
@@ -38,14 +40,15 @@ class TooFar extends Error {}
  * @param facts `host`, `policy`, `identity`, `now`; `recordsSetters` whether this dsh records who sets a timer;
  *   `rowsOf(sessionId)` reads the ledger rows of the messages a session received, by message id; `originOf(sessionId)` reads the row of the call that created a session;
  *   `causeOf(cause)` answers the turn state of another turn, `oneTask(child, at)` whether a subagent had one task only,
- *   `null` if that cannot be found. Both answer `undefined` when nobody has looked yet.
+ *   `null` if that cannot be found. Both answer `undefined` when nobody has looked yet; `cut` whether some turns that set
+ *   a timer were not looked for, because there are too many.
  * @returns `actors`, the people `behind` a queued message or a row, who must still be allowed to act too, the `sources` the policy
  *   is asked with, whether a `person` wrote in the turn, `why` it may only list sessions (empty if it may do more), the `rootTurns`
  *   that a create counts for and the `messageRoots` that a message counts for, whether its messages are `counted`,
  *   and what the log `shows`.
  * @throws {Refusal} when one of the people cannot be determined: all must be known.
  */
-export function actorsOf(state, { sessionId, host, policy, identity, now, recordsSetters, rowsOf, originOf, causeOf, oneTask }) {
+export function actorsOf(state, { sessionId, host, policy, identity, now, recordsSetters, rowsOf, originOf, causeOf, oneTask, cut = false }) {
   if (!state?.active) refuse('no-active-turn')
   const single = host === 'single-owner'
   const busy = new Set(), done = new Map()
@@ -86,8 +89,19 @@ export function actorsOf(state, { sessionId, host, policy, identity, now, record
     } finally { busy.delete(own) }
   }
 
+  /** A turn of any session, if it and everyone behind it can be found. */
+  function readRef(ref, step) {
+    const found = causeOf(ref)
+    if (found === undefined) unread()
+    if (found === null) return undefined
+    try { return read(ref.sessionId, found, found, step) } catch (error) {
+      if (error instanceof Refusal && !error.unread) return undefined
+      throw error
+    }
+  }
+
   function readTurn(id, log, node, step, own) {
-    const known = new Map(), sources = new Set(), shows = new Set(), rootTurns = new Set(), messageRoots = new Set(), why = new Set(), behind = new Map()
+    const known = new Map(), sources = new Set(), shows = new Set(), rootTurns = new Set(), messageRoots = new Set(), why = new Set(), behind = new Map(), setters = new Map()
     let person = false, steps = 0, direct = false, counted = false
     const add = (actors) => {
       if (!actors?.length) nobody()
@@ -97,10 +111,18 @@ export function actorsOf(state, { sessionId, host, policy, identity, now, record
         known.set(JSON.stringify(actor), actor)
       }
     }
+    /** Who stood in while the first step ran. Somebody who wrote into the turn later is the owner by now. */
+    const checkEarlier = () => {
+      if (single || !node.earlierOwner) return
+      try { check(standing(node.earlierOwner)) } catch (error) {
+        if (!(error instanceof Refusal)) throw error
+        why.add(WHY.owner)
+      }
+    }
+    const owner = () => { checkEarlier(); return standing(node.owner) }
     const from = (source, shown = source) => { sources.add(source); shows.add(shown) }
     const root = (all, messages = all) => { for (const item of all) rootTurns.add(item); for (const item of messages) messageRoots.add(item) }
-    const owner = () => {
-      const { writer, local, webhook, via } = node.owner
+    const standing = ({ writer, local, webhook, via }) => {
       if (single) return local || writer === null ? [OWNER] : written(writer)
       if (writer) return capped(written(writer))
       const creator = originOf(id)
@@ -116,21 +138,21 @@ export function actorsOf(state, { sessionId, host, policy, identity, now, record
     const checkRow = (row) => { if (row.behind) check(row.behind); else why.add(WHY.old) }
     /** These people act because `asking` asked for it, so with no more than each of those may do now. */
     const askedBy = (asking, people) => asking.every(actor => roleNow(actor) === 'admin') ? people : capped(people)
+    /** A turn that set a timer, `steps` before this one. `withSetters` reads it, each of them once. */
+    const setBefore = (ref, steps) => {
+      const key = keyOf(ref)
+      if (!(setters.get(key)?.steps <= steps)) setters.set(key, { ref, steps })
+    }
     /** What the turn before says about this one: how far back it goes, who must still be allowed to act, and why it may only list. */
-    const pass = (before) => { steps = Math.max(steps, before.steps + 1); for (const reason of before.why) why.add(reason); check(before.behind) }
+    const pass = (before) => { steps = Math.max(steps, before.steps + 1); for (const reason of before.why) why.add(reason); check(before.behind)
+      for (const { ref, steps: far } of before.setters) setBefore(ref, far + 1) }
     const tooFar = () => { if (step > 0) throw new TooFar() }
     /** The turn that `cause` names, if it and everyone behind it can be found. */
     const causing = (cause) => {
       if (cause === null) return undefined
       if (step === MAX_STEPS) return tooFar()
-      const found = causeOf(cause)
-      if (found === undefined) unread()
-      if (found === null) return undefined
-      try {
-        return read(cause.sessionId, found, found, step + 1)
-      } catch (error) {
+      try { return readRef(cause, step + 1) } catch (error) {
         if (error instanceof TooFar) return tooFar()
-        if (error instanceof Refusal && !error.unread) return undefined
         throw error
       }
     }
@@ -151,7 +173,8 @@ export function actorsOf(state, { sessionId, host, policy, identity, now, record
       else if (setBy.length === 0) why.add(TIMER.nobody)
       for (const setter of setBy) {
         if (setter.person) check([setter.person])
-        else if (!checkTurn(setter)) why.add(TIMER.lost)
+        // It adds nobody to itself.
+        else if (keyOf(setter) !== own) setBefore(setter, 1)
       }
     }
     /** Going on is a fresh decision of the person who answers, so only they are checked. Without one, the people behind the question count. */
@@ -222,6 +245,7 @@ export function actorsOf(state, { sessionId, host, policy, identity, now, record
         default: add(owner()); checkSetters(author); from(author.source)
       }
     }
+    if (node.earlierOwner?.alone) checkEarlier()
     const rows = node.relays.length > 0 ? rowsOf(id) : undefined
     for (const relay of node.relays) {
       const row = rows.get(relay.id)
@@ -247,11 +271,40 @@ export function actorsOf(state, { sessionId, host, policy, identity, now, record
     if (!counted) direct = true
     if (direct) { messageRoots.clear(); root([own]) }
     if (known.size > 64 || behind.size > 64 || rootTurns.size > 128) refuse('active-turn-unavailable-or-over-limit')
-    return { actors: [...known.values()], behind: [...behind.values()], sources: [...sources], shows: [...shows], person, why: [...why], steps, counted: !direct,
+    return { actors: [...known.values()], behind: [...behind.values()], setters: [...setters.values()], sources: [...sources], shows: [...shows], person, why: [...why], steps, counted: !direct,
       rootTurns: [...rootTurns], messageRoots: [...messageRoots] }
   }
 
-  return read(sessionId, state, state, 0)
+  /**
+   * Add the people behind every turn that set a timer. A timer that changes itself names all its earlier turns, and each
+   * of those names the ones before. So each turn is read once, at its shortest distance, and only that one has the limit
+   * of MAX_STEPS. How many there can be is limited where the logs are read (access.js), which `cut` tells. This only takes rights away, so the way that leads to a turn does not matter, and a circle adds nobody.
+   */
+  function withSetters(active) {
+    const people = new Map(active.behind.map(actor => [JSON.stringify(actor), actor])), why = new Set(active.why)
+    const seen = new Set([keyOf({ sessionId, turn: state.turn })]), levels = []
+    const plan = (setters, at) => { for (const { ref, steps } of setters) (levels[at + steps] ??= []).push(ref) }
+    let lost = cut
+    plan(active.setters, 0)
+    // Every step goes back at least one turn, so a level is complete when its turn comes.
+    for (const [at, refs] of levels.entries()) for (const ref of refs ?? []) {
+      if (seen.has(keyOf(ref))) continue
+      if (at > MAX_STEPS) { lost = true; continue }
+      seen.add(keyOf(ref))
+      let before
+      try { before = readRef(ref, at) } catch (error) { if (!(error instanceof TooFar)) throw error }
+      if (before === undefined) { lost = true; continue }
+      for (const reason of before.why) why.add(reason)
+      for (const actor of [...before.behind, ...before.actors]) people.set(JSON.stringify(actor), actor)
+      plan(before.setters, at)
+    }
+    if (lost) why.add(TIMER.lost)
+    if (people.size > 64) refuse('active-turn-unavailable-or-over-limit')
+    const { setters, ...turn } = active
+    return { ...turn, behind: [...people.values()], why: [...why] }
+  }
+
+  return withSetters(read(sessionId, state, state, 0))
 }
 
 /**
