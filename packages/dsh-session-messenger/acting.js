@@ -13,10 +13,10 @@ const LISTED = { member: 'tenant-member', admin: 'tenant-admin' }
 /** Why a turn may only list sessions. The log says it with these words, so that somebody can count them. */
 const WHY = { row: 'message without a ledger row', kind: 'message of an unlisted kind', task: 'subagent with a second task', start: 'starting turn not found',
   cause: 'via without a usable cause', context: 'context only',
-  answer: 'answer without the asking turn', fork: 'fork where nobody wrote',
+  answer: 'answer from an unknown person or without the asking turn', fork: 'fork where nobody wrote',
   old: 'row without the people behind it', limit: 'subagent message beyond a queue limit' }
 /** The same for a timer. These are the codes that the tools answer with, too. */
-const TIMER = { old: 'timer-from-older-build', lost: 'timer-people-not-found', host: 'timer-host-too-old', nobody: 'timer-set-by-no-person' }
+const TIMER = { old: 'timer-from-older-build', lost: 'timer-people-not-found', host: 'timer-host-too-old', plugin: 'timer-plugin-too-old', nobody: 'timer-set-by-no-person' }
 const TIMER_CODES = new Set(Object.values(TIMER))
 /** The code for a turn that may only list sessions. */
 export const listOnly = why => why.find(reason => TIMER_CODES.has(reason)) ?? 'message-without-record'
@@ -146,12 +146,19 @@ export function actorsOf(state, { sessionId, host, policy, identity, now, record
     const checkSetters = ({ setBy, unknown }) => {
       if (single) return
       if (unknown === 'unrecorded') why.add(recordsSetters ? TIMER.old : TIMER.host)
+      else if (unknown === 'old-plugin') why.add(TIMER.plugin)
       else if (unknown !== null) why.add(unknown === 'older-build' ? TIMER.old : TIMER.lost)
       else if (setBy.length === 0) why.add(TIMER.nobody)
       for (const setter of setBy) {
         if (setter.person) check([setter.person])
         else if (!checkTurn(setter)) why.add(TIMER.lost)
       }
+    }
+    /** Going on is a fresh decision of the person who answers, so only they are checked. Without one, the people behind the question count. */
+    const checkAnswer = ({ signed, person, askedIn }) => {
+      if (single) return
+      if (person) check([person])
+      else if (signed || !checkTurn(askedIn)) why.add(WHY.answer)
     }
     /** The turn that started a job or a subagent. */
     const starting = ({ by, turn, child, at }) => {
@@ -211,8 +218,7 @@ export function actorsOf(state, { sessionId, host, policy, identity, now, record
           if (single) person = true
           else from('other')
           break
-        // Going on is a fresh decision of the person who answers. Without one, the people behind the question count.
-        case 'reply': if (!single && !author.signed && !checkTurn(author.askedIn)) why.add(WHY.answer); break
+        case 'reply': checkAnswer(author); break
         default: add(owner()); checkSetters(author); from(author.source)
       }
     }
