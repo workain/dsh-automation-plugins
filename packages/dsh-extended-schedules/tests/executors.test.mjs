@@ -104,6 +104,17 @@ test('pending shared message removal and pre-step rejected turns settle', async 
   assert.equal((await next.completion).reason.kind, 'completed'); await f.api.close();
 });
 
+test('the message names who set the job, and an unknown caller of start hides nothing', async () => {
+  const f = fixture(), setBy = [{ sessionId: 'root', turn: 4 }];
+  const sources = () => f.calls.filter(c => c[0] === 'followup').map(c => c[2].source);
+  // A field of the attribution can never replace the source's own ones.
+  const named = await f.api.start(job(), { id: 'run' }, captured, undefined, { setBy, settersUnknown: 'older-build', kind: 'user' }); f.end(named); await named.completion;
+  const unnamed = await f.api.start(job(), { id: 'next' }, captured); f.end(unnamed); await unnamed.completion;
+  assert.deepEqual(sources().map(({ kind, setBy, settersUnknown }) => ({ kind, setBy, settersUnknown })), [
+    { kind: 'extended-schedule', setBy, settersUnknown: 'older-build' }, { kind: 'extended-schedule', setBy: [], settersUnknown: 'record-lost' }]);
+  await f.api.close();
+});
+
 test('tool and step capabilities must be supported before first admission', async () => {
   const f = fixture(); f.deps.workerReady = async () => ({ tools: true });
   await assert.rejects(f.api.start(job(), { id: 'run' }, captured), /maxSteps/);
