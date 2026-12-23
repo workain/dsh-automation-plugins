@@ -1,28 +1,69 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { turnStateDefinition as p } from '../turn-state.js'
+import { MAX_AUTHORS, MAX_RELAYS, turnStateDefinition as p } from '../turn-state.js'
+
+const start = (state = p.init(), turn = 1) => p.apply(state, { type: 'turn/start', data: { turn } })
+const say = (state, source, id = 'message', more = {}) => p.apply(state, { type: 'user/message', data: { id, source }, ...more })
+const relay = { kind: 'agent-message', form: 'relay', senderSessionId: 'sender' }
+const signed = (subjectId, more = {}) => ({ kind: 'user', principal: { kind: 'tenant', tenantId: '3', subjectId, roles: ['tenant-member'] }, ...more })
+const person = subjectId => ({ tenantId: '3', subjectId, roles: ['tenant-member'] })
 
 test('turn projection tracks only current-turn relays and preserves identity for ignored events', () => {
   const initial = p.init()
   assert.equal(p.apply(initial, { type: 'tool/result' }), initial)
-  const started = p.apply(initial, { type: 'turn/start' })
-  const source = { kind: 'agent-message', form: 'relay', senderSessionId: 'sender' }
-  const got = p.apply(started, { type: 'user/message', data: { id: 'message1', source } })
-  assert.deepEqual(got, { active: true, human:false, relayIds: ['message1'], overflow: false })
-  assert.deepEqual(started.relayIds, [])
-  const mixed=p.apply(got, { type: 'user/message', data: { id: 'human', source: { kind: 'user' } } })
-  assert.equal(mixed.human,true);assert.deepEqual(mixed.relayIds,['message1']);assert.equal(got.human,false)
+  const started = start(initial)
+  const got = say(started, relay, 'message1')
+  assert.deepEqual(got, { active: true, turn: 1, relays: [{ id: 'message1', ledgered: false }], authors: [], overflow: false, owner: initial.owner })
+  assert.deepEqual(started.relays, [])
+  const mixed = say(got, { kind: 'user' })
+  assert.deepEqual(mixed.authors, [{ from: 'local' }]); assert.deepEqual(mixed.relays, got.relays); assert.deepEqual(got.authors, [])
   const ended = p.apply(got, { type: 'turn/end' })
   assert.deepEqual(ended, initial)
-  assert.equal(p.apply(ended, { type: 'user/message', data: { id: 'not-active', source } }), ended)
-  assert.deepEqual(p.apply(got, { type: 'turn/start' }), { active: true, human:false, relayIds: [], overflow: false })
+  assert.equal(say(ended, relay), ended)
+  assert.deepEqual(start(got, 2), { ...initial, active: true, turn: 2 })
 })
 
 test('relay state is bounded, signals overflow, and recovers only on a new turn', () => {
-  let state = p.apply(p.init(), { type: 'turn/start' })
-  for (let i = 0; i < 65; i++) state = p.apply(state, { type: 'user/message', data: { id: `m${i}`, source: { kind: 'agent-message' } } })
-  assert.equal(state.relayIds.length, 64)
+  let state = start()
+  for (let i = 0; i <= MAX_RELAYS; i++) state = say(state, relay, `m${i}`)
+  assert.equal(state.relays.length, MAX_RELAYS)
   assert.equal(state.overflow, true)
-  assert.equal(p.apply(state, { type: 'user/message', data: { id: 'more', source: { kind: 'agent-message' } } }), state)
-  assert.equal(p.apply(state, { type: 'turn/start' }).overflow, false)
+  assert.equal(say(state, relay, 'more'), state)
+  assert.equal(start(state, 2).overflow, false)
+})
+
+test('authors are listed once each, and too many of them overflow', () => {
+  let state = say(say(start(), signed('1')), signed('1'))
+  assert.deepEqual(state.authors, [{ from: 'person', person: person('1') }])
+  for (let i = 2; i <= MAX_AUTHORS + 1; i++) state = say(state, signed(String(i)))
+  assert.equal(state.authors.length, MAX_AUTHORS)
+  assert.equal(state.overflow, true)
+})
+
+test('`via` with any value is not a person writing, context names nobody, a replacing message is ignored', () => {
+  for (const via of [undefined, null, false, '', 'session', {}]) {
+    assert.deepEqual(say(start(), signed('1', { via })).authors, [{ from: 'via', by: { from: 'person', person: person('1') } }])
+  }
+  const started = start()
+  assert.equal(say(started, { kind: 'runtime-context' }), started)
+  assert.equal(say(started, signed('1'), 'x', { surfaceOp: { replace: 1 } }), started)
+  assert.deepEqual(say(started, { kind: 'something-new' }).authors, [{ from: 'timer', source: 'other' }])
+})
+
+test('a `via` message keeps the kind of its principal, and the owner stays', () => {
+  const owned = say(start(), signed('1'))
+  for (const [source, by] of [[{ principal: { kind: 'telegram-user', id: '5' } }, { from: 'telegram', id: '5' }], [{ rpcId: 'telegram:1:2' }, { from: 'telegram', id: null }],
+    [{ principal: { kind: 'owner' } }, { from: 'stranger' }], [{ principal: null }, { from: 'stranger' }], [{ principal: { kind: 'tenant' } }, { from: 'stranger' }], [{}, null]]) {
+    const state = say(start(owned, 2), { kind: 'user', ...source, via: 'agent' })
+    assert.deepEqual(state.authors, [{ from: 'via', by }]); assert.equal(state.owner, owned.owner)
+  }
+})
+
+test('the last person who wrote owns the session, across turns and also between them', () => {
+  let state = p.apply(say(start(), signed('1')), { type: 'turn/end' })
+  state = say(start(state, 2), { kind: 'schedule' })
+  assert.deepEqual(state.owner.writer, { from: 'person', person: person('1') })
+  state = say(p.apply(state, { type: 'turn/end' }), signed('2'))
+  assert.deepEqual(state.authors, [])
+  assert.deepEqual(state.owner.writer, { from: 'person', person: person('2') })
 })

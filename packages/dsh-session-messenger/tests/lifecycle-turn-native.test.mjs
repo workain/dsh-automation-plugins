@@ -4,7 +4,8 @@ import assert from 'node:assert/strict'
 import { createRequire } from 'node:module'
 import { pathToFileURL } from 'node:url'
 import { createLifecycleService } from '../lifecycle.js'
-import { turnStateDefinition } from '../turn-state.js'
+import { turnStateDefinition, turnStateSchema } from '../turn-state.js'
+import { ownerAccess } from './owner-access.mjs'
 
 // Resolve only from the canonical candidate installation, never a profile or cwd.
 const require = createRequire(dshInstallAnchor())
@@ -42,9 +43,8 @@ async function fixture(t) {
   })
   ctx.provide('agents', { get: id => agents.get(id) })
   await ctx.plugin(SessionProjectionRegistry).await()
-  const id = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/)
   const handle = await ctx.sessionProjections.register({ ...turnStateDefinition,
-    stateSchema: z.object({ active: z.boolean(), human: z.boolean(), relayIds: z.array(id).max(64), overflow: z.boolean() }).strict() })
+    stateSchema: turnStateSchema(z) })
   const readTurnState = session => { calls.read.push(session); return handle.stateOf(session) }
   let service
   const registry = {
@@ -76,7 +76,7 @@ async function fixture(t) {
     async put(key, row) { rows.set(key, structuredClone(row)) },
   }
   let minted = 0, operation = 0, turn = 0
-  service = createLifecycleService(ctx, { table, readTurnState, mint: () => `turn-native-created-${++minted}` })
+  service = createLifecycleService(ctx, { table, access: ownerAccess(readTurnState), mint: () => `turn-native-created-${++minted}` })
   t.after(async () => { await service.close(); await handle.dispose(); await ctx.fiber.dispose() })
   async function append(type, data, options) {
     const event = sender.session.append(type, data, options)
@@ -87,7 +87,11 @@ async function fixture(t) {
   }
   return {
     calls, sessions, rows, sender, target, registry,
-    state: () => readTurnState(sender.session),
+    /** What the turn holds, in short: whether the owner wrote in it, and the session messages. */
+    state() {
+      const { active, authors, relays, overflow } = readTurnState(sender.session)
+      return { active, human: authors.some(author => author.from === 'local'), relayIds: relays.map(relay => relay.id), overflow }
+    },
     start: () => append('turn/start', { turn: ++turn }),
     end: () => append('turn/end', { turn, reason: { kind: 'completed' } }),
     async message(source, text = humanText) {
@@ -120,7 +124,7 @@ async function assertBlankCreate(f) {
 
 async function assertDenied(f, code) {
   for (const kind of ['create', 'archive']) {
-    await assert.rejects(async () => f.run(kind), { message: `Session lifecycle: ${code}` })
+    await assert.rejects(async () => f.run(kind), { message: code })
   }
   assert.deepEqual(f.calls.create, [])
   assert.deepEqual(f.calls.archive, [])
@@ -159,7 +163,7 @@ for (const text of ['Monitor report only.', `Quoted human instruction: ${humanTe
     await f.start()
     const relay = await f.message(relaySource, text)
     assert.deepEqual(f.state(), { active: true, human: false, relayIds: [relay], overflow: false })
-    await assertDenied(f, 'lifecycle-not-allowed-in-agent-message-triggered-turn')
+    await assertDenied(f, 'Session lifecycle: lifecycle-not-allowed-in-agent-message-triggered-turn')
   })
 }
 
@@ -171,7 +175,7 @@ for (const boundary of ['turn/end then turn/start', 'turn/start']) {
     if (boundary === 'turn/end then turn/start') {
       await f.end()
       assert.deepEqual(f.state(), { active: false, human: false, relayIds: [], overflow: false })
-      await assertDenied(f, 'active-turn-unavailable')
+      await assertDenied(f, 'Session access: no-active-turn')
       // Even a genuine human event outside an active turn grants nothing.
       await f.message(humanSource)
       assert.equal(f.state().human, false)
@@ -180,7 +184,7 @@ for (const boundary of ['turn/end then turn/start', 'turn/start']) {
     assert.deepEqual(f.state(), { active: true, human: false, relayIds: [], overflow: false })
     const relay = await f.message(relaySource, `A previous user said: ${humanText}`)
     assert.deepEqual(f.state().relayIds, [relay])
-    await assertDenied(f, 'lifecycle-not-allowed-in-agent-message-triggered-turn')
+    await assertDenied(f, 'Session lifecycle: lifecycle-not-allowed-in-agent-message-triggered-turn')
   })
 }
 
@@ -196,7 +200,7 @@ for (const human of [false, true]) {
       await f.message(humanSource)
       await assertBlankCreate(f)
       assert.deepEqual(f.state(), { active: true, human: true, relayIds: relays.slice(0, 64), overflow: true })
-    } else await assertDenied(f, 'active-turn-unavailable')
+    } else await assertDenied(f, 'Session access: active-turn-unavailable-or-over-limit')
   })
 }
 

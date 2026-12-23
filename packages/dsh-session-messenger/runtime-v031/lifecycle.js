@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { createHash, randomUUID } from 'node:crypto'
+import { createPruning, recordOf } from './ledger.js'
 import { validateNaming, prepareNaming, applyNaming } from './naming.js'
 
 const ID = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/
@@ -8,10 +9,13 @@ const hash = value => createHash('sha256').update(value).digest('hex')
 const fail = code => { throw new Error(`Session lifecycle: ${code}`) }
 
 /** Creation/archival never prompt or change permissions; optional names use native user titles. */
-export function createLifecycleService(ctx, { table, readTurnState, normalizeTitle, now = Date.now, mint = () => `session-${randomUUID()}` }) {
+export function createLifecycleService(ctx, { table, access, normalizeTitle, now = Date.now, mint = () => `session-${randomUUID()}` }) {
   let closed = false, poisoned = false, waiting = 0
   let tail = Promise.resolve()
   const archiveAdmission = new AsyncLocalStorage()
+  // The row of a created session says whom its creator acted for, so it stays as long as the session is in use.
+  const prune = createPruning(table, row => row.kind === 'create' && !ctx.workspaceRegistry.archivedSessionIds.includes(row.sessionId)
+    && ctx.workspaceRegistry.get(row.workspaceId)?.sessionIds.includes(row.sessionId) === true)
 
   function scope(exec, expected, targetId) {
     if (closed || poisoned) fail(closed ? 'plugin-unloaded' : 'storage-uncertain-reload-required')
@@ -80,7 +84,12 @@ export function createLifecycleService(ctx, { table, readTurnState, normalizeTit
   }
 
   async function executeInner(kind, args, exec) {
-    const { sender, workspace } = scope(exec, undefined, kind === 'archive' ? args.sessionId : undefined)
+    access.identify(scope(exec).sender, kind)
+    const { sender, workspace } = scope(exec)
+    const subject = { workspaceId: workspace.id, ...(kind === 'archive' ? { sessionId: args.sessionId } : {}) }
+    // Before anything is said about the target: a session the person may not see answers like an unknown one.
+    const acting = access.require(sender, kind, subject)
+    if (kind === 'archive') scope(exec, workspace, args.sessionId)
     const key = hash(sender.id + '\0' + args.operationId)
     const signature = hash(JSON.stringify({ kind, target: args.sessionId ?? null, workspaceId: workspace.id, incarnation: workspace.createdAt,
       ...(args.title === undefined ? {} : {title:args.title}), ...(args.targetGroup === undefined ? {} : {targetGroup:args.targetGroup}),
@@ -90,14 +99,14 @@ export function createLifecycleService(ctx, { table, readTurnState, normalizeTit
       if (old.signature !== signature) fail('operation-id-reused-with-different-operation')
       return result(old, true)
     }
-    const turn = readTurnState(sender.session)
-    if (!turn?.active || (turn.overflow && turn.human !== true)) fail('active-turn-unavailable')
-    // A real user request in this turn remains authoritative when a monitor
+    // A person who wrote in this turn remains authoritative when a monitor
     // reply arrives. Relay text alone never grants lifecycle permission.
-    if (turn.relayIds.length && turn.human !== true) fail('lifecycle-not-allowed-in-agent-message-triggered-turn')
+    if (acting.relayIds.length && !acting.person) fail('lifecycle-not-allowed-in-agent-message-triggered-turn')
+    try { await prune(acting.policy.limits.receiptDays, now()) }
+    catch { poisoned = true; fail('storage-uncertain-reload-required') }
     if (table.size >= 10000) fail('durable-ledger-full')
     const recent = [...table.entries()].map(([, row]) => row).filter(row => row.sender === sender.id && now() - row.createdAt < 60000 && row.kind === kind)
-    if (recent.length >= (kind === 'create' ? 4 : 12)) fail('rate-limit')
+    if (recent.length >= (kind === 'create' ? acting.policy.limits.createsPerMinute : 12)) fail('rate-limit')
 
     if (kind === 'archive') {
       await archiveObservation(args.sessionId, exec.signal)
@@ -113,10 +122,11 @@ export function createLifecycleService(ctx, { table, readTurnState, normalizeTit
       scope(exec, workspace)
     }
     let row = { kind, sender: sender.id, sessionId, workspaceId: workspace.id, incarnation: workspace.createdAt,
-      signature, createdAt: now(), status: 'reserved', ...(naming ?? {}) }
+      signature, createdAt: now(), status: 'reserved', ...(naming ?? {}), ...recordOf(access.require(sender, kind, subject, false)) }
     await save(key, row)
     try {
       scope(exec, workspace, kind === 'archive' ? sessionId : undefined)
+      access.require(sender, kind, subject, false)
       if (kind === 'archive') idle(sessionId)
     } catch {
       row = { ...row, status: 'rejected', reason: 'admission-changed-before-operation' }
@@ -152,7 +162,7 @@ export function createLifecycleService(ctx, { table, readTurnState, normalizeTit
           if(ctx.agents.get(sessionId)!==target || snapshot.title?.source?.kind!=='user' || snapshot.title.title!==row.title || snapshot.title.eventSeq!==row.titleEventSeq) throw Error('persisted naming readback not confirmed')
         }
       } else {
-        const validate = () => { scope(exec, workspace, sessionId); idle(sessionId) }
+        const validate = () => { scope(exec, workspace, sessionId); access.require(sender, kind, subject, false); idle(sessionId) }
         await archiveAdmission.run({ sessionId, validate }, () => ctx.workspaceRegistry.archiveSession(sessionId))
         scope(exec, workspace, sessionId)
         if (!ctx.workspaceRegistry.archivedSessionIds.includes(sessionId)) throw Error('archive state not confirmed')

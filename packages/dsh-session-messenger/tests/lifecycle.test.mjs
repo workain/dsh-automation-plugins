@@ -1,6 +1,7 @@
 import test, { mock } from 'node:test'
 import assert from 'node:assert/strict'
 import { createLifecycleService } from '../lifecycle.js'
+import { ownerAccess, turnOf } from './owner-access.mjs'
 
 function deferred() {
   let resolve
@@ -13,7 +14,7 @@ function fixture() {
   const rows = new Map(), agents = new Map(), headers = new Map(), denied = new Set(), hooks = {}, titles = new Map()
   const workspace = { id: 'workspace', createdAt: '2026-01-01', sessionIds: [] }
   const other = { id: 'other', createdAt: '2026-01-02', sessionIds: [] }
-  const turn = { active: true, relayIds: [], overflow: false }
+  const turn = turnOf()
   const disposals = []
   function add(id, { live = true, origin, foreign = false } = {}) {
     const header = { id, origin }
@@ -79,7 +80,7 @@ function fixture() {
   }
   const mint = mock.fn(() => hooks.mint ? hooks.mint() : `minted-${++minted}`)
   const readTurnState = mock.fn(() => turn)
-  const makeService = () => createLifecycleService(ctx, { table, readTurnState, normalizeTitle:text=>text.trim().replace(/\s+/gu,' '), now: () => clock, mint })
+  const makeService = () => createLifecycleService(ctx, { table, access: ownerAccess(session => readTurnState(session)), normalizeTitle:text=>text.trim().replace(/\s+/gu,' '), now: () => clock, mint })
   service = makeService()
   const exec = (agent = sender, signal = new AbortController().signal) => ({ agent, signal })
   const run = (kind = 'create', args = {}, execution = exec(), svc = service) => svc.execute(kind,
@@ -153,15 +154,15 @@ for(const mutation of ['access','archived','busy','pending','identity'])test(`fi
 });
 
 for(const kind of ['create','archive'])test(`${kind} remains allowed for a direct human request followed by monitor context`,async()=>{
- const f=fixture();Object.assign(f.turn,{active:true,human:true,relayIds:['monitor-report'],overflow:false});
+ const f=fixture();Object.assign(f.turn,turnOf({person:true,relays:['monitor-report']}));
  const result=await f.run(kind);assert.equal(result.status,'completed');
 });
 for(const kind of ['create','archive'])test(`${kind} relay-only context still cannot grant permission`,async()=>{
- const f=fixture();Object.assign(f.turn,{active:true,human:false,relayIds:['monitor-report'],overflow:false});
+ const f=fixture();Object.assign(f.turn,turnOf({relays:['monitor-report']}));
  await fails(()=>f.run(kind),'lifecycle-not-allowed-in-agent-message-triggered-turn');noNative(f);
 });
 test('a contextual flood cannot revoke a genuine direct user request',async()=>{
- const f=fixture();Object.assign(f.turn,{active:true,human:true,relayIds:Array(64).fill('context'),overflow:true});
+ const f=fixture();Object.assign(f.turn,turnOf({person:true,relays:Array(64).fill('context'),overflow:true}));
  assert.equal((await f.run()).status,'completed');
 });
 
@@ -291,11 +292,12 @@ for (const status of ['reserved', 'completed', 'unknown', 'rejected']) test(`sto
 
 for (const [name, setup] of [
   ['inactive', f => { f.turn.active = false }], ['missing state', f => f.readTurnState.mock.mockImplementation(() => undefined)],
-  ['overflow', f => { f.turn.overflow = true }], ['relay driven', f => f.turn.relayIds.push('relay-message')],
+  ['overflow', f => { f.turn.overflow = true }], ['relay driven', f => Object.assign(f.turn, turnOf({ relays: ['relay-message'] }))],
 ]) test(`${name} turn rejects lifecycle actions`, async () => {
   const f = fixture(); setup(f)
-  for (const kind of ['create', 'archive']) await fails(() => f.run(kind), name === 'relay driven'
-    ? 'lifecycle-not-allowed-in-agent-message-triggered-turn' : 'active-turn-unavailable')
+  const message = { inactive: 'Session access: no-active-turn', 'missing state': 'Session access: no-active-turn',
+    overflow: 'Session access: active-turn-unavailable-or-over-limit', 'relay driven': 'Session lifecycle: lifecycle-not-allowed-in-agent-message-triggered-turn' }[name]
+  for (const kind of ['create', 'archive']) await assert.rejects(async () => await f.run(kind), { message })
   noNative(f); assert.equal(f.rows.size, 0)
 })
 
