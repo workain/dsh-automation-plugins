@@ -324,6 +324,19 @@ test('actual native clock provider publishes schedule and admits a complete boun
   assert.equal(f.provider.requests.length,4);
 });
 
+test('actual clock: two one-time jobs due in one session at the same moment both run, one after the other', {timeout:20000}, async t => {
+  const f=await fixture(t,{realClock:true});
+  f.provider.worker('ordinary',768);f.provider.worker('ordinary',768);
+  const at=new Date(Math.ceil(Date.now()/1000)*1000+2000).toISOString().replace(/[-:]|\.000/g,'');
+  const ids=[];
+  for(const n of [1,2])ids.push((await f.invoke('create',{spec:{...spec('existing'),title:`Job ${n}`,active:true,rrule:`DTSTART:${at}\nRRULE:FREQ=DAILY;COUNT=1`},operationId:`create-${n}`})).id);
+  const last=async id=>(await f.invoke('history',{id})).runs;
+  const rows=await until(async()=>{const all=(await Promise.all(ids.map(last))).flat();return all.length===2&&all.every(run=>run.finishedAt!==undefined)&&all.sort((a,b)=>a.startedAt-b.startedAt)},'both runs');
+  assert.deepEqual(rows.map(run=>run.status),['completed','completed'],JSON.stringify(rows.map(run=>run.output)));
+  assert.ok(rows[1].startedAt>=rows[0].finishedAt);assert.equal(rows[0].occurrenceAt,rows[1].occurrenceAt);
+  assert.equal(f.provider.requests.length,8);
+});
+
 test('actual new_once reuses its exact durable owned session on a second run', {timeout:20000}, async t => {
   const f=await fixture(t);
   f.provider.worker('selected-new_once');

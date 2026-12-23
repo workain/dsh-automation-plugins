@@ -36,16 +36,22 @@ export async function diskHost(root, { time = START, cancel = 'cannot-cancel-saf
     sessions: { flush: async () => true }, sessionController: { async resolveAgent(id) { opened.push(id); return { agent: agents.get(id) }; } },
     agents: { get: id => agents.get(id), currentInitiator: () => undefined, turnBoundaryOf: session => ({ openTurnStartSeq: 1, lastTurn: session.turn }) } };
   const setters = await openSetters(engineCtx, { z, principalOf });
+  let onChanged;
   let serial = Math.floor(Math.random() * 1e9);
   const engine = createEngine(engineCtx, { jobs, runs, operations, schema, setters, now: () => time,
     createUserMessage: input => { onNotice?.(); return { ...input, id: `message-${++serial}` }; },
-    authority: { actor: async input => ({ ...input, ownerSessionId: 'owner', workspaceId: 'workspace', workspaceCreatedAt: 'one' }), workspace: () => workspace, visible() {},
+    authority: { actor: async input => ({ ...input, ownerSessionId: 'owner', workspaceId: 'workspace', workspaceCreatedAt: 'one' }), workspace: () => { if (workspace.gone) throw new Error('workspace-registration-changed'); return workspace; }, visible() {},
       scope: async (_job, id) => { if (missing.includes(id)) throw new Error(`session ${id} is archived`); return {}; } },
     // Every minute, or once.
     timing: { prepare: rrule => ({ rrule, nextAt: time + MINUTE }),
-      advance: (job, now) => ({ occurrenceAt: now, nextAt: job.rrule === 'ONCE' ? null : job.nextAt + (Math.floor((now - job.nextAt) / MINUTE) + 1) * MINUTE }) } });
-  engine.configure({ clockRegistration: { changed() {} }, executors: { async preflight() {}, async collectContext() { return { text: 'UNTRUSTED', cursorBySession: {} }; },
-    async start(_job, run, _context, signal) {
+      advance: (job, now) => {
+        if (job.rrule === 'ONCE') return { occurrenceAt: job.nextAt, nextAt: null };
+        const occurrenceAt = job.nextAt + Math.floor((now - job.nextAt) / MINUTE) * MINUTE;
+        return { occurrenceAt, nextAt: occurrenceAt + MINUTE };
+      } } });
+  engine.configure({ clockRegistration: { changed() { onChanged?.(); } }, executors: { async preflight() {}, async collectContext() { return { text: 'UNTRUSTED', cursorBySession: {} }; },
+    async start(job, run, _context, signal) {
+      if (missing.includes(job.executor.sessionId)) throw new Error(`session ${job.executor.sessionId} is archived`);
       if (stuck) {
         starts.push({ id: run.id });
         await new Promise(resolve => signal.addEventListener('abort', resolve));
@@ -53,7 +59,7 @@ export async function diskHost(root, { time = START, cancel = 'cannot-cancel-saf
       }
       const { promise, resolve } = Promise.withResolvers();
       starts.push({ id: run.id, end: (reason = 'completed') => resolve({ reason, output: '' }) });
-      return { sessionId: 'owner', completion: promise, cancel: async () => {
+      return { sessionId: job.executor.sessionId ?? job.reusedSessionId ?? 'own', completion: promise, cancel: async () => {
         const disposition = Array.isArray(cancel) ? cancel.shift() : cancel;
         if (disposition === 'cancelled-owned') resolve({ reason: 'cancelled', output: '' });
         return { disposition };
@@ -66,9 +72,10 @@ export async function diskHost(root, { time = START, cancel = 'cannot-cancel-saf
   const change = (operation, id, more) => invoke(operation, { id, expectedRevision: jobs.get(id).revision, ...more });
   const due = () => engine.source.runDue({ now: time, signal: new AbortController().signal });
   let open = true;
-  return { jobs, runs, sent, logs, starts, opened, engine, setters, agents, until, invoke, change, due,
+  return { jobs, runs, operations, workspace, sent, logs, starts, opened, engine, setters, agents, until, invoke, change, due,
     create: async more => (await invoke('create', { spec: normalizeSpec({ title: 'Watch', instruction: 'Look', rrule: 'EVERY MINUTE', active: true,
       executor: { kind: 'existing', sessionId: 'owner' }, report: { sessionId: 'manager' }, ...more }) })).id,
+    onChanged: callback => { onChanged = callback; },
     setTime: value => { time = value; },
     /** Start the run that is due and leave it running. */
     async begin(id) {

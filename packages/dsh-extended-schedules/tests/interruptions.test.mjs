@@ -10,6 +10,8 @@ import { diskHost } from './disk-host.mjs';
 import { CUT, noticeText } from '../interruptions.js';
 
 const OLD_UNLOAD = 'Unresolved execution at unload; inspect history before resuming.';
+/** For a job that runs at the same time as another one. */
+const MANAGER = { kind: 'existing', sessionId: 'manager' };
 /** Hosts one after another on the same disk. */
 async function disk(t) {
   const root = await mkdtemp(join(tmpdir(), 'extended-interruptions-'));
@@ -125,7 +127,7 @@ test('a job that a person paused during the run stays paused', async t => {
 });
 
 test('jobs that an older version paused stay paused; only the one it paused just now is announced', async t => {
-  const d = await disk(t), first = await d.start(), ids = [await first.create(), await first.create()];
+  const d = await disk(t), first = await d.start(), ids = [await first.create(), await first.create({ executor: MANAGER })];
   await first.begin(ids[0]); await first.until(() => first.starts.length === 2);
   const runIds = ids.map(id => first.jobs.get(id).activeRunId);
   // What the older version stores: at its stop, and at its next start.
@@ -155,7 +157,7 @@ test('report session gone: the owner session is told; both gone: no error and no
 });
 
 test('a session that cannot be opened stops neither the other notices nor the start', async t => {
-  const d = await disk(t), first = await d.start(), ids = [await first.create(), await first.create({ report: {} })];
+  const d = await disk(t), first = await d.start(), ids = [await first.create(), await first.create({ executor: MANAGER, report: {} })];
   await first.begin(ids[0]); await first.until(() => first.starts.length === 2);
   const runId = first.jobs.get(ids[0]).activeRunId; await first.close();
   const next = await d.start({ time: first.now() + 1000 });
@@ -182,7 +184,7 @@ test('a stop while a run is still starting is an interruption like any other', a
 });
 
 test('why a job is off survives another stop before the notice', async t => {
-  const d = await disk(t); let host = await d.start(); const id = await host.create(), old = await host.create();
+  const d = await disk(t); let host = await d.start(); const id = await host.create(), old = await host.create({ executor: MANAGER });
   for (let i = 0; i < 3; i++) ({ next: host } = await cutOnce(d, host, id));
   // The older version stopped during a run of the other job.
   await host.close(); host = await d.start({ time: host.now() });
