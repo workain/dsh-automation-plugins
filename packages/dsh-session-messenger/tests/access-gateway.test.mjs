@@ -113,6 +113,27 @@ test('list_workspace_sessions returns exactly the sessions the Gateway returns t
   }
 })
 
+test('list: two people see only what both may see', async (t) => {
+  const h = await gatewayHost(t), access = h.ctx.remoteAccess, decide = access.decide.bind(access)
+  // Stand-in: a session that the member may not see. Today everyone in an organization sees the same ones.
+  access.decide = request => request.principal.subjectId === MEMBER && request.resources[0].id === 'target' ? { kind: 'deny', reason: 'private' } : decide(request)
+  for (const [people, expected] of [[[admin], ['caller', 'target']], [[member], ['caller']], [[admin, member], ['caller']], [[member, admin], ['caller']]]) {
+    h.turn(h.caller, ...people.map(byPerson))
+    assert.deepEqual((await h.call(h.caller, 'list')).sessions.map(row => row.sessionId), expected)
+  }
+})
+
+test('list: a session that leaves the scope while the titles load is not returned', async (t) => {
+  const h = await gatewayHost(t), query = h.ctx.sessionQuery, { readTitleSnapshots } = query
+  h.turn(h.caller, byPerson(member))
+  query.readTitleSnapshots = async (ids) => {
+    assert.ok(ids.includes('target'))
+    h.ctx.tenantScope.put({ tenantId: '3', sessionIds: ['caller'], workspaceIds: ['workspace-1'], roles: {}, fetchedAtMs: Date.now() })
+    return await readTitleSnapshots(ids)
+  }
+  assert.deepEqual((await h.call(h.caller, 'list')).sessions.map(row => row.sessionId), ['caller'])
+})
+
 test('a hidden session, a hidden archived one and an unknown id give the same answer', async (t) => {
   const h = await gatewayHost(t)
   h.archived.push('hidden-archived')

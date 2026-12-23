@@ -277,11 +277,34 @@ test('more messages in one turn than are kept: refused, also when a person wrote
   assert.deepEqual(await outcomes(h, h.b, h.a), all('ok'))
 })
 
-test('a `via` message of no person is refused, and later schedules still act for the owner', async (t) => {
+test('a `via` message of a Telegram sender has their rights, and later schedules still act for the owner', async (t) => {
+  const queued = id => ({ ...telegram(id), via: 'agent' })
   const h = await ready(t)
   h.turn(h.a, byPerson(member))
-  h.turn(h.a, { ...telegram('66'), via: 'agent' }); assert.deepEqual(await outcomes(h, h.a, h.b), NOBODY)
+  h.turn(h.a, queued('66')); assert.deepEqual(await outcomes(h, h.a, h.b), NOBODY)
   h.turn(h.a, { kind: 'schedule' }); assert.deepEqual(await outcomes(h, h.a, h.b), all('ok'))
+  const single = await ready(t, { tenancy: false, config: { ownerTelegramIds: ['55'] } })
+  for (const [id, expected] of [['55', all('ok')], ['66', NOBODY]]) {
+    single.turn(single.a, { kind: 'user' })
+    single.turn(single.a, queued(id)); assert.deepEqual(await outcomes(single, single.a, single.b), expected, id)
+    single.turn(single.a, { kind: 'schedule' }); assert.deepEqual(await outcomes(single, single.a, single.b), all('ok'))
+  }
+})
+
+test('two people with different rights: the refusal of either one counts', async (t) => {
+  const h = await ready(t)
+  h.policy({ ...LISTED, memberArchive: false })
+  h.turn(h.a, byPerson(admin)); assert.equal((await outcomes(h, h.a, h.b)).archive, 'ok')
+  for (const people of [[admin, member], [member, admin]]) {
+    h.turn(h.a, ...people.map(byPerson))
+    assert.deepEqual(await outcomes(h, h.a, h.b), { ...all('ok'), archive: 'tenant-admin-required' })
+  }
+})
+
+test('an identity plugin that cannot say who is absent is named as the reason', async () => {
+  const { vet } = await import('../acting.js')
+  const identity = { organizationId: '3', currentRole: () => 'tenant-member' }
+  assert.throws(() => vet({ tenantId: '3', subjectId: MEMBER, roles: ['tenant-member'] }, { policy: { stoppedPeople: [], absentDays: 7 }, identity, now: 0 }), { code: 'identity-plugin-too-old' })
 })
 
 test('an agent in a loop does not fill the log', async (t) => {

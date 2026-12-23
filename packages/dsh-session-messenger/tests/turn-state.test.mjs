@@ -42,7 +42,7 @@ test('authors are listed once each, and too many of them overflow', () => {
 
 test('`via` with any value is not a person writing, context names nobody, a replacing message is ignored', () => {
   for (const via of [undefined, null, false, '', 'session', {}]) {
-    assert.deepEqual(say(start(), signed('1', { via })).authors, [{ from: 'via', person: person('1') }])
+    assert.deepEqual(say(start(), signed('1', { via })).authors, [{ from: 'via', by: { from: 'person', person: person('1') } }])
   }
   const started = start()
   assert.equal(say(started, { kind: 'runtime-context' }), started)
@@ -50,11 +50,12 @@ test('`via` with any value is not a person writing, context names nobody, a repl
   assert.deepEqual(say(started, { kind: 'something-new' }).authors, [{ from: 'timer', source: 'other' }])
 })
 
-test('`via` with a principal that is no person: nobody, and the owner stays', () => {
+test('a `via` message keeps the kind of its principal, and the owner stays', () => {
   const owned = say(start(), signed('1'))
-  for (const principal of [{ kind: 'telegram-user', id: '5' }, { kind: 'owner' }, null, 'x', { kind: 'tenant' }]) {
-    const state = say(start(owned, 2), { kind: 'user', principal, via: 'agent' })
-    assert.deepEqual(state.authors, [{ from: 'nobody' }]); assert.equal(state.owner, owned.owner)
+  for (const [source, by] of [[{ principal: { kind: 'telegram-user', id: '5' } }, { from: 'telegram', id: '5' }], [{ rpcId: 'telegram:1:2' }, { from: 'telegram', id: null }],
+    [{ principal: { kind: 'owner' } }, { from: 'stranger' }], [{ principal: null }, { from: 'stranger' }], [{ principal: { kind: 'tenant' } }, { from: 'stranger' }], [{}, null]]) {
+    const state = say(start(owned, 2), { kind: 'user', ...source, via: 'agent' })
+    assert.deepEqual(state.authors, [{ from: 'via', by }]); assert.equal(state.owner, owned.owner)
   }
 })
 

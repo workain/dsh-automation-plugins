@@ -25,20 +25,24 @@ function tenantPerson(principal) {
   return { tenantId: principal.tenantId, subjectId: principal.subjectId, roles }
 }
 
+/** Who a message of a person's kind names. */
+function writerOf({ principal, rpcId }) {
+  const person = tenantPerson(principal)
+  if (person) return { from: 'person', person }
+  if (principal?.kind === 'telegram-user') return { from: 'telegram', id: name(principal.id) ? principal.id : null }
+  if (principal !== undefined) return { from: 'stranger' }
+  // The Telegram bot marks its request ids, also where it does not know the sender.
+  if (typeof rpcId === 'string' && /^telegram(-post)?:/.test(rpcId)) return { from: 'telegram', id: null }
+  return { from: 'local' }
+}
+
 /** Read one message source. `undefined` means context, which names nobody. */
 function authorOf(source) {
   const kind = source?.kind
   if (kind === 'user' || kind === 'retry') {
-    const { principal } = source
-    const person = tenantPerson(principal)
+    const writer = writerOf(source)
     // Any value of `via` means that this person did not write the message themselves.
-    if (Object.hasOwn(source, 'via')) return principal === undefined || person ? { from: 'via', person: person ?? null } : { from: 'nobody' }
-    if (person) return { from: 'person', person }
-    if (principal?.kind === 'telegram-user') return { from: 'telegram', id: name(principal.id) ? principal.id : null }
-    if (principal !== undefined) return { from: 'stranger' }
-    // The Telegram bot marks its request ids, also where it does not know the sender.
-    if (typeof source.rpcId === 'string' && /^telegram(-post)?:/.test(source.rpcId)) return { from: 'telegram', id: null }
-    return { from: 'local' }
+    return Object.hasOwn(source, 'via') ? { from: 'via', by: writer.from === 'local' ? null : writer } : writer
   }
   if (kind === 'webhook') return { from: 'webhook', source: name(source.source) ? source.source : null }
   if (CONTEXT_KINDS.has(kind)) return undefined
@@ -52,7 +56,8 @@ function remember(owner, author) {
   if (WRITERS.has(author.from)) return { ...owner, writer: author, local: false }
   if (author.from === 'local') return owner.local ? owner : { ...owner, local: true }
   if (author.from === 'webhook' && owner.webhook === null) return { ...owner, webhook: author.source }
-  if (author.from === 'via' && author.person) return { ...owner, via: author.person }
+  // Such a message never replaces the writer. Its person stands in only where nobody else is known.
+  if (author.from === 'via' && author.by?.from === 'person') return { ...owner, via: author.by.person }
   return owner
 }
 
@@ -92,8 +97,7 @@ export function turnStateSchema(z) {
     z.object({ from: z.literal('stranger') }).strict(),
   ]
   const author = z.union([...writer,
-    z.object({ from: z.literal('via'), person: person.nullable() }).strict(),
-    z.object({ from: z.literal('nobody') }).strict(),
+    z.object({ from: z.literal('via'), by: z.union(writer).nullable() }).strict(),
     z.object({ from: z.literal('local') }).strict(),
     z.object({ from: z.literal('webhook'), source: text.nullable() }).strict(),
     z.object({ from: z.literal('timer'), source: z.enum(['schedule', 'goal', 'other']) }).strict()])

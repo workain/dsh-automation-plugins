@@ -56,8 +56,7 @@ export function actorsOf(state, { host, policy, organizationId, rowOf, origin })
   for (const author of state.authors) {
     switch (author.from) {
       case 'person': case 'telegram': case 'stranger': add(written(author)); person = true; break
-      case 'via': add(author.person ? [author.person] : owner()); sources.add('session-message'); break
-      case 'nobody': nobody(); break
+      case 'via': add(author.by ? written(author.by) : owner()); sources.add('session-message'); break
       case 'webhook': add(webhook(author.source)); sources.add('webhook'); break
       case 'local':
         // On a tenancy Host this is `/plan`, a mod, ACP or the SDK: nobody signed it.
@@ -110,7 +109,9 @@ export function vet(actor, { policy, identity, now }) {
   // Someone without a role that these tools know gets nothing, reads included.
   if (roles.some(role => !Object.hasOwn(RANK, role ?? ''))) refuse('person-without-role')
   const role = roles.reduce((low, next) => RANK[next] < RANK[low] ? next : low)
-  const seen = identity.lastSeenAtMs?.({ tenantId, subjectId })
+  // Before 0.3.1 identity cannot say when somebody was last here.
+  if (identity.lastSeenAtMs === undefined) refuse('identity-plugin-too-old')
+  const seen = identity.lastSeenAtMs({ tenantId, subjectId })
   if (seen === undefined || now - seen > policy.absentDays * DAY) refuse('person-absent')
   return { role: role === 'tenant-admin' ? 'admin' : 'member', principal: { kind: 'tenant', tenantId, subjectId, roles: [role] },
     record: { tenantId, subjectId, roles: [role] } }
