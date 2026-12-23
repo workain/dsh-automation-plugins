@@ -5,13 +5,53 @@ export function addedFields(z) {
   const actor = z.union([z.object({ owner: z.literal(true) }).strict(),
     z.object({ tenantId: text, subjectId: text, roles: z.array(text).max(8) }).strict()])
   return { actors: z.array(actor).min(1).max(64).optional(), rootTurns: z.array(text).min(1).max(128).optional(),
+    createRootTurns: z.array(text).min(1).max(128).optional(), counted: z.literal(true).optional(),
     sources: z.array(z.enum(['schedule', 'goal', 'webhook', 'session-message', 'other'])).max(5).optional() }
 }
 
 /** What a ledger row keeps of the people, sources and root turns behind it. */
-export function recordOf(acting) {
+function record(acting, rootTurns) {
   const actors = new Map(acting.people.map(({ record }) => [JSON.stringify(record), record]))
-  return { actors: [...actors.values()], sources: acting.sources, rootTurns: acting.rootTurns }
+  return { actors: [...actors.values()], sources: acting.sources, rootTurns }
+}
+export const recordOfOperation = acting => record(acting, acting.rootTurns)
+/**
+ * `counted`: a session's message, or something that counts like one, started the turn that sent this message.
+ * `createRootTurns`: a person or a timer that joins a request starts new counts for messages, but not for creates.
+ */
+export const recordOfMessage = acting => ({ ...record(acting, acting.messageRoots), ...(acting.counted ? { counted: true } : {}),
+  ...(acting.rootTurns.some(root => !acting.messageRoots.includes(root)) ? { createRootTurns: acting.rootTurns } : {}) })
+
+/** How many counted messages one root turn allows between two sessions, both directions together (design 3.6). */
+export const MESSAGES_PER_PAIR = 4
+
+/**
+ * Why this turn may not send to that session any more. A turn that a person, a timer or a webhook started is never
+ * limited here. Rows whose outcome is unknown count, refused ones do not.
+ */
+export function messageLimit(table, acting, from, to) {
+  if (!acting.counted) return undefined
+  const total = new Map(acting.messageRoots.map(root => [root, 0])), pair = new Map(total)
+  for (const [, row] of table.entries()) {
+    if (!row.counted || row.status === 'rejected') continue
+    const between = (row.sender === from && row.target === to) || (row.sender === to && row.target === from)
+    for (const root of row.rootTurns) if (total.has(root)) {
+      total.set(root, total.get(root) + 1)
+      if (between) pair.set(root, pair.get(root) + 1)
+    }
+  }
+  if (Math.max(...pair.values()) >= MESSAGES_PER_PAIR) return 'pair-message-limit'
+  return Math.max(...total.values()) >= acting.policy.limits.messagesPerRootTurn ? 'message-budget' : undefined
+}
+
+/** Whether one of the root turns behind this turn has used up its sessions. Archiving one gives nothing back. */
+export function createLimitReached(table, acting) {
+  const counts = new Map(acting.rootTurns.map(root => [root, 0]))
+  for (const [, row] of table.entries()) {
+    if (row.kind !== 'create' || row.status === 'rejected') continue
+    for (const root of row.rootTurns ?? []) if (counts.has(root)) counts.set(root, counts.get(root) + 1)
+  }
+  return Math.max(...counts.values()) >= acting.policy.limits.createsPerRootTurn
 }
 
 const SETTLED = new Set(['accepted', 'completed', 'rejected'])
@@ -24,7 +64,7 @@ const EVERY = 60 * 60 * 1000
 export function createPruning(table, keep = () => false) {
   let last = -Infinity
   return async (days, now) => {
-    if (now - last < EVERY) return
+    if (now >= last && now - last < EVERY) return
     const before = now - days * 24 * EVERY
     const old = [...table.entries()].filter(([, row]) => SETTLED.has(row.status) && row.createdAt < before && !keep(row)).map(([key]) => key)
     if (old.length > 0) await table.deleteMany(old)

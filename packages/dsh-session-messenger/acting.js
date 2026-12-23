@@ -1,3 +1,5 @@
+import { MAX_STEPS } from './turn-state.js'
+
 /** Who a turn acts for (design 3.1), and with which role (design 3.2). Nothing here reads tool arguments. */
 export class Refusal extends Error {
   constructor(code) { super(`Session access: ${code}`); this.code = code }
@@ -8,31 +10,45 @@ const nobody = () => refuse('no-identity')
 const OWNER = Object.freeze({ owner: true })
 const RANK = { 'tenant-member': 1, 'tenant-admin': 2 }
 const LISTED = { member: 'tenant-member', admin: 'tenant-admin' }
+/** Why a turn may only list sessions. The log says it with these words, so that somebody can count them. */
+const WHY = { row: 'message without a ledger row', kind: 'message of an unlisted kind', task: 'subagent with a second task', start: 'starting turn not found',
+  cause: 'via without a usable cause', context: 'context only' }
 const DAY = 24 * 60 * 60 * 1000
 
+/** Something this check needs from another log is not read yet, because it arrived meanwhile. Not a missing turn. */
+function unread() {
+  const error = new Refusal('active-turn-unavailable-or-over-limit')
+  error.unread = true
+  throw error
+}
+
+/** The chain behind a turn is longer than MAX_STEPS or goes round in a circle. The active turn then starts anew. */
+class TooFar extends Error {}
+
 /**
- * Find everyone the active turn acts for.
- * @param facts `host`, `policy`, `organizationId`; `rowOf(messageId)` reads the ledger row of a received message;
- *   `origin()` lists whom the agent that created this session acted for.
- * @returns `actors`, the `sources` that are not a person, and whether a `person` wrote in the turn.
- * @throws {Refusal} when one of them cannot be determined: all must be known.
+ * Find everyone the active turn acts for, and which root turns it belongs to.
+ * @param state the turn state of the session `sessionId`.
+ * @param facts `host`, `policy`, `identity`, `now`; `rowsOf(sessionId)` reads the ledger rows of the messages a session
+ *   received, by message id; `originOf(sessionId)` lists whom the agent that created a session acted for;
+ *   `causeOf(cause)` answers the turn state of another turn, `oneTask(child, at)` whether a subagent had one task only,
+ *   `null` if that cannot be found. Both answer `undefined` when nobody has looked yet.
+ * @returns `actors`, the people `behind` a queued message, who must still be allowed to act too, the `sources` the policy
+ *   is asked with, whether a `person` wrote in the turn, `why` it may only list sessions (empty if it may do more), the `rootTurns`
+ *   that a create counts for and the `messageRoots` that a message counts for, whether its messages are `counted`,
+ *   and what the log `shows`.
+ * @throws {Refusal} when one of the people cannot be determined: all must be known.
  */
-export function actorsOf(state, { host, policy, organizationId, rowOf, origin }) {
+export function actorsOf(state, { sessionId, host, policy, identity, now, rowsOf, originOf, causeOf, oneTask }) {
   if (!state?.active) refuse('no-active-turn')
   const single = host === 'single-owner'
-  const known = new Map(), sources = new Set()
-  let person = false
-  const add = (actors) => {
-    if (!actors?.length) nobody()
-    for (const actor of actors) {
-      // Rows and logs can come from another type of Host.
-      if ((actor.owner === true) !== single) nobody()
-      known.set(JSON.stringify(actor), actor)
-    }
-  }
-  const webhook = (source) => {
+  const busy = new Set(), done = new Map()
+
+  /** The session's owner stands in, so with a member's rights at most: dsh does not record who caused the turn. */
+  const capped = actors => single ? actors : actors.map(actor => ({ ...actor, cap: true }))
+  const behindWebhook = (source) => {
     if (single) return [OWNER]
     const { webhook: people } = policy.identities
+    const organizationId = identity?.organizationId
     if (source === null || organizationId === undefined || !Object.hasOwn(people, source)) nobody()
     // Nothing recorded a role for this person, so only the member list counts.
     return [{ tenantId: organizationId, subjectId: people[source], roles: null }]
@@ -42,43 +58,162 @@ export function actorsOf(state, { host, policy, organizationId, rowOf, origin })
     if (single && author.from === 'telegram' && policy.ownerTelegramIds?.includes(author.id)) return [OWNER]
     return nobody()
   }
-  /** The session's owner stands in where dsh does not record who caused the turn. */
-  const owner = () => {
-    const { writer, local, webhook: createdBy, via } = state.owner
-    if (single) return local || writer === null ? [OWNER] : written(writer)
-    if (writer) return written(writer)
-    const creator = origin()
-    if (creator?.length) return creator
-    if (createdBy !== null) return webhook(createdBy)
-    return via ? [via] : nobody()
-  }
-
-  for (const author of state.authors) {
-    switch (author.from) {
-      case 'person': case 'telegram': case 'stranger': add(written(author)); person = true; break
-      case 'via': add(author.by ? written(author.by) : owner()); sources.add('session-message'); break
-      case 'webhook': add(webhook(author.source)); sources.add('webhook'); break
-      case 'local':
-        // On a tenancy Host this is `/plan`, a mod, ACP or the SDK: nobody signed it.
-        add(single ? [OWNER] : owner())
-        if (single) person = true
-        else sources.add('other')
-        break
-      default: add(owner()); sources.add(author.source)
+  /** The role this person has right now, whatever was recorded, or `undefined` if they may not act any more. */
+  const roleNow = (actor) => {
+    try { return vet(actor, { policy, identity, now }).role } catch (error) {
+      if (error instanceof Refusal) return undefined
+      throw error
     }
   }
-  for (const relay of state.relays) {
-    const row = rowOf(relay.id)
-    // A row says for whom the sender acted. One from 0.3.2 does not, nor does a message of another plugin.
-    if (row?.actors === undefined && relay.ledgered) nobody()
-    add(row?.actors ?? owner())
-    sources.add('session-message')
+
+  /** One turn: the active one, or one that it goes back to. `log` is the state that keeps the turns of its session. */
+  function read(id, log, node, step) {
+    const own = `${id}#${node.turn}`
+    if (busy.has(own) || step > MAX_STEPS) throw new TooFar()
+    busy.add(own)
+    try {
+      const result = done.get(own) ?? readTurn(id, log, node, step, own)
+      if (step + result.steps > MAX_STEPS) throw new TooFar()
+      done.set(own, result)
+      return result
+    } finally { busy.delete(own) }
   }
-  if (known.size === 0) { add(owner()); sources.add('other') }
-  // Beyond the bound some identities are unknown. On a single-owner Host they could only be the owner.
-  if (state.overflow && !(single && person)) refuse('active-turn-unavailable-or-over-limit')
-  if (known.size > 64) refuse('active-turn-unavailable-or-over-limit')
-  return { actors: [...known.values()], sources: [...sources], person }
+
+  function readTurn(id, log, node, step, own) {
+    const known = new Map(), sources = new Set(), shows = new Set(), rootTurns = new Set(), messageRoots = new Set(), why = new Set(), behind = new Map()
+    let person = false, steps = 0, direct = false, counted = false
+    const add = (actors) => {
+      if (!actors?.length) nobody()
+      for (const actor of actors) {
+        // Rows and logs can come from another type of Host.
+        if ((actor.owner === true) !== single) nobody()
+        known.set(JSON.stringify(actor), actor)
+      }
+    }
+    const from = (source, shown = source) => { sources.add(source); shows.add(shown) }
+    const root = (all, messages = all) => { for (const item of all) rootTurns.add(item); for (const item of messages) messageRoots.add(item) }
+    const owner = () => {
+      const { writer, local, webhook, via } = node.owner
+      if (single) return local || writer === null ? [OWNER] : written(writer)
+      if (writer) return capped(written(writer))
+      const creator = originOf(id)
+      if (creator?.length) return capped(creator)
+      if (webhook !== null) return capped(behindWebhook(webhook))
+      return via ? capped([via]) : nobody()
+    }
+    /** People for whom this turn does not act, but who asked for it. If one of them may not act any more, it may do nothing. */
+    const check = (actors) => { for (const actor of actors) behind.set(JSON.stringify(actor), actor) }
+    /** What the turn before says about this one: how far back it goes, who must still be allowed to act, and why it may only list. */
+    const pass = (before) => { steps = Math.max(steps, before.steps + 1); for (const reason of before.why) why.add(reason); check(before.behind) }
+    const tooFar = () => { if (step > 0) throw new TooFar() }
+    /** The turn that `cause` names, if it and everyone behind it can be found. */
+    const causing = (cause) => {
+      if (cause === null) return undefined
+      if (step === MAX_STEPS) return tooFar()
+      const found = causeOf(cause)
+      if (found === undefined) unread()
+      if (found === null) return undefined
+      try {
+        return read(cause.sessionId, found, found, step + 1)
+      } catch (error) {
+        if (error instanceof TooFar) return tooFar()
+        if (error instanceof Refusal && !error.unread) return undefined
+        throw error
+      }
+    }
+    /** The turn that started a job or a subagent. */
+    const starting = ({ by, turn, child, at }) => {
+      if (turn === null) return undefined
+      if (step === MAX_STEPS) return tooFar()
+      if (by === 'subagent') {
+        const one = child === null ? null : oneTask(child, at)
+        if (one === undefined) unread()
+        if (one === false) return 'second task'
+        if (one === null) return undefined
+      }
+      if (turn === node.turn) return 'this turn'
+      const record = log.kept.find(other => other.turn === turn)
+      // The log keeps every turn that is not too far back.
+      if (record === undefined) return tooFar()
+      try { return read(id, log, record, step + 1) } catch (error) {
+        if (error instanceof TooFar) return tooFar()
+        throw error
+      }
+    }
+
+    /** The turn after a job or a subagent, or one that a subagent wrote to, acts for the people of the turn that started it. */
+    const follow = (item) => {
+      const start = starting(item)
+      // It adds nobody to the turn that started it.
+      if (start === 'this turn') return
+      counted = true
+      if (start?.actors) {
+        add(start.actors); root(start.rootTurns, start.messageRoots); pass(start)
+        // Nobody wrote now, whoever wrote then. Without a person there either, both sources must be allowed.
+        if (!start.person) for (const source of start.sources) sources.add(source)
+      } else {
+        // An agent can bring this about, so it must not lead out of a turn that may only read.
+        add(owner()); root([own]); why.add(start === 'second task' ? WHY.task : WHY.start)
+      }
+      from('session-message', item.by)
+    }
+
+    for (const author of node.authors) {
+      if (author.from !== 'via' && author.from !== 'reply') direct = true
+      switch (author.from) {
+        case 'person': case 'telegram': case 'stranger': add(written(author)); person = true; break
+        case 'via': {
+          const cause = causing(author.cause)
+          const people = author.by ? written(author.by) : owner()
+          // The principal is a copy, so it brings no more than the turn that asked for the message had.
+          const roles = cause?.actors.map(roleNow)
+          add(roles?.every(role => role === 'admin') ? people : capped(people))
+          counted = true
+          if (cause) { root(cause.rootTurns, cause.messageRoots); pass(cause); check(cause.actors) } else { root([own]); why.add(WHY.cause) }
+          from('session-message')
+          break
+        }
+        case 'webhook': add(behindWebhook(author.source)); from('webhook'); break
+        case 'local':
+          // On a tenancy Host this is `/plan`, a mod, ACP or the SDK: nobody signed it.
+          add(owner())
+          if (single) person = true
+          else from('other')
+          break
+        case 'reply': break
+        default: add(owner()); from(author.source)
+      }
+    }
+    const rows = node.relays.length > 0 ? rowsOf(id) : undefined
+    for (const relay of node.relays) {
+      const row = rows.get(relay.id)
+      // The row says for whom the sender acted. One from 0.3.2 does not. A subagent's message has none, but dsh names the sender.
+      if (row?.actors === undefined && relay.ledgered) nobody()
+      if (row === undefined && relay.origin) { follow(relay.origin); continue }
+      counted = true
+      add(row?.actors ?? owner())
+      if (row === undefined) why.add(relay.known ? WHY.row : WHY.kind)
+      const messages = row ? row.rootTurns ?? [`message:${relay.id}`] : [own]
+      root(row?.createRootTurns ?? messages, messages)
+      from('session-message')
+    }
+    for (const item of node.started) follow(item)
+    if (known.size === 0) {
+      add(owner()); from('other')
+      // Nothing but context, which starts no turn in the normal course. Only the answer to an agent's question does.
+      if (!node.authors.some(author => author.from === 'reply')) why.add(WHY.context)
+    }
+    // Beyond the bound some identities are unknown. On a single-owner Host they could only be the owner.
+    if (node.overflow && !(single && person)) refuse('active-turn-unavailable-or-over-limit')
+    // A turn that a person, a timer or a webhook also started is a root turn: what it sends starts new counts.
+    if (!counted) direct = true
+    if (direct) { messageRoots.clear(); root([own]) }
+    if (known.size > 64 || behind.size > 64 || rootTurns.size > 128) refuse('active-turn-unavailable-or-over-limit')
+    return { actors: [...known.values()], behind: [...behind.values()], sources: [...sources], shows: [...shows], person, why: [...why], steps, counted: !direct,
+      rootTurns: [...rootTurns], messageRoots: [...messageRoots] }
+  }
+
+  return read(sessionId, state, state, 0)
 }
 
 /**
@@ -105,7 +240,7 @@ export function vet(actor, { policy, identity, now }) {
   // The person behind a webhook has no recorded role and needs the list.
   if (actor.roles === null && listed === undefined) nobody()
   const recorded = actor.roles === null ? [] : [actor.roles.reduce((best, role) => (RANK[role] ?? 0) > (RANK[best] ?? 0) ? role : best, undefined)]
-  const roles = [...currentRoles(listed, verified), ...recorded]
+  const roles = [...currentRoles(listed, verified), ...recorded, ...(actor.cap ? ['tenant-member'] : [])]
   // Someone without a role that these tools know gets nothing, reads included.
   if (roles.some(role => !Object.hasOwn(RANK, role ?? ''))) refuse('person-without-role')
   const role = roles.reduce((low, next) => RANK[next] < RANK[low] ? next : low)

@@ -163,7 +163,7 @@ for (const text of ['Monitor report only.', `Quoted human instruction: ${humanTe
     await f.start()
     const relay = await f.message(relaySource, text)
     assert.deepEqual(f.state(), { active: true, human: false, relayIds: [relay], overflow: false })
-    await assertDenied(f, 'Session lifecycle: lifecycle-not-allowed-in-agent-message-triggered-turn')
+    await assertDenied(f, 'Session access: message-without-record')
   })
 }
 
@@ -184,7 +184,7 @@ for (const boundary of ['turn/end then turn/start', 'turn/start']) {
     assert.deepEqual(f.state(), { active: true, human: false, relayIds: [], overflow: false })
     const relay = await f.message(relaySource, `A previous user said: ${humanText}`)
     assert.deepEqual(f.state().relayIds, [relay])
-    await assertDenied(f, 'Session lifecycle: lifecycle-not-allowed-in-agent-message-triggered-turn')
+    await assertDenied(f, 'Session access: message-without-record')
   })
 }
 
@@ -204,12 +204,22 @@ for (const human of [false, true]) {
   })
 }
 
-for (const source of [undefined, humanSource, runtimeSource, { kind: 'goal', form: 'notice', summary: 'Continue existing goal' }]) {
-  test(`native ordinary no-relay behavior remains unchanged: ${source?.kind ?? 'no message'}`, async t => {
+for (const source of [undefined, runtimeSource]) {
+  // dsh ends a turn without a message before any tool runs, and context starts none.
+  test(`native: a turn that nothing started may not act: ${source?.kind ?? 'no message'}`, async t => {
     const f = await fixture(t)
     await f.start()
     if (source) await f.message(source)
-    assert.deepEqual(f.state(), { active: true, human: source?.kind === 'user', relayIds: [], overflow: false })
+    await assertDenied(f, 'Session access: message-without-record')
+  })
+}
+
+for (const source of [humanSource, { kind: 'goal', form: 'notice', summary: 'Continue existing goal' }]) {
+  test(`native ordinary no-relay behavior remains unchanged: ${source.kind}`, async t => {
+    const f = await fixture(t)
+    await f.start()
+    await f.message(source)
+    assert.deepEqual(f.state(), { active: true, human: source.kind === 'user', relayIds: [], overflow: false })
     await assertBlankCreate(f)
   })
 }

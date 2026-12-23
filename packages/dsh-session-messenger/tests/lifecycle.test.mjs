@@ -157,9 +157,9 @@ for(const kind of ['create','archive'])test(`${kind} remains allowed for a direc
  const f=fixture();Object.assign(f.turn,turnOf({person:true,relays:['monitor-report']}));
  const result=await f.run(kind);assert.equal(result.status,'completed');
 });
-for(const kind of ['create','archive'])test(`${kind} relay-only context still cannot grant permission`,async()=>{
+for(const kind of ['create','archive'])test(`${kind} relay-only context that the ledger does not know grants no permission`,async()=>{
  const f=fixture();Object.assign(f.turn,turnOf({relays:['monitor-report']}));
- await fails(()=>f.run(kind),'lifecycle-not-allowed-in-agent-message-triggered-turn');noNative(f);
+ await assert.rejects(async()=>f.run(kind),{message:'Session access: message-without-record'});noNative(f);
 });
 test('a contextual flood cannot revoke a genuine direct user request',async()=>{
  const f=fixture();Object.assign(f.turn,turnOf({person:true,relays:Array(64).fill('context'),overflow:true}));
@@ -292,11 +292,11 @@ for (const status of ['reserved', 'completed', 'unknown', 'rejected']) test(`sto
 
 for (const [name, setup] of [
   ['inactive', f => { f.turn.active = false }], ['missing state', f => f.readTurnState.mock.mockImplementation(() => undefined)],
-  ['overflow', f => { f.turn.overflow = true }], ['relay driven', f => Object.assign(f.turn, turnOf({ relays: ['relay-message'] }))],
+  ['overflow', f => { Object.assign(f.turn, turnOf({ person: false, overflow: true })) }], ['relay driven', f => Object.assign(f.turn, turnOf({ relays: ['relay-message'] }))],
 ]) test(`${name} turn rejects lifecycle actions`, async () => {
   const f = fixture(); setup(f)
   const message = { inactive: 'Session access: no-active-turn', 'missing state': 'Session access: no-active-turn',
-    overflow: 'Session access: active-turn-unavailable-or-over-limit', 'relay driven': 'Session lifecycle: lifecycle-not-allowed-in-agent-message-triggered-turn' }[name]
+    overflow: 'Session access: active-turn-unavailable-or-over-limit', 'relay driven': 'Session access: message-without-record' }[name]
   for (const kind of ['create', 'archive']) await assert.rejects(async () => await f.run(kind), { message })
   noNative(f); assert.equal(f.rows.size, 0)
 })

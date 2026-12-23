@@ -1,5 +1,6 @@
 import { actorsOf, Refusal, vet } from './acting.js'
 import { noPersonPolicy } from './policy-file.js'
+import { hadOneTask, MAX_STEPS, origins, turnAt } from './turn-state.js'
 
 const session = id => ({ kind: 'session', id })
 /**
@@ -17,12 +18,14 @@ export const REQUESTS = {
 }
 const LOG_EVERY = 10 * 60 * 1000
 const LOG_KEYS = 1000
+const LOOKUPS = 1000
 const OPERATION = { list: 'read', send: 'send', create: 'create', archive: 'archive' }
 
 /**
  * The rights check in front of every tool. It can only refuse; every other check of the messenger stays.
  * @param hostType answers `tenancy`, `single-owner` or `undefined`.
  * @param policies one reader of the current policy per type of Host.
+ * @param readTurnState reads the turn state of a session.
  * @param receivedBy reads the ledger rows of the messages a session received, by message id.
  * @param originOf lists whom the agent that created a session acted for.
  */
@@ -34,6 +37,58 @@ export function createAccess(ctx, { hostType, policies, readTurnState, receivedB
     return decision.kind === 'allow' ? undefined : decision.reason ?? 'no-allow'
   }
 
+  // What other logs say: the turn behind a queued message, and whether a subagent had one task only.
+  const lookups = new Map()
+  const causeKey = ({ sessionId, turn }) => `turn ${sessionId}#${turn}`
+  const childKey = (id, at) => `child ${id}@${at}`
+
+  async function look(key, sessionId, signal, read) {
+    if (lookups.get(key)?.final) return lookups.get(key).value
+    let found = { value: null, final: false }
+    try { found = await ctx.sessionQuery.inspectSession(sessionId, read, signal) } catch { signal?.throwIfAborted() }
+    lookups.delete(key)
+    if (lookups.size >= LOOKUPS) lookups.delete(lookups.keys().next().value)
+    lookups.set(key, found)
+    return found.value
+  }
+
+  /**
+   * Read everything from other logs that the active turn depends on. The checks that follow are synchronous, so this
+   * runs once at the start of each tool call. Something that is not found is no error; `actorsOf` decides.
+   */
+  async function prepare(agent, signal) {
+    const state = readTurnState(agent.session)
+    if (!state?.active) return
+    const seen = new Set()
+    let level = [{ id: agent.id, log: state, node: state }]
+    for (let step = 0; step < MAX_STEPS && level.length > 0; step++) {
+      const next = []
+      const go = (id, log, node) => {
+        const key = `${id}#${node.turn}`
+        if (!seen.has(key)) { seen.add(key); next.push({ id, log, node }) }
+      }
+      for (const { id, log, node } of level) {
+        for (const { cause } of node.authors) {
+          if (!cause) continue
+          const found = await look(causeKey(cause), cause.sessionId, signal, (session) => {
+            // A subagent's turn does not say for whom it works.
+            const at = session.header.origin === 'subagent' ? undefined : turnAt(session, cause.turn)
+            return { value: at?.state ?? null, final: at?.ended === true }
+          })
+          if (found) go(cause.sessionId, found, found)
+        }
+        for (const { turn, child, at } of origins(node)) {
+          if (turn === null) continue
+          if (child !== null) await look(childKey(child, at), child, signal, session => ({
+            value: session.header.parentSession === id ? hadOneTask(session, at) : null, final: now() > at }))
+          const record = log.kept.find(other => other.turn === turn)
+          if (record) go(id, log, record)
+        }
+      }
+      level = next
+    }
+  }
+
   /** Who the active turn of this agent acts for, right now. Read again for every check; nothing is kept. */
   function resolve(agent) {
     const host = hostType()
@@ -42,12 +97,13 @@ export function createAccess(ctx, { hostType, policies, readTurnState, receivedB
     // Through ctx.get each time: a kept reference would go on answering after the plugin was reloaded.
     const identity = ctx.get('workainIdentity')
     const state = readTurnState(agent.session)
-    const rows = state?.relays.length ? receivedBy(agent.id) : new Map()
-    const turn = actorsOf(state, { host, policy, organizationId: identity?.organizationId,
-      rowOf: id => rows.get(id), origin: () => originOf(agent.id) })
-    const people = turn.actors.map(actor => about(actor, () => vet(actor, { policy, identity, now: now() })))
-    return { ...turn, host, policy, people, relayIds: state.relays.map(relay => relay.id),
-      rootTurns: rootTurnsOf(agent.id, state, rows) }
+    const turn = actorsOf(state, { sessionId: agent.id, host, policy, identity, now: now(),
+      rowsOf: receivedBy, originOf, causeOf: cause => lookups.get(causeKey(cause))?.value,
+      oneTask: (child, at) => lookups.has(childKey(child, at)) ? lookups.get(childKey(child, at)).value ?? null : undefined })
+    const vetted = actor => about(actor, () => vet(actor, { policy, identity, now: now() }))
+    turn.behind.forEach(vetted)
+    const people = turn.actors.map(vetted)
+    return { ...turn, host, policy, people }
   }
 
   function check(agent, tool, target) {
@@ -55,6 +111,12 @@ export function createAccess(ctx, { hostType, policies, readTurnState, receivedB
     const answers = acting.person ? [] : acting.sources.flatMap(source => acting.people.map(({ role }) =>
       noPersonPolicy(acting.policy, { source, operation: OPERATION[tool], role, workspaceId: target.workspaceId })))
     if (answers.includes('deny')) throw new Refusal(acting.policy.unknown ? 'policy-unavailable' : 'no-person-policy')
+    // Nobody knows whose work this turn is (acting.js says why), so the agent may see which sessions there are, but not
+    // act in the owner's name. The same holds for the turns that this one starts.
+    if (acting.why.length > 0 && !acting.person && tool !== 'list') {
+      for (const reason of acting.why) seldom('warn', `session ${agent.id} may only list sessions: ${reason}`)
+      throw new Refusal('message-without-record')
+    }
     for (const { principal, record } of acting.people) about(record, () => {
       const reason = decide(principal, REQUESTS[tool](target, acting.policy))
       if (reason !== undefined) throw new Refusal(reason)
@@ -77,7 +139,8 @@ export function createAccess(ctx, { hostType, policies, readTurnState, receivedB
   /** Write a line at most once per period, with the number left out. An agent in a loop must not fill the log. */
   function seldom(level, line) {
     const time = now(), last = written.get(line)
-    if (last && time - last.time < LOG_EVERY) { last.more++; return }
+    // A clock that was set back must not silence the line until it has caught up.
+    if (last && time >= last.time && time - last.time < LOG_EVERY) { last.more++; return }
     written.delete(line)
     if (written.size >= LOG_KEYS) written.delete(written.keys().next().value)
     written.set(line, { time, more: 0 })
@@ -92,6 +155,7 @@ export function createAccess(ctx, { hostType, policies, readTurnState, receivedB
   }
 
   return {
+    prepare,
     /** Refuse a turn that acts for nobody before anything is said about the session it names. */
     identify: (agent, tool) => { logged(agent, tool, () => resolve(agent)) },
     /**
@@ -102,7 +166,7 @@ export function createAccess(ctx, { hostType, policies, readTurnState, receivedB
     require(agent, tool, target, first = true) {
       const acting = logged(agent, tool, () => check(agent, tool, target))
       if (first && !acting.person) {
-        const line = `${tool} by session ${agent.id} for ${who(acting.people)}, without a person (${acting.sources.join(', ')})`
+        const line = `${tool} by session ${agent.id} for ${who(acting.people)}, without a person (${acting.shows.join(', ')})`
         // Only reads have no rate limit. Every other action is written each time.
         if (tool === 'list') seldom('info', line)
         else ctx.logger.info(`workspace-session-messenger: ${line}`)
@@ -113,13 +177,4 @@ export function createAccess(ctx, { hostType, policies, readTurnState, receivedB
     visible: (acting, agentId, sessionId) => (!acting.familyOnly || sessionId === agentId)
       && acting.people.every(({ principal }) => decide(principal, { action: 'session/list', resources: [session(sessionId)] }) === undefined),
   }
-}
-
-/** The root turns a turn belongs to: those of the messages that started it, or itself. */
-function rootTurnsOf(sessionId, state, rows) {
-  const own = `${sessionId}#${state.turn}`
-  const roots = new Set(state.relays.flatMap(relay => rows.get(relay.id)?.rootTurns ?? [own]))
-  if (state.authors.length > 0 || roots.size === 0) roots.add(own)
-  if (roots.size > 128) throw new Refusal('active-turn-unavailable-or-over-limit')
-  return [...roots]
 }

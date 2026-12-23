@@ -56,8 +56,8 @@ test('production apply registers four tools and prompt, and disposes both real d
     profileContext: { home: f.root }, storageDomain: f.facility,
     sessionProjections: { async register(definition) {
       assert.equal(definition.key, 'workspaceSessionMessengerTurn')
-      assert.deepEqual(definition.stateSchema.parse(definition.init()), { active: false, turn: null, relays: [], authors: [], overflow: false,
-        owner: { writer: null, local: false, webhook: null, via: null } })
+      assert.deepEqual(definition.stateSchema.parse(definition.init()), { active: false, turn: null, relays: [], authors: [], started: [], calls: [], overflow: false,
+        session: { id: null, inherited: 0 }, work: [], arrived: [], fired: [], kept: [], owner: { writer: null, local: false, webhook: null, via: null } })
       return { stateOf() { throw Error('not exercised') }, async dispose() {} }
     } },
     tools: { register(definition) {

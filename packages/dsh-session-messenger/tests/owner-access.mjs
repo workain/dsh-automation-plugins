@@ -22,7 +22,7 @@ export function ownerAccess(readTurnState, receipts) {
     originOf: () => undefined })
 }
 
-/** The state of a turn; `person` says that the owner wrote in it, `relays` are ids of session messages. */
-export const turnOf = ({ person = false, relays = [], ...rest } = {}) => ({ active: true, turn: 1, overflow: false,
-  relays: relays.map(id => ({ id, ledgered: false })), authors: person ? [{ from: 'local' }] : [],
+/** The state of a turn; `person` says that the owner wrote in it, as in any turn that no other message started; `relays` are ids of session messages. */
+export const turnOf = ({ relays = [], person = relays.length === 0, ...rest } = {}) => ({ active: true, turn: 1, overflow: false,
+  started: [], kept: [], relays: relays.map(id => ({ id, ledgered: false })), authors: person ? [{ from: 'local' }] : [],
   owner: { writer: null, local: person, webhook: null, via: null }, ...rest })

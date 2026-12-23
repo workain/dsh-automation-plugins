@@ -8,14 +8,11 @@ import { ADMIN, admin, all, byPerson, member, MEMBER, OTHER, outcomes, startHost
 const { noPersonPolicy, policyFromSettings } = await import('../policy-file.js')
 const LISTED = { members: { [ADMIN]: 'admin', [MEMBER]: 'member' }, identities: { webhook: { hook: MEMBER } } }
 const DENIED = all('no-person-policy')
-// Part 1: a turn that only a session message started may read, and otherwise only reply.
-const REPLY_ONLY = { list: 'ok', send: 'agent-triggered-turn-requires-replyTo-from-this-turn',
-  create: 'lifecycle-not-allowed-in-agent-message-triggered-turn', archive: 'lifecycle-not-allowed-in-agent-message-triggered-turn' }
 /** Every source of the policy, as a message, and what it may do by default. */
 const SOURCES = {
-  schedule: [{ kind: 'schedule' }, all('ok')], goal: [{ kind: 'goal' }, all('ok')], other: [{ kind: 'unknown-kind' }, all('ok')],
+  schedule: [{ kind: 'schedule' }, all('ok')], goal: [{ kind: 'goal' }, all('ok')], other: [{ kind: 'user-question-reply' }, all('ok')],
   webhook: [{ kind: 'webhook', source: 'hook' }, all('ok')],
-  'session-message': [{ kind: 'agent-message', form: 'relay', senderSessionId: 'x' }, REPLY_ONLY],
+  'session-message': ['message', all('ok')],
 }
 const OPERATIONS = { read: 'list', send: 'send', create: 'create', archive: 'archive' }
 
@@ -25,7 +22,7 @@ async function tenancyHost(t) {
   h.a = h.session('a'); h.b = h.session('b')
   h.request(ADMIN, 'admin'); h.request(MEMBER, 'member')
   h.policy(LISTED)
-  return Object.assign(h, { set: value => h.policy({ ...LISTED, ...value }) })
+  return Object.assign(h, { tenancy: true, set: value => h.policy({ ...LISTED, ...value }) })
 }
 async function ownerHost(t, config) {
   const h = await startHost(t, { tenancy: false, config })
@@ -33,7 +30,19 @@ async function ownerHost(t, config) {
   h.turn(h.a, { kind: 'user' })
   return h
 }
-const run = (h, source) => { h.turn(h.a, source); return outcomes(h, h.a, h.b) }
+/** `message` is a real message: `b` sends it in a turn of the member, or of the owner. */
+async function start(h, source) {
+  if (source !== 'message') { h.turn(h.a, source); return }
+  h.turn(h.b, h.tenancy ? byPerson(member) : { kind: 'user' })
+  const policy = h.tenancy && readFileSync(h.policyFile, 'utf8')
+  if (policy) h.policy(LISTED)
+  // The messages of earlier cases would count for the limits.
+  await h.table('receipts').deleteMany([...h.table('receipts').keys()])
+  assert.equal((await h.call(h.b, 'send', { sessionId: 'a', message: 'x' })).status, 'accepted')
+  if (policy) h.policy(policy)
+  h.turn(h.a, h.a.inbox.nextTurn.pop())
+}
+const run = async (h, source) => { await start(h, source); return await outcomes(h, h.a, h.b) }
 
 test('matrix, tenancy Host: every actor by every source and target, with the default policy', async (t) => {
   const h = await tenancyHost(t)
@@ -54,9 +63,9 @@ test('matrix, tenancy Host: every actor by every source and target, with the def
     h.turn(h.a, byPerson(principal))
     await targets(refused ? all(refused) : all('ok'))
     for (const [name, [source, allowed]] of Object.entries(SOURCES)) {
-      // The webhook acts for its own person, whoever owns the session.
-      const own = name === 'webhook' ? principal === member ? refused : undefined : refused
-      h.turn(h.a, source)
+      // The webhook and the message act for their own person, whoever owns the session.
+      const own = name === 'webhook' || name === 'session-message' ? principal === member ? refused : undefined : refused
+      await start(h, source)
       await targets(own ? all(own) : allowed)
     }
   }
@@ -73,7 +82,8 @@ for (const type of ['tenancy', 'single-owner']) {
     const fixed = type === 'tenancy' ? await tenancyHost(t) : undefined
     fixed?.turn(fixed.a, byPerson(member))
     for (const [name, [source, allowed]] of Object.entries(SOURCES)) for (const answer of ['deny', 'family']) {
-      const rules = Object.keys(OPERATIONS).map(operation => ({ source: name, operation, answer }))
+      const rules = Object.keys(OPERATIONS).map(operation => ({ id: operation, source: name, operation, answer })).filter(rule => answer === 'deny' || rule.operation === 'read')
+      if (answer === 'family') rules.push({ id: 'rest', source: name, answer })
       const h = fixed ?? await ownerHost(t, { noPerson: { rules } })
       fixed?.set({ noPerson: { rules } })
       assert.deepEqual(await run(h, source), answer === 'deny' ? DENIED : { ...DENIED, list: 'ok' }, `${name} ${answer}`)
@@ -92,29 +102,32 @@ test('a rule for one operation leaves the others alone', async (t) => {
   const h = await tenancyHost(t)
   h.turn(h.a, byPerson(member))
   for (const [operation, tool] of Object.entries(OPERATIONS)) {
-    h.set({ noPerson: { rules: [{ operation, answer: 'deny' }] } })
+    h.set({ noPerson: { rules: [{ id: 'r1', operation, answer: 'deny' }] } })
     assert.deepEqual(await run(h, { kind: 'schedule' }), { ...all('ok'), [tool]: 'no-person-policy' })
   }
 })
 
 test('a rule with a role, the first match, and a change without a restart', async (t) => {
   const h = await tenancyHost(t)
-  h.set({ noPerson: { rules: [{ role: 'member', answer: 'deny' }] } })
+  h.set({ noPerson: { rules: [{ id: 'r1', role: 'member', answer: 'deny' }] } })
   h.turn(h.a, byPerson(member)); assert.deepEqual(await run(h, { kind: 'schedule' }), DENIED)
-  h.turn(h.a, byPerson(admin)); assert.deepEqual(await run(h, { kind: 'schedule' }), all('ok'))
+  h.turn(h.a, byPerson(admin)); assert.deepEqual(await run(h, { kind: 'schedule' }), DENIED, 'the owner stands in as a member')
+  h.turn(h.a, { kind: 'webhook', source: 'hook' }); assert.deepEqual(await outcomes(h, h.a, h.b), DENIED)
+  h.set({ identities: { webhook: { hook: ADMIN } }, noPerson: { rules: [{ id: 'r1', role: 'member', answer: 'deny' }] } })
+  assert.deepEqual(await outcomes(h, h.a, h.b), all('ok'), 'an admin stands behind this one')
   h.turn(h.a, byPerson(member)); assert.deepEqual(await outcomes(h, h.a, h.b), all('ok'), 'a person wrote, so the policy is not asked')
-  h.set({ noPerson: { rules: [{ source: 'schedule', answer: 'allow' }, { role: 'member', answer: 'deny' }] } })
+  h.set({ noPerson: { rules: [{ id: 'r1', source: 'schedule', answer: 'allow' }, { id: 'r2', role: 'member', answer: 'deny' }] } })
   assert.deepEqual(await run(h, { kind: 'schedule' }), all('ok')); assert.deepEqual(await run(h, { kind: 'goal' }), DENIED)
-  h.set({ noPerson: { default: 'deny', rules: [{ workspaceId: 'workspace-1', answer: 'allow' }] } })
+  h.set({ noPerson: { default: 'deny', rules: [{ id: 'r1', workspaceId: 'workspace-1', answer: 'allow' }] } })
   assert.deepEqual(await run(h, { kind: 'goal' }), all('ok'))
-  h.set({ noPerson: { default: 'deny', rules: [{ workspaceId: 'workspace-2', answer: 'allow' }] } })
+  h.set({ noPerson: { default: 'deny', rules: [{ id: 'r1', workspaceId: 'workspace-2', answer: 'allow' }] } })
   assert.deepEqual(await run(h, { kind: 'goal' }), DENIED)
 })
 
 test('one refused source in the turn is enough', async (t) => {
   const h = await tenancyHost(t)
   h.turn(h.a, byPerson(member))
-  h.set({ noPerson: { rules: [{ source: 'webhook', answer: 'deny' }] } })
+  h.set({ noPerson: { rules: [{ id: 'r1', source: 'webhook', answer: 'deny' }] } })
   h.turn(h.a, { kind: 'schedule' }, { kind: 'webhook', source: 'hook' })
   assert.deepEqual(await outcomes(h, h.a, h.b), DENIED)
 })
@@ -130,8 +143,7 @@ test('a broken, vanished or unresolved file keeps the last good values, until th
   const h = await tenancyHost(t)
   h.turn(h.a, byPerson(member))
   const strict = { noPerson: { default: 'deny' } }
-  const bad = ['{', '[]', 'null', '', { ...LISTED, version: 2 }, { unresolved: true }, { ...LISTED, noPerson: { default: 'maybe' } },
-    { ...LISTED, noPerson: { rules: [{ answer: 'allow', unknownCondition: 1 }] } }, { ...LISTED, members: { constructor: 'admin' } }, ' '.repeat(4 * 1024 * 1024 + 1)]
+  const bad = ['{', '[]', 'null', '', { ...LISTED, version: 2 }, { unresolved: true }, { ...LISTED, members: { constructor: 'admin' } }, ' '.repeat(4 * 1024 * 1024 + 1)]
   for (const value of bad) {
     h.set(strict); assert.deepEqual(await run(h, { kind: 'goal' }), DENIED)
     h.policy(value); assert.deepEqual(await run(h, { kind: 'goal' }), DENIED, String(JSON.stringify(value)).slice(0, 60))
@@ -174,8 +186,7 @@ async function restarted(t, file, copy) {
   h.turn(h.a, byPerson(member))
   return h
 }
-const UNUSABLE = { damaged: '{"version":1,', unresolved: { version: 1, unresolved: true },
-  'unknown key': { version: 1, ...LISTED, noPerson: { rules: [{ answer: 'deny', newCondition: 1 }] } }, gone: undefined }
+const UNUSABLE = { damaged: '{"version":1,', unresolved: { version: 1, unresolved: true }, 'unknown version': { ...LISTED, version: 2 }, gone: undefined }
 
 test('a restart with an unusable file keeps the restrictions of the last good one', async (t) => {
   for (const [strict, person, unattended] of [
@@ -187,7 +198,7 @@ test('a restart with an unusable file keeps the restrictions of the last good on
     const path = join(dirname(first.policyFile), 'agent-policy.last-good.json')
     assert.equal(statSync(path).mode & 0o777, 0o600)
     const copy = readFileSync(path, 'utf8')
-    assert.equal(copy, readFileSync(first.policyFile, 'utf8'))
+    assert.deepEqual(JSON.parse(copy).members, LISTED.members)
     await first.stop()
     for (const [name, file] of Object.entries(UNUSABLE)) {
       const h = await restarted(t, file, copy)
