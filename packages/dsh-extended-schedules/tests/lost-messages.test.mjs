@@ -5,7 +5,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { FAILING, failingText, START_CANCELLED, START_FAILED } from '../interruptions.js';
-import { isLost, LOOK_BACK_MS, LOST_NOTE } from '../messages.js';
+import { createLeftovers } from '../leftovers.js';
+import { isLost, LOOK_BACK_MS, LOST_NOTE, whereIs } from '../messages.js';
 import { diskHost } from './disk-host.mjs';
 
 const MINUTE = 60_000, textOf = ({ message }) => message.content[0].text;
@@ -46,10 +47,23 @@ test('a message is lost only if it was neither read nor waits in a queue', () =>
 test('a message that a turn has just taken is not lost before that turn is over', () => {
   const before = [queued('next-turn', 0, ['m']), turnStart, taken('next-turn', 0, 1)];
   assert.equal(isLost(before, 'm'), false, 'dsh still waits for its hooks');
+  assert.deepEqual([before.slice(0, 1), before, [...before, seen('m')], [...before, turnEnd('aborted')]].map(events => whereIs(events, 'm')), ['queued', 'taken', 'read', undefined]);
   assert.equal(isLost([...before, turnEnd('interrupted')], 'm'), true, 'the Host was killed then');
   assert.equal(isLost([...before, turnEnd('aborted'), { ...turnStart, data: { turn: 2 } }], 'm'), true, 'a later turn does not have it');
   assert.equal(isLost([turnStart, queued('next-step', 0, ['m']), taken('next-step', 0, 1)], 'm'), false, 'taken between two steps');
   assert.equal(isLost([turnStart, queued('next-step', 0, ['m']), cleared('next-step', 0, 1)], 'm'), true, 'emptied during a turn');
+});
+
+test('a prompt counts as started again only if this process has read it, or an open turn has just taken it', () => {
+  const read = time => ({ ...seen('m'), time }), before = [queued('next-turn', 0, ['m']), turnStart, taken('next-turn', 0, 1)], now = performance.timeOrigin + 1;
+  const again = (events, early = true) => {
+    const agent = { id: 's', session: { snapshotEvents: () => events } }, ctx = { agents: { list: () => early ? [agent] : [], get: () => agent }, on: () => () => {}, logger: {} };
+    return createLeftovers(ctx).startedAgain({ startedAt: 0, messageId: 'm', executorSessionId: 's' });
+  };
+  assert.equal(again([...before, read(now)]), true); assert.equal(again(before), true, 'just taken');
+  assert.equal(again([...before, read(1), turnEnd('interrupted')]), false, 'read before the Host stopped');
+  assert.equal(again([...before, turnEnd('aborted')]), false, 'the turn ended without it');
+  assert.equal(again(before.slice(0, 1)), false, 'it only waits'); assert.equal(again([...before, read(now)], false), false, 'opened after the plugin');
 });
 
 test('a lost report is sent again, once', async t => {

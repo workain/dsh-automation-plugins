@@ -1,4 +1,5 @@
 import { failure } from './authority.js'
+import { whereIs } from './messages.js'
 import { markIn, textOf } from './prompts.js'
 
 const START=/^Scheduled instruction \(schedule=([^,\s]+), run=([^)\s]+)\)\./
@@ -53,10 +54,12 @@ export function createLeftovers(ctx) {
       for(const agent of ctx.agents.list())tidy(agent)
       ready.resolve()
     },
-    /** Whether a session that was open before the plugin has started the prompt of this run again in this process. */
+    /** Whether a session that was open before the plugin has started the prompt of this run again in this process, or its open turn has just taken it. */
     startedAgain(run) {
       const agent=run.startedAt<performance.timeOrigin&&run.messageId?ctx.agents.get(run.executorSessionId):undefined
-      return early.has(agent)&&agent.session.snapshotEvents().some(event=>event.type==='user/message'&&event.data.id===run.messageId&&event.time>=performance.timeOrigin)
+      if(!early.has(agent))return false
+      const events=agent.session.snapshotEvents()
+      return whereIs(events,run.messageId)==='taken'||events.some(event=>event.type==='user/message'&&event.data.id===run.messageId&&event.time>=performance.timeOrigin)
     },
     close(){off();runs=undefined;ready.resolve()},
   }
