@@ -450,12 +450,12 @@ const entered = agent => agent.session.snapshotEvents().filter(e => e.type === '
 const isPrompt = value => value.startsWith('Scheduled instruction');
 const isNotice = value => value.startsWith('Notice of Extended schedules');
 /** A Host is killed while the prompt of a run waits in the queue of a busy session. Answers its files at that moment. */
-async function killedWhileWaiting(t, report = { sessionId: 'owner', wake: true }) {
+async function killedWhileWaiting(t, report = { sessionId: 'owner', wake: true }, more = {}) {
   const f = await fixture(t), free = Promise.withResolvers();
   f.provider.plans.push(async function* () { await free.promise; yield* text('busy turn complete'); });
   f.owner.followup(said('Long work'));
   await until(() => f.provider.requests.length === 1, 'the session is busy');
-  const { id } = await f.invoke('create', { spec: { ...spec('existing'), report }, operationId: 'create' });
+  const { id } = await f.invoke('create', { spec: { ...spec('existing'), ...more, report }, operationId: 'create' });
   const { runId } = await f.invoke('run', { id, expectedRevision: 1, operationId: 'run' });
   await until(async () => (await f.invoke('history', { id })).runs[0].status === 'running', 'the prompt is handed over');
   assert.equal(waiting(f.owner).filter(m => m.source.runId === runId).length, 1, 'it waits in the queue');
@@ -508,6 +508,49 @@ test('killed while the prompt waited: a person was faster than the plugin, the p
   await f.install(); await until(async () => (await runOf(f, id, runId)).reportState === 'suppressed', 'no notice');
   assert.equal(entered(owner).filter(isNotice).length, 0); assert.equal(waiting(owner).length, 0);
   assert.equal((await f.invoke('view', { id })).job.interruption.runId, runId, 'the page still shows it');
+});
+
+/** The next Host: a person was faster than the plugin, and their turn has taken the waiting prompt; it is logged only after `release`. */
+async function takenBeforePlugin(t, more) {
+  const { files, id, runId } = await killedWhileWaiting(t, undefined, more), booted = Date.now();
+  // Before the fixture's own end, which waits for the turn.
+  let hook; t.after(() => hook?.release());
+  const f = await fixture(t, { after: files, lateHelpers: true });
+  Object.defineProperty(performance, 'timeOrigin', { value: booted, configurable: true }); t.after(() => { delete performance.timeOrigin; });
+  hook = slowHook(f);
+  // One turn for the prompt, which was there first, and one for the person's message.
+  f.provider.ordinary(); f.provider.ordinary(); const owner = (await f.coldResume('owner')).agent; owner.followup(said('Hello')); await hook.held;
+  assert.deepEqual(waiting(owner).map(m => m.content[0].text), ['Hello']); assert.equal(entered(owner).filter(isPrompt).length, 0, 'taken, not logged');
+  return { f, id, runId, owner, release: hook.release };
+}
+
+test('killed while the prompt waited: a turn has just taken it when the plugin loads, no notice denies it', { timeout: 20000 }, async t => {
+  const { f, id, runId, owner, release } = await takenBeforePlugin(t); f.provider.ordinary();
+  await f.install(); await until(async () => ['suppressed', 'delivered'].includes((await runOf(f, id, runId)).reportState), 'decided');
+  release(); await owner.whenIdle();
+  assert.equal((await runOf(f, id, runId)).reportState, 'suppressed'); assert.equal(entered(owner).filter(isNotice).length, 0);
+  assert.equal(entered(owner).filter(isPrompt).length, 1); assert.equal(f.provider.requests.length, 2); assert.equal(waiting(owner).length, 0);
+  const { job } = await f.invoke('view', { id }); assert.equal(job.interruption.runId, runId, 'the page still shows it');
+  assert.equal((await f.invoke('history', { id })).total, 1);
+});
+
+test('killed while the prompt waited: a turn has just taken it, and the task is due again at that moment', { timeout: 20000 }, async t => {
+  const { f, id, runId, owner, release } = await takenBeforePlugin(t, { active: true, rrule: 'DTSTART:20260101T000000Z\nRRULE:FREQ=MINUTELY;INTERVAL=1' });
+  f.provider.worker('ordinary', 768); await f.install();
+  const real = Date.now.bind(Date); t.mock.method(Date, 'now', () => real() + 130000);
+  await f.clock.source.runDue({ now: Date.now(), signal: signal() });
+  await until(async () => (await f.invoke('history', { id })).runs.some(r => r.id !== runId && r.status === 'running'), 'the new run is handed over');
+  await until(async () => ['suppressed', 'delivered'].includes((await runOf(f, id, runId)).reportState), 'decided'); assert.equal((await runOf(f, id, runId)).reportState, 'suppressed');
+  assert.equal(entered(owner).filter(isPrompt).length, 0, 'the first turn still waits');
+  release(); const next = await until(async () => (await f.invoke('history', { id })).runs.find(r => r.id !== runId && r.finishedAt !== undefined), 'new run'); await owner.whenIdle();
+  assert.equal(next.status, 'completed'); assert.equal(next.output, 'Report from ordinary');
+  const prompts = entered(owner).filter(isPrompt); assert.equal(prompts.length, 2, 'each prompt once');
+  assert.ok(prompts[0].includes(runId)); assert.ok(prompts[1].includes(next.id));
+  // They are not mixed: each has a turn of its own, and only the second one has the limits of a run.
+  const turnOf = part => { let turn; for (const e of owner.session.snapshotEvents()) { if (e.type === 'turn/start') turn = e.data.turn; if (e.type === 'user/message' && e.data.content[0].text.includes(part) && isPrompt(e.data.content[0].text)) return turn; } };
+  assert.notEqual(turnOf(runId), turnOf(next.id)); assert.equal(f.provider.requests.length, 6);
+  assert.equal((await runOf(f, id, runId)).status, 'unknown'); assert.equal(entered(owner).filter(isNotice).length, 0);
+  assert.equal((await f.invoke('history', { id })).total, 2);
 });
 
 test('killed while the prompt waited: the next run in the session starts only its own prompt', { timeout: 20000 }, async t => {
