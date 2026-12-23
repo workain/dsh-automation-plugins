@@ -8,6 +8,8 @@ export const MAX_AUTHORS = 64
 export const MAX_SETTERS = 64
 /** How many turns back the turn behind a job, a subagent or a queued message is looked for (design 3.1). */
 export const MAX_STEPS = 20
+/** Once a check has read this many turns, it reads no further ones that set a timer. A list has at most MAX_SETTERS, but each of them can name others. */
+export const MAX_SETTING_TURNS = 256
 const MAX_WORK = 256
 /** How many waiting messages of one queue are followed. dsh has no limit of its own. */
 const MAX_QUEUE = 1000
