@@ -19,6 +19,9 @@ export function createRights(ctx,invocation) {
   const reads=id=>sees(id)&&may('session/page','session',id,{request:{sessionId:id}})
   const writes=id=>sees(id)&&may('session/prompt','session',id,{request:{sessionId:id}})
   const creates=id=>may('session/create','workspace',id,{request:{workspaceId:id}})
+  let ids
+  /** Error texts come from dsh and may name a session. */
+  const namesHidden=text=>{ids??=ctx.workspaceRegistry.list().flatMap(w=>w.sessionIds);return ids.some(id=>text.includes(id)&&!sees(id))}
   const rights={
     /** Forget the answers, so that the next question is asked again. Within one step each is asked once. */
     renew(){known=new Map()},
@@ -42,11 +45,15 @@ export function createRights(ctx,invocation) {
       shown.cursorBySession=Object.fromEntries(Object.entries(shown.cursorBySession).filter(([id])=>sees(id)))
       return {...shown,...(rights.runs(job)?{}:{restricted:true})}
     },
-    /** The run; without its texts if it used a session that the person may not read. */
+    /**
+     * The run; without its texts if it used a session that the person may not read. One that did not complete may not have
+     * recorded which it used, so there the sessions of the job count too, and any that a text names.
+     */
     run(run,job) {
       const used=[run.executorSessionId??job.executor.sessionId,...Object.keys(run.context?.watermarks??{}),...Object.keys(run.context?.cursorBySession??{}),
-        ...(run.actions??[]).map(action=>action.targetSessionId)].filter(Boolean)
-      if(used.every(reads))return structuredClone(run)
+        ...(run.actions??[]).map(action=>action.targetSessionId),
+        ...(run.status==='completed'?[]:[job.executor.sessionId,job.executor.parentSessionId,job.reusedSessionId,job.report.sessionId,...job.context.sessionIds])].filter(Boolean)
+      if(used.every(reads)&&(run.status==='completed'||!namesHidden(JSON.stringify([run.output,run.reason,run.cancellationDisposition,run.actions]))))return structuredClone(run)
       const {id,jobId,trigger,occurrenceAt,startedAt,deadlineAt,finishedAt,status}=run
       return {id,jobId,trigger,occurrenceAt,startedAt,deadlineAt,...(finishedAt===undefined?{}:{finishedAt}),status,withheld:true}
     },

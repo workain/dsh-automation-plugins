@@ -64,7 +64,8 @@ export function createEngine(ctx,deps) {
     if(!validId(args.operationId))failure('operation-id-required')
     const key=digest([a.ownerSessionId,args.operationId])
     const signature=digest({operation,args,workspaceId:a.workspaceId,incarnation:a.workspaceCreatedAt})
-    const old=operations.get(key)
+    const old=operations.get(key),about=old&&jobs.get(old.result?.id)
+    if(about&&a.rights&&!a.rights.sees(about.ownerSessionId))failure('job-not-found')
     if(old&&old.signature!==signature)failure('operation-id-reused-with-different-request')
     return {key,signature,old}
   }
@@ -119,11 +120,14 @@ export function createEngine(ctx,deps) {
         const patch=schema.patch.parse(args.patch)
         const fields=Object.keys(patch)
         if(!fields.length)failure('empty-patch')
-        const full=Object.fromEntries(Object.keys(schema.spec.shape).map(k=>[k,copy(job[k])]))
-        const checked=await validate({...full,...patch}, {...a,ownerSessionId:job.ownerSessionId},job.id,mayUse)
-        prepared={...checked,ownerSessionId:job.ownerSessionId,createdAt:job.createdAt,cursorBySession:job.cursorBySession,
-          ...(job.activeRunId?{activeRunId:job.activeRunId}:{}),...(job.reusedSessionId?{reusedSessionId:job.reusedSessionId}:{}),
-          ...(job.lastStartedAt!==undefined?{lastStartedAt:job.lastStartedAt}:{}),revision:job.revision+1}
+        // A pause looks up nothing else, so that it works although a session of the job is gone or cannot be opened.
+        if(!pauses(operation,args)) {
+          const full=Object.fromEntries(Object.keys(schema.spec.shape).map(k=>[k,copy(job[k])]))
+          const checked=await validate({...full,...patch}, {...a,ownerSessionId:job.ownerSessionId},job.id,mayUse)
+          prepared={...checked,ownerSessionId:job.ownerSessionId,createdAt:job.createdAt,cursorBySession:job.cursorBySession,
+            ...(job.activeRunId?{activeRunId:job.activeRunId}:{}),...(job.reusedSessionId?{reusedSessionId:job.reusedSessionId}:{}),
+            ...(job.lastStartedAt!==undefined?{lastStartedAt:job.lastStartedAt}:{}),revision:job.revision+1}
+        }
       }
     }
     return enqueue(async()=>{
@@ -136,6 +140,10 @@ export function createEngine(ctx,deps) {
       const recheck=()=>assertMay(operation,args,a,...[current,prepared].filter(Boolean))
       recheck()
       if(current){assertEditor(current,a);if(current.revision!==args.expectedRevision)failure('revision-conflict-refresh-required')}
+      if(pauses(operation,args)) {
+        const {lastIssue:_,...rest}=current
+        prepared={...rest,active:false,revision:current.revision+1,updatedAt:now()}
+      }
       if(operation==='create'&&([...jobs.entries()].filter(([,j])=>!j.deleted).length>=200||jobs.size>=10000))failure('job-capacity-reached')
       if(operation==='run'&&current.activeRunId)failure('job-already-running')
       if(operation==='run'&&current.lastStartedAt!==undefined&&now()-current.lastStartedAt<60000)failure('run-minimum-interval')

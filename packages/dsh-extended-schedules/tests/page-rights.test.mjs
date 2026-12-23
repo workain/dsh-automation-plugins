@@ -248,3 +248,47 @@ test('one call asks once per session and action, however many jobs there are', a
   assert.ok(asked.length <= 7, asked.join(', ')); asked.length = 0;
   assert.equal((await direct(f, member, 'catalog', {})).items.length, 12); assert.equal(asked.length, 2);
 });
+
+test('what a failed run says does not name a hidden session, also after the job was changed', async t => {
+  const f = await page(t), id = await f.create('open', { active: true, report: { sessionId: 'hidden' } });
+  const failed = (runId, output, more) => f.runs.put(runId, { id: runId, jobId: id, jobRevision: 1, workspaceId: 'workspace-1', workspaceCreatedAt: f.jobs.get(id).workspaceCreatedAt, ownerSessionId: 'open',
+    trigger: 'manual', occurrenceAt: 1, startedAt: 1, deadlineAt: 2, finishedAt: 2, status: 'failed', output, ...more });
+  await failed('plain', 'It failed'); await failed('naming', 'resume failed for session "hidden": gone'); await failed('done', 'Result', { status: 'completed', executorSessionId: 'open' });
+  const withheld = async () => Object.fromEntries((await f.call(member, 'history', { id })).runs.map(run => [run.id, run.withheld === true]));
+  assert.deepEqual(await withheld(), { plain: true, naming: true, done: false });
+  // The job no longer uses it; the text still names it.
+  assert.equal((await f.change(owner, 'edit', id, { patch: { report: { sessionId: 'shared', wake: true } } })).status, 'completed');
+  assert.deepEqual(await withheld(), { plain: false, naming: true, done: false });
+  assert.doesNotMatch(JSON.stringify(await f.call(member, 'history', { id })), /hidden/);
+});
+
+test('a job is paused and deleted although its sessions are gone or cannot be opened', async t => {
+  for (const more of [{ report: { sessionId: 'hidden', wake: true } }, { executor: { kind: 'subagent', parentSessionId: 'hidden', provider: 'test', model: 'm' } }, { context: { sessionIds: ['hidden'], maxEvents: 10, maxChars: 1000 } }]) for (const who of [member, owner]) {
+    const f = await page(t), id = await f.create('open', { active: true });
+    await f.jobs.put(id, { ...f.jobs.get(id), limits: { ...f.jobs.get(id).limits, maxOutputTokens: 1024 }, ...more });
+    f.h.ctx.workspaceRegistry.archivedSessionIds.push('hidden');
+    f.ctx.sessionController.resolveAgent = async () => { throw new Error('resume failed for session "hidden"'); };
+    const before = f.jobs.get(id), paused = await f.change(who, 'edit', id, { patch: { active: false } });
+    assert.equal(paused.status, 'completed', JSON.stringify(paused));
+    const { updatedAt, ...after } = f.jobs.get(id), { updatedAt: _, ...rest } = before;
+    assert.deepEqual(after, { ...rest, active: false, revision: 2 });
+    // Only a pause: turning it on again checks everything.
+    assert.ok((await f.change(owner, 'edit', id, { patch: { active: true } })).refused);
+    assert.equal((await f.change(who, 'delete', id)).status, 'completed'); assert.equal(f.jobs.get(id).deleted, true);
+  }
+});
+
+test('a job that goes on in a hidden session of its own is not started by a member', async t => {
+  const f = await page(t), id = await f.create('open', { executor: { ...NEW, kind: 'new_once' } }, member);
+  await f.jobs.put(id, { ...f.jobs.get(id), reusedSessionId: 'hidden' });
+  const { job } = await f.call(member, 'view', { id }); assert.equal(job.restricted, true); assert.equal('reusedSessionId' in job, false);
+  for (const [operation, args] of [['run', {}], ['edit', { patch: { active: true } }]]) assert.equal((await f.change(member, operation, id, args)).refused, 'access-denied');
+});
+
+test('a receipt about a job in a hidden session is no answer either', async t => {
+  const f = await page(t), id = await f.create('shared', { executor: { kind: 'existing', sessionId: 'shared' } });
+  const args = { id, expectedRevision: 1, patch: { active: false }, operationId: 'same' };
+  assert.equal((await f.call(member, 'edit', args)).status, 'completed'); assert.equal((await f.call(member, 'edit', args)).duplicate, true);
+  f.scope(['open']);
+  assert.equal((await f.call(member, 'edit', args)).refused, 'job-not-found');
+});
