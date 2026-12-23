@@ -31,7 +31,7 @@ export const KNOWN_KINDS = [...CONTEXT_KINDS, ...TIMERS.keys(), 'user', 'retry',
 
 const name = value => typeof value === 'string' && value.length > 0 && value.length <= MAX_NAME
 const turnNumber = value => Number.isSafeInteger(value) && value >= 0
-const idle = { active: false, turn: null, relays: [], authors: [], started: [], calls: [], overflow: false }
+const idle = { active: false, turn: null, relays: [], authors: [], started: [], calls: [], overflow: false, earlierOwner: null }
 /** dsh's names for the tool that starts a subagent. */
 const startsSubagents = tool => typeof tool === 'string' && (tool === 'subagent' || tool.startsWith('subagent_'))
 
@@ -105,6 +105,17 @@ function remember(owner, author) {
   return owner
 }
 
+/**
+ * Keep who the owner was when the first step ended: it ran while they could stand in, and may have set a timer or started
+ * a job. Whoever writes later becomes the owner, but is an author of the turn, so only the first one can get lost.
+ * `alone` says that nobody else was behind the turn until then; otherwise acting.js finds out whether the owner stood in.
+ */
+function endStep(state) {
+  if (!state.active || state.earlierOwner !== null) return state
+  const alone = state.relays.length === 0 && state.authors.every(({ from }) => from === 'reply') && state.started.every(item => item.turn === state.turn)
+  return { ...state, earlierOwner: { ...state.owner, alone } }
+}
+
 /** The jobs and subagents behind a turn: those whose end it was told, and those that wrote to it. */
 export const origins = node => [...node.started, ...node.relays.flatMap(relay => relay.origin ? [relay.origin] : [])]
 
@@ -126,8 +137,8 @@ function close(state) {
   if (state.taken.length > 0) state = remove({ ...state, taken: [] }, state.taken)
   const all = new Map(state.kept.map(record => [record.turn, record]))
   if (state.active) {
-    const { turn, relays, authors, started, overflow, owner } = state
-    all.set(turn, { turn, relays, authors, started, overflow, owner })
+    const { turn, relays, authors, started, overflow, owner, earlierOwner } = state
+    all.set(turn, { turn, relays, authors, started, overflow, owner, earlierOwner })
   }
   const kept = new Map()
   // A job that ended without a notice on its way says no more. A subagent can end more than once.
@@ -301,7 +312,7 @@ function closeCall(state, test, isError, meta) {
 
 export const turnStateDefinition = {
   key: 'workspaceSessionMessengerTurn',
-  stateVersion: 8,
+  stateVersion: 9,
   init: (header, inherited = 0) => ({ ...idle, session: { id: header?.id ?? null, inherited }, work: [], queue: { 'next-turn': [], 'next-step': [] }, taken: [], removed: [], untraced: null, fired: [], kept: [],
     owner: { writer: null, local: false, webhook: null, via: null } }),
   apply(state, event) {
@@ -309,6 +320,7 @@ export const turnStateDefinition = {
     switch (type) {
       case 'turn/start': return { ...close(state), active: true, turn: data?.turn ?? null }
       case 'turn/end': return close(state)
+      case 'step/end': return endStep(state)
       case 'tool/call':
         return openCall(state, event.seq, data?.callId, data?.callId, data?.name)
       // A call inside `run_code`.
@@ -422,12 +434,13 @@ export function turnStateSchema(z) {
   const turn = z.number().int().nonnegative().nullable()
   const by = z.enum(['job', 'subagent']), seq = z.number().int().nonnegative()
   const origin = z.object({ by, turn, child: text.nullable(), at: z.number().int().nonnegative().nullable() }).strict()
+  const owner = z.object({ writer: z.union(writer).nullable(), local: z.boolean(), webhook: text.nullable(), via: person.nullable() }).strict()
   const facts = {
     turn, overflow: z.boolean(),
     relays: z.array(z.object({ id: text, ledgered: z.boolean(), known: z.boolean(), origin: origin.nullable(), beyond: z.literal(true).optional() }).strict()).max(MAX_RELAYS),
     authors: z.array(author).max(MAX_AUTHORS),
     started: z.array(origin).max(MAX_AUTHORS),
-    owner: z.object({ writer: z.union(writer).nullable(), local: z.boolean(), webhook: text.nullable(), via: person.nullable() }).strict(),
+    owner, earlierOwner: owner.extend({ alone: z.boolean() }).strict().nullable(),
   }
   const entry = z.object({ id: text.nullable(), time: seq.optional(), again: z.literal(true).optional(), job: text.nullable().optional(), end: z.literal(true).optional(), count: seq.optional() }).strict()
   return z.object({
