@@ -349,6 +349,50 @@ test('more setting turns than one check reads: list only, until a person writes'
   h.turn(h.b, { kind: 'schedule', setBy: lists }); assert.deepEqual(await can(h, h.b), STANDS_IN, 'the next turn is checked anew')
 })
 
+test('at the bound: a turn that a `cause` names is still read', async (t) => {
+  const h = await ready(t)
+  for (let turn = 1; turn <= 252; turn++) h.turn(h.a, byPerson(alice))
+  h.turn(h.b, byPerson(admin)); h.turn(h.c, byPerson(admin)); const cause = here(h, h.c)
+  // 4 + 252 turns that set a timer, and in the last of the 4 lists a message with a `cause`.
+  const lists = Array.from({ length: 4 }, (_, index) => { h.turn(h.b, { kind: 'schedule', setBy: turnsOf(h, h.a).slice(index * 63, index * 63 + 63) }, ...index === 3 ? [{ ...byPerson(admin), via: 'agent', cause }] : []); return here(h, h.b) })
+  h.turn(h.b, { kind: 'schedule', setBy: lists }); assert.deepEqual(await can(h, h.b), STANDS_IN)
+})
+
+test('more than 64 people behind several setting turns: every tool is refused, listing too', async (t) => {
+  const h = await ready(t), people = Array.from({ length: 64 }, (_, index) => ({ principal: tenant(String(100 + index), 'tenant-member') }))
+  h.turn(h.b, byPerson(admin)); const lists = [people.slice(0, 40), people.slice(40)].map((setBy) => { h.turn(h.b, { kind: 'schedule', setBy }); return here(h, h.b) })
+  // Bob owns the session, so he is one of them.
+  h.turn(h.b, { kind: 'schedule', setBy: lists }); assert.deepEqual(await can(h, h.b), all('active-turn-unavailable-or-over-limit'), '65')
+  h.turn(h.b, { kind: 'schedule', setBy: people.slice(1, 41) }); const fewer = here(h, h.b)
+  h.turn(h.b, { kind: 'schedule', setBy: [fewer, lists[1]] }); assert.deepEqual(await can(h, h.b), all('no-identity'), '64 or fewer: the first of them is checked, and identity does not know them')
+})
+
+test('a setting turn behind a `cause` is one step further away', async (t) => {
+  const h = await ready(t)
+  h.turn(h.c, byPerson(admin)); for (let step = 1; step <= 19; step++) h.turn(h.c, { kind: 'schedule', setBy: [here(h, h.c)] })
+  const at = (turn) => { h.turn(h.a, { kind: 'schedule', setBy: [{ sessionId: 'c', turn }] }); h.turn(h.b, because(h, h.a)); return can(h, h.b) }
+  assert.equal((await at(19)).send, 'ok', '1 + 1 + 18 steps'); assert.deepEqual(await at(20), listOnly(NOT_FOUND), '1 + 1 + 19 steps')
+})
+
+test('a single-owner Host: no limit stops a timer, and nothing that cannot be found', async (t) => {
+  const h = await ready(t, { tenancy: false }), local = { kind: 'user', rpcId: 'request-1' }
+  const query = h.ctx.get('sessionQuery'), read = query.inspectSession
+  let reads = 0
+  query.inspectSession = (...args) => { reads++; return read.apply(query, args) }
+  for (let turn = 1; turn <= 260; turn++) h.turn(h.a, local)
+  const lists = Array.from({ length: 5 }, (_, index) => { h.turn(h.b, { kind: 'schedule', setBy: turnsOf(h, h.a).slice(index * 52, index * 52 + 52) }); return here(h, h.b) })
+  h.turn(h.b, { kind: 'schedule', setBy: lists }); assert.deepEqual(await can(h, h.b), all('ok'), `more than ${MAX_SETTING_TURNS} turns`)
+  assert.equal(reads, 0, 'nobody behind a timer is checked, so none of these turns is read')
+  // A message whose `cause` such a turn is.
+  h.turn(h.c, { ...local, via: 'agent', cause: here(h, h.b) }); assert.deepEqual(await can(h, h.c), all('ok'), 'behind a `cause`')
+  for (let step = 1; step <= 25; step++) h.turn(h.c, { kind: 'schedule', setBy: [here(h, h.c)] })
+  assert.deepEqual(await can(h, h.c), all('ok'), 'a long chain')
+  for (const kind of KINDS) for (const more of [{ setBy: [{ sessionId: 'gone', turn: 1 }] }, { setBy: [], settersUnknown: 'record-lost' }, { setBy: [], settersUnknown: 'older-build' }, { setBy: null }, { setBy: [] }]) {
+    h.turn(h.c, { kind, ...more }); assert.deepEqual(await can(h, h.c), all('ok'), `${kind} ${JSON.stringify(more)}`)
+  }
+  h.turn(h.c, { kind: 'user-question-reply', callId: 'c', outcome: 'answered', askedIn: { sessionId: 'gone', turn: 1 } }); assert.deepEqual(await can(h, h.c), all('ok'), 'a late answer')
+})
+
 test('one check reads each turn once and stops at the bound, and what it has read stays for it', async (t) => {
   const h = await ready(t), query = h.ctx.get('sessionQuery'), read = query.inspectSession
   let reads = 0
