@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from 'node:async_hooks'
 import { createHash, randomUUID } from 'node:crypto'
 import { MAX_DEPTH } from './children.js'
 import { childLimitReached, createLimitReached, createPruning, inUse, recordOfOperation } from './ledger.js'
+import { validText } from './service.js'
 import { validateNaming, prepareNaming, applyNaming } from './naming.js'
 
 const ID = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/
@@ -10,11 +11,13 @@ const hash = value => createHash('sha256').update(value).digest('hex')
 const fail = code => { throw new Error(`Session lifecycle: ${code}`) }
 
 /**
- * Creation/archival never prompt; optional names use native user titles. Only a child gets other permissions than the Host's
- * default: those of its creator (children.js).
+ * Creation without a task and archival never prompt; optional names use native user titles. Only a child and a session with a
+ * task get other permissions than the Host's default: those of their creator (children.js).
+ * @param tasks the first messages of the new sessions (tasks.js).
+ * @param reserve runs one reservation at a time, together with those of the messages.
  * @param maxDepth for tests of what comes after slice B7 only.
  */
-export function createLifecycleService(ctx, { table, access, children, maxDepth = MAX_DEPTH, normalizeTitle, now = Date.now, mint = () => `session-${randomUUID()}` }) {
+export function createLifecycleService(ctx, { table, access, children, tasks, reserve = run => run(), maxDepth = MAX_DEPTH, normalizeTitle, now = Date.now, mint = () => `session-${randomUUID()}` }) {
   let closed = false, poisoned = false, waiting = 0
   let tail = Promise.resolve()
   const archiveAdmission = new AsyncLocalStorage()
@@ -23,10 +26,12 @@ export function createLifecycleService(ctx, { table, access, children, maxDepth 
   }
 
   /** Where the new session stands. Without a person in the turn, leaving out `child` must not be a way around the limits. */
-  function place(sender, acting, child) {
+  function place(sender, acting, child, task) {
     const counted = child || !acting.person, depth = counted ? children.depthOf(sender.session) + 1 : 0
     if (depth > Math.min(acting.policy.limits.depth, maxDepth)) fail('depth-limit: a session that an agent created cannot create sessions of its own here. Stop, do not retry; say so and wait for a person.')
     if (counted && childLimitReached(table, ctx.workspaceRegistry, sender.id, acting.policy.limits.liveChildren)) fail('child-limit: this session has as many live sessions of its own as it may have. Archive one that is done, or say so and wait for a person.')
+    // A blank session that a person asked for does not work yet.
+    if ((counted || task) && children.running() >= acting.policy.limits.runningPerHost) fail('running-limit: as many sessions that agents created are working on this Host as may. Stop, do not retry; say so and wait.')
     return { child, depth, counted }
   }
   /** The creator's agent preset, which decides the tools. The Host's default is never used in its place without a word. */
@@ -87,20 +92,24 @@ export function createLifecycleService(ctx, { table, access, children, maxDepth 
   const result = (row, duplicate = false) => ({ operation: row.kind, sessionId: row.sessionId,
     workspaceId: row.workspaceId, status: row.status === 'reserved' ? 'unknown' : row.status, duplicate,
     ...(row.origin?.child ? { child: true, depth: row.origin.depth } : {}),
+    ...(row.origin?.taskMessageId ? { task: row.task ?? 'unknown', taskMessageId: row.origin.taskMessageId } : {}),
     ...(row.agentPreset ? { agentPreset: row.agentPreset } : {}), ...(row.reason ? { reason: row.reason } : {}),
     ...(row.requestedTitle === undefined ? {} : {requestedTitle:row.requestedTitle,targetGroup:row.targetGroup}),
     ...(row.title === undefined ? {} : {title:row.title,titleEventSeq:row.titleEventSeq}),
     ...(row.created === undefined ? {} : {created:row.created}),
     ...(row.kind==='create'?{naming:row.requestedTitle===undefined?'not-requested':row.status==='completed'?'confirmed':'unconfirmed'}:{}),
-    note: row.status === 'completed' ? (row.origin?.child ? 'Created a child session without prompting the model.' : row.kind === 'create' ? 'Created a blank session without prompting the model.' : 'Archived without deleting history or stopping running work.')
+    note: row.status === 'completed' ? (row.task === 'sent' ? 'Created the session and put the task in its inbox. That is not proof of reading or an answer: if the Host stops before the session starts on it, it waits there until the next message.' : row.origin?.child ? 'Created a child session without prompting the model.' : row.kind === 'create' ? 'Created a blank session without prompting the model.' : 'Archived without deleting history or stopping running work.')
       : row.reason === 'session-not-created' ? 'The Host stopped before the session was created. No session exists; a new attempt needs a new operationId.'
+      : row.task === 'not-sent' && row.created ? 'The session exists, but it did not get its task and will not get it later. Do not repeat this call: it only reads this receipt. If the task is still wanted, send it with send_session_message, or say so.'
+      : row.task === 'unknown' && row.created ? 'The session exists. Nobody knows whether it got its task: do not send it again; look at the session first or ask a person.'
       : row.created ? 'Session was created, but requested naming/grouping or persistence is not fully confirmed. Do not create another; reuse identical arguments and operationId only to read this receipt.'
         : 'Outcome may be unknown. Reuse identical arguments and operationId only to read this receipt; do not retry with a new key.' })
 
-  async function save(key, row) {
-    try { await table.put(key, row) }
+  async function saved(write) {
+    try { await write() }
     catch { poisoned = true; fail('storage-uncertain-reload-required') }
   }
+  const save = (key, row) => saved(() => table.put(key, row))
 
   async function archiveObservation(sessionId, signal) {
     const observation = await ctx.sessionQuery.observeSession(sessionId, { projectionMode: 'all', signal })
@@ -119,11 +128,15 @@ export function createLifecycleService(ctx, { table, access, children, maxDepth 
     const subject = { workspaceId: workspace.id, ...(kind === 'archive' ? { sessionId: args.sessionId } : {}) }
     // Before anything is said about the target: a session the person may not see answers like an unknown one.
     const acting = access.require(sender, kind, subject)
+    const withTask = kind === 'create' && args.task !== undefined
+    // The new session has no id yet. The person's right to write is asked about this one, and once more before the task is sent.
+    const requireSend = (first, to = sender.id) => { if (withTask) access.require(sender, 'send', { workspaceId: workspace.id, sessionId: to }, first) }
+    requireSend(true)
     if (kind === 'archive') scope(exec, workspace, args.sessionId)
     const key = hash(sender.id + '\0' + args.operationId)
     const signature = hash(JSON.stringify({ kind, target: args.sessionId ?? null, workspaceId: workspace.id, incarnation: workspace.createdAt,
       ...(args.title === undefined ? {} : {title:args.title}), ...(args.targetGroup === undefined ? {} : {targetGroup:args.targetGroup}),
-      ...(args.inheritGroup === undefined ? {} : {inheritGroup:args.inheritGroup}), ...(args.child ? {child:true} : {}) }))
+      ...(args.inheritGroup === undefined ? {} : {inheritGroup:args.inheritGroup}), ...(args.child ? {child:true} : {}), ...(withTask ? {task:args.task} : {}) }))
     // The result of a creation that a stop of the Host cut off is worked out once after the start.
     if (kind === 'create') await children.settled()
     const old = table.get(key)
@@ -137,15 +150,16 @@ export function createLifecycleService(ctx, { table, access, children, maxDepth 
     const recent = [...table.entries()].map(([, row]) => row).filter(row => row.sender === sender.id && now() - row.createdAt < 60000 && row.kind === kind)
     if (recent.length >= (kind === 'create' ? acting.policy.limits.createsPerMinute : 12)) fail('rate-limit')
     const child = args.child === true
-    if (kind === 'create') { requireRoom(acting); place(sender, acting, child) }
+    if (kind === 'create') { requireRoom(acting); place(sender, acting, child, withTask) }
 
     if (kind === 'archive') {
       await archiveObservation(args.sessionId, exec.signal)
       scope(exec, workspace, args.sessionId); idle(args.sessionId)
     }
     const naming = kind === 'create' ? await prepareNaming(ctx,args,sender,exec.signal,normalizeTitle) : undefined
-    const agentPreset = child ? await agentPresetOf(sender.session) : undefined
-    const permissions = acting => child ? children.permissionsFor(sender.session, workspace.path, acting.host) : { preset: null, sandbox: null, never: false }
+    const inherits = child || withTask
+    const agentPreset = inherits ? await agentPresetOf(sender.session) : undefined
+    const permissions = acting => inherits ? children.permissionsFor(sender.session, workspace.path, acting.host) : { preset: null, sandbox: null, never: false }
     scope(exec,workspace)
     const sessionId = kind === 'create' ? mint() : args.sessionId
     if (!validId(sessionId) || sessionId === sender.id) fail('invalid-minted-session-id')
@@ -154,21 +168,35 @@ export function createLifecycleService(ctx, { table, access, children, maxDepth 
       if (found.length) fail('minted-session-id-already-exists')
       scope(exec, workspace)
     }
-    // This check decides; the one above is only an early answer. Nothing may be awaited between here and the reservation.
-    const reserving = access.require(sender, kind, subject, false)
-    let origin
-    if (kind === 'create') { requireRoom(reserving); origin = { ...place(sender, reserving, child), operationId: args.operationId, ...permissions(reserving) } }
-    let row = { kind, sender: sender.id, sessionId, workspaceId: workspace.id, incarnation: workspace.createdAt,
-      signature, createdAt: now(), status: 'reserved', ...(naming ?? {}), ...(origin ? { origin } : {}), ...recordOfOperation(reserving) }
-    await save(key, row)
+    const message = withTask ? tasks.compose(sender.id, args.task) : undefined
+    let reserving, origin, row
+    await reserve(async () => {
+      // This check decides; the one above is only an early answer. Nothing may be awaited between here and the reservation.
+      reserving = access.require(sender, kind, subject, false)
+      requireSend(false)
+      if (kind === 'create') {
+        requireRoom(reserving)
+        origin = { ...place(sender, reserving, child, withTask), operationId: args.operationId, ...permissions(reserving), ...(message ? { taskMessageId: message.id } : {}) }
+      }
+      if (message) tasks.requireRoom(reserving, sender.id, sessionId)
+      row = { kind, sender: sender.id, sessionId, workspaceId: workspace.id, incarnation: workspace.createdAt,
+        signature, createdAt: now(), status: 'reserved', ...(naming ?? {}), ...(origin ? { origin } : {}), ...recordOfOperation(reserving) }
+      await save(key, row)
+      if (message) await saved(() => tasks.reserve(reserving, row, message.id))
+    })
+    // The message first: after a stop between the two, the open creation says that both must be looked at.
+    const taskIs = async (task, status) => { if (message) { await saved(() => tasks.settle(message.id, status)); row = { ...row, task } } }
     try {
       scope(exec, workspace, kind === 'archive' ? sessionId : undefined)
       access.require(sender, kind, subject, false)
+      requireSend(false)
       if (kind === 'archive') idle(sessionId)
     } catch {
+      await taskIs('not-sent', 'rejected')
       row = { ...row, status: 'rejected', reason: 'admission-changed-before-operation' }
       await save(key, row); return result(row)
     }
+    let sending = false
     try {
       if (kind === 'create') {
         const changed = () => { row = { ...row, reason: 'permissions-changed' } }
@@ -177,7 +205,7 @@ export function createLifecycleService(ctx, { table, access, children, maxDepth 
         // Never retry creation or adopt a different identity on an unexpected native fallback.
         if (validId(created?.sessionId)) row = { ...row, sessionId: created.sessionId }
         if (created?.sessionId !== sessionId) throw Error('native creation changed reserved identity')
-        if(naming||child)row={...row,created:true}
+        if(naming||inherits)row={...row,created:true}
         if (typeof created.agentPreset === 'string') row = { ...row, agentPreset: created.agentPreset }
         if (agentPreset && created.agentPreset !== agentPreset) throw Error('native creation changed the agent preset')
         scope(exec, workspace)
@@ -188,7 +216,7 @@ export function createLifecycleService(ctx, { table, access, children, maxDepth 
           || target.inbox.nextTurn.length || target.inbox.nextStep.length) throw Error('new session is not blank/idle')
         if (row.reason === undefined) await children.during(sessionId, changed, () => children.finish(target))
         if (!children.recorded(target.session)) throw Error('the origin record is missing')
-        if (child) {
+        if (inherits) {
           if (!await ctx.sessions.flush(target.session)) throw Error('new session persistence not acknowledged')
           await children.cacheRow(target.session)
         }
@@ -207,6 +235,20 @@ export function createLifecycleService(ctx, { table, access, children, maxDepth 
           if(ctx.workspaceRegistry.archivedSessionIds.includes(sessionId) || target.status!=='idle' || target.inbox.nextTurn.length || target.inbox.nextStep.length) throw Error('created session no longer available/idle')
           if(ctx.agents.get(sessionId)!==target || snapshot.title?.source?.kind!=='user' || snapshot.title.title!==row.title || snapshot.title.eventSeq!==row.titleEventSeq) throw Error('persisted naming readback not confirmed')
         }
+        if (message) {
+          await access.prepare(sender, exec.signal)
+          // Everything once more, and nothing awaited until the message is in the inbox.
+          scope(exec, workspace, sessionId)
+          access.require(sender, kind, subject, false); requireSend(false, sessionId)
+          try { children.requireUnchanged(sender.session, target.session, origin) } catch (error) { changed(); throw error }
+          children.confirmPermissions(target.session, origin)
+          if (ctx.agents.get(sessionId) !== target || ctx.workspaceRegistry.archivedSessionIds.includes(sessionId) || target.status !== 'idle'
+            || target.inbox.nextTurn.length || target.inbox.nextStep.length) throw Error('new session changed before its task')
+          sending = true
+          target.followup(message)
+          if (!await ctx.sessions.flush(target.session)) throw Error('persistence did not acknowledge inbox')
+          await taskIs('sent', 'accepted')
+        }
       } else {
         const validate = () => { scope(exec, workspace, sessionId); access.require(sender, kind, subject, false); idle(sessionId) }
         await archiveAdmission.run({ sessionId, validate }, () => ctx.workspaceRegistry.archiveSession(sessionId))
@@ -216,19 +258,22 @@ export function createLifecycleService(ctx, { table, access, children, maxDepth 
       row = { ...row, status: 'completed' }
     } catch (error) {
       if (poisoned) fail('storage-uncertain-reload-required')
-      row = { ...row, status: 'unknown', reason: row.reason ?? 'operation-or-persistence-not-confirmed' }
+      // Before `sending` it is certain that the task did not go out.
+      await taskIs(...sending ? ['unknown', 'unknown'] : ['not-sent', 'rejected'])
+      row = { ...row, status: 'unknown', reason: row.reason ?? (message && !sending && row.created ? 'task-not-sent' : 'operation-or-persistence-not-confirmed') }
     }
     await save(key, row)
     return result(row)
   }
 
   function execute(kind, input, exec) {
-    const allowed = kind === 'create' ? ['operationId','title','targetGroup','inheritGroup','child'] : ['operationId', 'sessionId']
+    const allowed = kind === 'create' ? ['operationId','title','targetGroup','inheritGroup','child','task'] : ['operationId', 'sessionId']
     if (!['create', 'archive'].includes(kind) || !input || typeof input !== 'object' || Array.isArray(input)
       || Object.keys(input).some(key => !allowed.includes(key)) || !validId(input.operationId)
       || (kind === 'archive' && !validId(input.sessionId))) fail('invalid-arguments')
     if(kind==='create')validateNaming(input)
     if (input.child !== undefined && typeof input.child !== 'boolean') fail('invalid-arguments')
+    if (input.task !== undefined && !validText(input.task)) fail('task-must-be-1-to-8000-characters')
     if (input.child && input.title === undefined) fail('child-needs-title')
     const args = structuredClone(input)
     scope(exec)

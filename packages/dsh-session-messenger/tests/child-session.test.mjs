@@ -103,7 +103,7 @@ test('on an organization’s Host what needs approval in a child is refused at o
 
 test('no argument chooses permissions, people, the parent or an agent preset', async (t) => {
   const h = await start(t), a = await h.session('a')
-  for (const key of ['permissionPreset', 'preset', 'sandbox', 'approval', 'parentSessionId', 'parent', 'actors', 'agentPreset', 'depth', 'task']) {
+  for (const key of ['permissionPreset', 'preset', 'sandbox', 'approval', 'parentSessionId', 'parent', 'actors', 'agentPreset', 'depth']) {
     const { refused } = await child(h, a, { [key]: 'danger-full-access' })
     assert.match(refused, /invalid-arguments|additional|unrecognized|unexpected/i, key)
   }
