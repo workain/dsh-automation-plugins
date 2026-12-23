@@ -4,7 +4,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { startRealHost, until } from './real-host.mjs'
+import { FOREVER, startRealHost, until } from './real-host.mjs'
 import { ADMIN, admin, byPerson, createUserMessage, MEMBER, member, messenger, ORG } from './workain-host.mjs'
 
 const KEY = 'workainSession/origin', RECORD = 'plugin:workain-session-messenger/origin'
@@ -46,7 +46,7 @@ const STOPS = {
 }
 const NO_LOG = ['before dsh creates the session', 'before the record is on the disk']
 /** A Host that was killed while a `read-only` session created a child, started again. */
-async function cutOff(t, where, options) {
+async function cutOffFiles(t, where) {
   let h
   h = await start(t, { mount: (ctx) => { ctx.on('agent/created', async ({ agent }) => { if (agent.id !== 'a') await h?.before?.() }) } })
   const a = await h.session('a'), reached = Promise.withResolvers(), released = Promise.withResolvers()
@@ -64,8 +64,12 @@ async function cutOff(t, where, options) {
   if (onDisk) assert.equal(await flush.call(sessions, sessions.get(sessionId)), true)
   const home = h.copy()
   released.reject(Error('killed')); await h.stop()
-  const next = await start(t, { home, attached: onDisk ? [sessionId] : [], ...options })
-  return { h: next, a: await next.session('a', true), id: sessionId, args }
+  return { home, id: sessionId, args, onDisk }
+}
+async function cutOff(t, where) {
+  const { home, id, args, onDisk } = await cutOffFiles(t, where)
+  const h = await start(t, { home, attached: onDisk ? [id] : [] })
+  return { h, a: await h.session('a', true), id, args }
 }
 for (const where of Object.keys(STOPS)) test(`a Host that stops ${where} leaves a settled receipt and no wider permissions`, async (t) => {
   const { h, a, id, args } = await cutOff(t, where)
@@ -80,6 +84,23 @@ for (const where of Object.keys(STOPS)) test(`a Host that stops ${where} leaves 
   assert.equal((await use(h, a, SEND, { sessionId: id, message: 'x' })).status, 'accepted')
   const c = h.agents.get(id)
   assert.deepEqual([may(h, c), records(h, c)], [['read-only', 'ask'], 1])
+})
+
+test('a repeated call waits until the creation of before the stop has its result', async (t) => {
+  const { home, id, args } = await cutOffFiles(t, 'after the title'), gate = Promise.withResolvers()
+  const h = await start(t, { home, attached: [id], mount: (ctx) => {
+    const { filterSessions } = ctx.sessionQuery
+    ctx.sessionQuery.filterSessions = async function (filters, signal) { if (filters[0].values.includes(id)) await gate.promise; return filterSessions.call(this, filters, signal) }
+  } })
+  const a = await h.session('a', true), before = h.answers(a, CREATE).length
+  h.play('a', [[CREATE, args]], 'done'); a.followup(message(OWNER))
+  try {
+    await until(() => h.model.requests.some(({ sessionId }) => sessionId === 'a'), 'the call')
+    await new Promise(resolve => setTimeout(resolve, 200))
+    assert.equal(h.answers(a, CREATE).length, before, 'no answer before the result is known')
+  } finally { gate.resolve() }
+  await until(() => h.answers(a, CREATE).length > before && a.status === 'idle', 'the answer')
+  assert.equal(h.answers(a, CREATE).at(-1).reason, 'stopped-during-creation')
 })
 
 test('a child whose creation cannot be finished is refused to agents until a person writes there', async (t) => {
@@ -158,21 +179,28 @@ async function family(t, count, change) {
   assert.ok(ids.every(Boolean))
   await change.work?.(h, ids)
   let home
-  if (change.kill) { home = h.copy(); await h.stop() } else { await h.stop({ keep: true }); home = h.copy() }
+  if (change.kill) { home = h.copy(); await h.stop() } else { await h.stop(); home = h.copy() }
   change.files?.(home, ids)
   return { home, ids }
 }
 const COLD = {
   'a normal restart': { missing: 0 },
   'a kill right after the creation': { kill: true, missing: 0 },
+  'a kill during the first turn of each': { kill: true, missing: 0, work: async (h, ids) => {
+    for (const id of ids) {
+      h.play(id, FOREVER); h.agents.get(id).followup(message(OWNER))
+      await until(() => h.model.requests.some(({ sessionId }) => sessionId === id), 'the first turn')
+      await h.ctx.sessions.flush(h.ctx.sessions.get(id))
+    }
+  } },
   'a kill between the record and the row of the list': { kill: true, missing: 5, before: (h) => { h.ctx.sessionProjectionCache.write = async () => {} } },
   'a cleared cache': { missing: 5, files: clearCache },
 }
 for (const [name, { missing, ...change }] of Object.entries(COLD)) test(`after ${name} ${missing} of 5 children lack their parent, and the repair brings that to 0`, async (t) => {
   const { home, ids } = await family(t, 5, change)
-  let lacking
   const h = await start(t, { home, attached: ids, settle: false })
-  lacking = (await Promise.all(ids.map(id => listed(h, id)))).filter(value => value === null).length
+  const lacking = (await Promise.all(ids.map(id => listed(h, id)))).filter(value => value === null).length
+  // Until the repair the list reads such a child as a session without a parent. It is no error.
   await h.settle()
   if (missing) await until(() => report(h), 'the repair')
   await until(async () => (await Promise.all(ids.map(id => listed(h, id)))).every(value => value?.parentSessionId === 'a' && value.depth === 1), 'every parent')
@@ -190,7 +218,31 @@ test('a damaged log does not stop the repair of the others, or the start', async
   await until(() => report(h), 'the repair')
   const [children, , repaired, , failed] = counts(h)
   assert.deepEqual([children, repaired, failed], [3, 2, 1])
-  assert.equal((await listed(h, ids[1])).parentSessionId, 'a'); assert.equal((await listed(h, ids[2])).parentSessionId, 'a')
+  for (const id of ids.slice(1)) await until(async () => (await listed(h, id))?.parentSessionId === 'a', 'the parent')
+})
+
+test('while nobody knows yet which type of Host this is, a child gets the narrower permissions and agents have no tools', async (t) => {
+  const { home, id } = await cutOffFiles(t, 'before the child has its permissions')
+  const h = await start(t, { home, attached: [id], settle: false }), a = await h.session('a', true)
+  const c = await h.session(id, true)
+  assert.deepEqual([may(h, c), records(h, c)], [['read-only', 'ask'], 1])
+  assert.equal(reason(await use(h, a, SEND, { sessionId: id, message: 'x' })), 'host-starting')
+  assert.equal(reason(await child(h, a)), 'host-starting')
+})
+
+test('a message that nobody signed is a person on a single-owner Host only', async (t) => {
+  // It decides whether an unfinished child is open to agents. The same files, once as either type of Host, and once before that is known.
+  for (const [options, expected] of [[{}, 'accepted'], [{ tenancy: true }, 'child-unfinished'], [{ settle: false }, 'host-starting']]) {
+    const { home, id } = await cutOffFiles(t, 'before the child has its permissions')
+    const h = await start(t, { home, attached: [id], ...options }), a = await h.session('a', true), { installAnchor } = h.ctx.profileContext
+    if (options.tenancy) { h.request(MEMBER, 'member'); h.policy({ workspaceId: ORG, owner: ADMIN, members: { [ADMIN]: 'admin', [MEMBER]: 'member' }, noPerson: { default: 'allow' } }) }
+    h.ctx.profileContext.installAnchor = '/nowhere/package.json'
+    const c = await h.session(id, true)
+    h.play(id, 'done'); c.followup(message(OWNER)); await until(() => h.events(c, 'turn/end').length === 1 && c.status === 'idle')
+    h.ctx.profileContext.installAnchor = installAnchor
+    assert.equal(reason(await use(h, a, SEND, { sessionId: id, message: 'x' }, options.tenancy ? byPerson(member) : OWNER)), expected)
+    await h.stop()
+  }
 })
 
 test('the plugin starts and stops while the Host is still loading', async (t) => {

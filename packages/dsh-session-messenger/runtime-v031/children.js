@@ -135,9 +135,10 @@ export function createChildren(ctx, { operations, rowOf, recordOf, readTurnState
   /** The depth in the record and in the row can differ after damage. Then the higher one counts. */
   const depthOf = session => Math.max(recordOf(session)?.depth ?? 0, rowOf(session.id)?.origin?.depth ?? 0)
 
-  async function headerOf(id) {
-    const [found] = await ctx.sessionQuery.filterSessions([{ kind: 'id', values: [id] }], stopping.signal)
-    return found?.header
+  /** The headers of these sessions by id. One search for all, because each one goes through every stored session. */
+  async function headersOf(ids) {
+    const found = ids.length === 0 ? [] : await ctx.sessionQuery.filterSessions([{ kind: 'id', values: ids }], stopping.signal)
+    return new Map(found.map(({ header }) => [header.id, header]))
   }
   const attached = id => ctx.workspaceRegistry.list().some(workspace => workspace.sessionIds.includes(id))
 
@@ -146,9 +147,10 @@ export function createChildren(ctx, { operations, rowOf, recordOf, readTurnState
     const open = [...operations.entries()].filter(([, row]) => row.kind === 'create' && row.status === 'reserved')
     // Without the stored sessions, one that exists would look like one that does not.
     if (open.length === 0 || stopping.signal.aborted || ctx.get('sessionPersistence') === undefined) return
+    const headers = await headersOf(open.map(([, row]) => row.sessionId))
     for (const [key, row] of open) {
       try {
-        const exists = await headerOf(row.sessionId) !== undefined || attached(row.sessionId) || ctx.agents.get(row.sessionId) !== undefined
+        const exists = headers.has(row.sessionId) || attached(row.sessionId) || ctx.agents.get(row.sessionId) !== undefined
         stopping.signal.throwIfAborted()
         await operations.put(key, exists ? { ...row, status: 'unknown', reason: 'stopped-during-creation', created: true } : { ...row, status: 'rejected', reason: 'session-not-created' })
       } catch (error) {
@@ -166,14 +168,16 @@ export function createChildren(ctx, { operations, rowOf, recordOf, readTurnState
     const cache = ctx.get('sessionProjectionCache'), persistence = ctx.get('sessionPersistence')
     const counts = { children: 0, missing: 0, repaired: 0, unfinished: 0, failed: 0 }
     if (!cache || !persistence) return counts
-    for (const [, row] of [...operations.entries()]) {
-      const id = row.sessionId
-      if (row.kind !== 'create' || !row.origin?.child || row.status === 'rejected' || !attached(id) || ctx.workspaceRegistry.archivedSessionIds.includes(id)) continue
+    const shown = new Set(ctx.workspaceRegistry.list().flatMap(workspace => workspace.sessionIds))
+    for (const id of ctx.workspaceRegistry.archivedSessionIds) shown.delete(id)
+    const ids = [...operations.entries()].map(([, row]) => row).filter(row => row.kind === 'create' && row.origin?.child && row.status !== 'rejected' && shown.has(row.sessionId)).map(row => row.sessionId)
+    const headers = await headersOf(ids)
+    for (const id of ids) {
       if (stopping.signal.aborted) return counts
       counts.children++
       try {
         if (ctx.sessions.get(id)) continue
-        const header = await headerOf(id)
+        const header = headers.get(id)
         if (!header) throw Error('it is not in the storage')
         const parent = snapshot => snapshot?.values[ORIGIN_KEY]?.parentSessionId
         if (parent(cache.cachedSnapshot(header, [ORIGIN_KEY]))) continue
