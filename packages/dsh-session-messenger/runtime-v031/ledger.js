@@ -74,6 +74,12 @@ export function childLimitReached(table, registry, sender, limit) {
   return live.length >= limit
 }
 
+/** Runs one reservation after the other: the check of the limits and the writing of what was reserved. */
+export function createLock() {
+  let tail = Promise.resolve()
+  return (run) => { const result = tail.then(run); tail = result.catch(() => {}); return result }
+}
+
 const SETTLED = new Set(['accepted', 'completed', 'rejected'])
 const EVERY = 60 * 60 * 1000
 /**
