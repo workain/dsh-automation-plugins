@@ -24,6 +24,7 @@ const tick = () => new Promise(resolve => setImmediate(resolve));
 async function settle(predicate) { for (let i = 0; i < 80 && !predicate(); i++) await tick(); assert.ok(predicate(), 'bounded settlement'); }
 async function fixture(t, { descendant = false, actions = ['ping', 'correct', 'report'] } = {}) {
   let time = 8_000_000, serial = 0, complete;
+  const stuck = new Set(), clear = agent => { if (stuck.has(agent.id)) throw new Error('leftover-prompt-not-removed'); };
   const calls = [], cancellations = [], reports = [], jobs = new Table(), runs = new Table(), operations = new Table();
   const workspace = { id: 'w', createdAt: 'v1', path: '/tmp', sessionIds: ['owner', 'parent', 'peer', 'report'] };
   const denied = new Set();
@@ -47,7 +48,7 @@ async function fixture(t, { descendant = false, actions = ['ping', 'correct', 'r
     sessionController: { async resolveAgent(id) { return { agent: agents.get(id) }; } } };
   const authority = createAuthority(ctx, { readTurnState: () => ({}) });
   const actor = { kind: 'human', ownerSessionId: 'owner', signal: new AbortController().signal };
-  const engine = createEngine(ctx, { jobs, runs, operations, schema, authority, now: () => time, mint: prefix => `${prefix}-${++serial}`,
+  const engine = createEngine(ctx, { jobs, runs, operations, schema, authority, leftovers: { clear, startedAgain: () => false }, now: () => time, mint: prefix => `${prefix}-${++serial}`,
     timing: { prepare: rrule => ({ rrule, nextAt: time + 60000 }) }, createUserMessage: input => ({ ...input, id: `report-${++serial}` }) });
   engine.configure({ executors: { async preflight() {},
     async collectContext() { return { text: 'Quoted untrusted context', watermarks: { [targetId]: { createdAt: 100, throughSeq: 7 } }, cursorBySession: {} }; },
@@ -60,11 +61,11 @@ async function fixture(t, { descendant = false, actions = ['ping', 'correct', 'r
   await settle(() => !!complete && runs.get(admitted.runId).status === 'running');
   engine.workerBindings.set(worker.id, { agent: worker, active: true, runId: admitted.runId });
   const exec = { agent: worker, signal: new AbortController().signal };
-  const deps = { engine, authority, runs, facts: { live: () => ({ ...state }) }, now: () => time,
+  const deps = { engine, authority, runs, facts: { live: () => ({ ...state }) }, now: () => time, clearLeftovers: clear,
     createUserMessage: input => ({ ...input, id: `action-${++serial}` }), freezeMessage: freeze };
   const api = createActions(ctx, deps);
   t.after(async () => { complete({ reason: { kind: 'aborted' }, output: '' }); await settle(() => !!runs.get(admitted.runId).finishedAt); await engine.close(); });
-  return { ...api, engine, exec, ctx, authority, state, target, targetId, worker, jobs, runs, operations, calls, cancellations, reports, workspace, denied,
+  return { ...api, engine, exec, ctx, authority, state, target, targetId, worker, jobs, runs, operations, calls, cancellations, reports, workspace, denied, stuck,
     runId: admitted.runId, jobId: created.id, args: { type: 'ping', operationId: 'op', targetSessionId: targetId, message: 'Check current state' },
     current: () => runs.get(admitted.runId), setTime: value => { time = value; }, rebuild: () => createActions(ctx, deps),
     complete: value => complete(value) };
@@ -210,6 +211,14 @@ test('report recipient access revoked during durable reservation prevents any de
   await settle(()=>f.current().reportState==='unknown');
   assert.equal(f.reports.length,0);
   assert.ok(f.current().reportMessageId,'uncertain reserved identity remains durable and is not replayed');
+});
+
+test('neither an action nor a report wakes a session in which the prompt of a cut run still waits', async t => {
+  const f = await fixture(t); f.stuck.add(f.targetId).add('report');
+  const receipt = await f.action(f.args, f.exec);
+  assert.equal(receipt.status, 'rejected'); assert.match(receipt.note, /leftover/); assert.equal(f.calls.length, 0);
+  f.complete({ reason: 'completed', output: 'Done' }); await settle(() => !['none', 'reserved'].includes(f.current().reportState));
+  assert.equal(f.reports.length, 0); assert.equal(f.current().reportState, 'unknown');
 });
 
 test('unchanged descendant uses the exact canonical live parent root', async t => {

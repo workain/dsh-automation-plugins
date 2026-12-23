@@ -1,0 +1,55 @@
+import { failure } from './authority.js'
+
+const START=/^Scheduled instruction \(schedule=([^,\s]+), run=([^)\s]+)\)\./
+
+/**
+ * Prompts of runs that no longer exist. dsh keeps a session's queue on disk, so after a kill the prompt of a cut run may
+ * still wait there. Whoever wakes the session next would start it, without the limits of a scheduled run.
+ *
+ * To be created before the plugin waits for anything: dsh waits for the listeners of `agent/created` before a message can
+ * start a turn, so from here on nobody is faster. Sessions that were open already are cleaned in `open`.
+ */
+export function createLeftovers(ctx) {
+  const early=new WeakSet(ctx.agents.list()),ready=Promise.withResolvers()
+  let runs,isLive
+  /** Only the plugin's own prompt, of a stored run, under the id that this run has recorded, and only if the run is over. */
+  function isLeftover(agent,message) {
+    const source=message.source
+    let run,own=false
+    if(source?.kind==='extended-schedule') {
+      run=runs.get(source.runId)
+      own=run?.messageId===message.id&&run.jobId===source.scheduleId
+    } else if(source?.kind==='user') {
+      // A subagent's prompt is a plain user message. Its session was made for this one run.
+      const named=START.exec(message.content?.[0]?.text??'')
+      run=named?runs.get(named[2]):undefined
+      own=run?.initialSource==='user'&&run.executorSessionId===agent.id&&run.jobId===named[1]
+    }
+    return own&&!isLive(run.id)
+  }
+  /** Take them out of the queue. Throws if one stays, and then the caller must not wake the session. */
+  function clear(agent) {
+    if(!runs)failure('plugin-unloaded')
+    for(const message of [...agent.inbox.nextTurn,...agent.inbox.nextStep])
+      if(isLeftover(agent,message)&&!agent.inbox.remove(message.id))failure('leftover-prompt-not-removed')
+  }
+  function tidy(agent) {
+    try{clear(agent)}
+    catch(error){ctx.logger.warn(`extended schedules: the waiting prompt of an interrupted run may still start in session ${agent.id}: ${String(error.message).slice(0,512)}`)}
+  }
+  const off=ctx.on('agent/created',async({agent})=>{await ready.promise;if(runs)tidy(agent)})
+  return {
+    clear,
+    open(table,live) {
+      runs=table;isLive=live
+      for(const agent of ctx.agents.list())tidy(agent)
+      ready.resolve()
+    },
+    /** Whether a session that was open before the plugin has started the prompt of this run again in this process. */
+    startedAgain(run) {
+      const agent=run.startedAt<performance.timeOrigin&&run.messageId?ctx.agents.get(run.executorSessionId):undefined
+      return early.has(agent)&&agent.session.snapshotEvents().some(event=>event.type==='user/message'&&event.data.id===run.messageId&&event.time>=performance.timeOrigin)
+    },
+    close(){off();runs=undefined;ready.resolve()},
+  }
+}

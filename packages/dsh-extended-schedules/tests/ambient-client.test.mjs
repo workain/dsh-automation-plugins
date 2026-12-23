@@ -42,3 +42,23 @@ test('ambient surfaces stay distinct and reuse actual editor without automatic w
  assert.match(source,/locked \? b.receipt.request.ownerSessionId : owner/);assert.match(source,/node.showModal\(\)/);assert.match(source,/onError\(message\(err\)\); onClose\(\)/);
  const ambient=source.slice(source.indexOf('function createAmbient('),source.indexOf('    const styles ='));assert.doesNotMatch(ambient,/bridge\.write|setTimeout|setInterval|fetch\(/);
 })
+test('a refusal that wrote nothing frees the page; on a repeated request it proves nothing',async()=>{
+ const code=source.slice(source.indexOf('function createBridge('),source.indexOf('    // One ambient source per plugin mount')),answers=[];
+ const createBridge=new Script('('+code+')').runInNewContext({message:e=>e?.message??String(e),contribution:{},crypto:{randomUUID:()=>'op'}});
+ const bridge=createBridge({remote:{$mount:async()=>()=>{}},get:()=>({invoke:async()=>answers.shift()})});await bridge.connect();
+ const refused={ok:false,error:{code:'extended-schedules/request-failed',message:'Extended schedules: access-denied'}};
+ answers.push(refused);await bridge.write('run','s',{id:'j'});
+ assert.equal(bridge.getSnapshot().receipt.error,'denied');assert.equal(bridge.getSnapshot().receipt.locked,false);
+ answers.push({ok:false,error:{message:'network lost'}},refused);await bridge.write('run','s',{id:'j'});assert.equal(bridge.getSnapshot().receipt.locked,true);
+ await bridge.receipt();assert.equal(bridge.getSnapshot().receipt.locked,true);
+})
+test('an interruption is worded in the reader\'s language, any other issue as the Host wrote it',()=>{
+ const dictionary=language=>new Script('({'+source.match(new RegExp(`const ${language} = \\{([\\s\\S]*?)\\n    \\};`))[1]+'})').runInNewContext({});
+ const code=source.slice(source.indexOf('function issue('),source.indexOf('    function AmbientTasks('));
+ for(const [language,pattern]of [['en',/^Paused, because/],['ru',/^Приостановлена: Host/]]) {
+  const words=dictionary(language),issue=new Script('('+code+')').runInNewContext({en:dictionary('en')}),t=key=>words[key];
+  assert.match(issue({lastIssue:'x',interruption:{kind:'paused',runId:'run-1',startedAt:0}},t),pattern);
+  for(const kind of ['continues','off','older'])assert.match(issue({interruption:{kind,runId:'run-1',startedAt:0}},t),/run-1/);
+  assert.equal(issue({lastIssue:'other'},t),'other');assert.equal(issue({interruption:{kind:'constructor'},lastIssue:'other'},t),'other');assert.equal(issue({},t),null);
+ }
+})
