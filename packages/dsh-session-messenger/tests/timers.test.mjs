@@ -302,6 +302,10 @@ test('a chain in which each timer sets the next one ends after 20 steps, and the
   next(); assert.deepEqual(await can(h, h.b), listOnly(NOT_FOUND), '21 steps')
   // One that also names an early turn has a short way to all the others.
   next({ ...first, turn: 12 }); assert.deepEqual(await can(h, h.b), STANDS_IN, 'a short way')
+  // The same turn twice, 20 steps before the first one: named by the timer, and behind a message that came in as well.
+  h.turn(h.old, byPerson(admin)); for (let step = 1; step <= 19; step++) h.turn(h.old, { kind: 'schedule', setBy: [here(h, h.old)] })
+  const far = here(h, h.old); h.turn(h.a, { kind: 'schedule', setBy: [far] })
+  h.turn(h.b, { kind: 'schedule', setBy: [far] }, because(h, h.a)); assert.equal((await outcomes(h, h.b, h.c)).send, 'ok', 'the shorter one of two')
   // The first check of a chain that is too long already: nothing of it has been read before.
   h.turn(h.c, byPerson(admin)); for (let step = 1; step <= 21; step++) h.turn(h.c, { kind: 'schedule', setBy: [here(h, h.c)] })
   assert.deepEqual(await can(h, h.c), listOnly(NOT_FOUND), '21 steps at once')
@@ -336,7 +340,8 @@ test('more setting turns than one check reads: list only, until a person writes'
   // Another check may have read that one, so it is not missing.
   h.turn(h.c, byPerson(admin)); h.turn(h.c, { kind: 'schedule', setBy: [{ sessionId: 'a', turn: 253 }] }); assert.deepEqual(await can(h, h.c), STANDS_IN)
   h.turn(h.b, { kind: 'schedule', setBy: [...lists, { sessionId: 'a', turn: 253 }] }); assert.deepEqual(await can(h, h.b), listOnly(NOT_FOUND), 'one more')
-  h.turn(h.b, { kind: 'schedule', setBy: [...lists, { sessionId: 'a', turn: 252 }, { sessionId: 'a', turn: 1000 }] }); assert.deepEqual(await can(h, h.b), listOnly(NOT_FOUND), 'one that nobody has read')
+  h.turn(h.b, { kind: 'schedule', setBy: [{ sessionId: 'a', turn: 253 }, { sessionId: 'a', turn: 1000 }] }); const unread = here(h, h.b)
+  h.turn(h.b, { kind: 'schedule', setBy: [...lists, unread] }); assert.deepEqual(await can(h, h.b), listOnly(NOT_FOUND), 'ones that nobody has read')
   h.message(h.b, byPerson(admin)); assert.equal((await can(h, h.b)).send, 'ok', 'Bob wrote in this turn')
   h.turn(h.b, { kind: 'schedule', setBy: lists }); assert.deepEqual(await can(h, h.b), STANDS_IN, 'the next turn is checked anew')
 })
@@ -358,9 +363,9 @@ test('one check reads each turn once and stops at the bound, and what it has rea
   const twice = [gone, gone].map((setBy) => { h.turn(h.c, { kind: 'schedule', setBy }); return here(h, h.c) })
   await list(h.c, twice); assert.equal(reads, 32)
   const far = lists(h.c, turns.slice(50, 550)); await list(h.c, far); assert.equal(reads, MAX_SETTING_TURNS)
-  // Fill what the plugin keeps for all sessions, 1000 turns. The next check of `b` needs its 50 old ones and a new one.
-  for (let from = 300; from < 1000; from += 200) await list(h.old, lists(h.old, turns.slice(from, from + 200)))
-  assert.equal(await list(h.b, [...turns.slice(0, 50), here(h, h.old)]), 'ok', 'the new ones do not push out the old ones of the same check')
+  // Fill what the plugin keeps for all sessions, 1000 turns. Meanwhile `b` goes on needing its 50 old ones and a new one.
+  for (let from = 300; from < 900; from += 200) await list(h.old, lists(h.old, turns.slice(from, from + 200)))
+  for (const ref of turns.slice(900, 980)) assert.equal(await list(h.b, [...turns.slice(0, 50), ref]), 'ok', 'a new one does not push out the old ones of the same check')
 })
 
 const SETTERS = new URL('../../dsh-extended-schedules/setters.js', import.meta.url)
