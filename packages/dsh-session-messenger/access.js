@@ -96,9 +96,3 @@ function rootTurnsOf(sessionId, state, rows) {
   if (roots.size > 128) throw new Refusal('active-turn-unavailable-or-over-limit')
   return [...roots]
 }
-
-/** What a ledger row keeps of the people, sources and root turns behind it. */
-export function recordOf(acting) {
-  const actors = new Map(acting.people.map(({ record }) => [JSON.stringify(record), record]))
-  return { actors: [...actors.values()], sources: acting.sources, rootTurns: acting.rootTurns }
-}

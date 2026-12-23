@@ -1,0 +1,253 @@
+// Who a turn acts for (design 3.1), with which role, and that nobody is taken for the owner too early (3.2, 8).
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { ADMIN, admin, all, byPerson, createUserMessage, DAY, member, MEMBER, OTHER, outcomes, startHost, tenant } from './workain-host.mjs'
+
+const NOBODY = all('no-identity')
+const RELAY_ONLY = { list: 'ok', send: 'agent-triggered-turn-requires-replyTo-from-this-turn',
+  create: 'lifecycle-not-allowed-in-agent-message-triggered-turn', archive: 'lifecycle-not-allowed-in-agent-message-triggered-turn' }
+const telegram = id => ({ kind: 'user', principal: { kind: 'telegram-user', channel: 'telegram', id } })
+const webhook = source => ({ kind: 'webhook', provider: 'github', source, deliveryId: 'd', ruleId: 'r', form: 'notice', summary: 's' })
+const LISTED = { members: { [ADMIN]: 'admin', [MEMBER]: 'member' } }
+/** The people of the last ledger row, as `id:role`. */
+const actedFor = (host) => host.logs.filter(line => line.includes('without a person')).at(-1)?.match(/ for (.+), without a person \((.+)\)/)?.slice(1)
+
+async function ready(t, options) {
+  const h = await startHost(t, options)
+  h.a = h.session('a'); h.b = h.session('b')
+  if (options?.tenancy !== false && options?.known !== false) { h.request(ADMIN, 'admin'); h.request(MEMBER, 'member') }
+  return h
+}
+
+test('a person without a listed role is refused everywhere (0.3.2 lets them create, send and archive)', async (t) => {
+  const h = await ready(t)
+  h.policy({ members: { ...LISTED.members, [OTHER]: 'member' } })
+  h.turn(h.a, byPerson(tenant(OTHER, 'something-else')))
+  assert.deepEqual(await outcomes(h, h.a, h.b), all('person-without-role'))
+  assert.deepEqual(h.calls, { create: [], archive: [] })
+})
+
+test('a message or a retry of an admin and of a member', async (t) => {
+  const h = await ready(t)
+  for (const principal of [admin, member]) for (const kind of ['user', 'retry']) {
+    h.turn(h.a, { kind, rpcId: 'r', principal })
+    assert.deepEqual(await outcomes(h, h.a, h.b), all('ok'), `${principal.subjectId} ${kind}`)
+  }
+  assert.equal(actedFor(h), undefined, 'a person wrote, so nothing is logged as unattended')
+})
+
+test('turns that dsh records nobody for act for the session\'s owner', async (t) => {
+  const h = await ready(t)
+  const cases = [[{ kind: 'schedule' }, 'schedule'], [{ kind: 'extended-schedule', scheduleId: 's' }, 'schedule'], [{ kind: 'goal' }, 'goal'],
+    [{ kind: 'user' }, 'other'], [{ kind: 'subagent-settled', form: 'notice', summary: 's', senderSessionId: 'x' }, 'other'], [{ kind: 'never-heard-of' }, 'other']]
+  for (const [source] of cases) { h.turn(h.a, source); assert.deepEqual(await outcomes(h, h.a, h.b), NOBODY, source.kind) }
+  h.turn(h.a, byPerson(admin)); h.turn(h.a, byPerson(member))
+  for (const [source, name] of cases) {
+    h.turn(h.a, source)
+    assert.deepEqual(await outcomes(h, h.a, h.b), all('ok'), source.kind)
+    assert.deepEqual(actedFor(h), [`person ${MEMBER}`, name], 'the last one who wrote')
+  }
+  h.turn(h.a, { kind: 'runtime-context', form: 'snapshot', sections: [] })
+  assert.equal((await h.call(h.a, 'create')).status, 'completed')
+  assert.deepEqual(actedFor(h), [`person ${MEMBER}`, 'other'], 'context alone names nobody')
+})
+
+test('Telegram on a tenancy Host: nobody, and the session has no owner until a member writes', async (t) => {
+  const h = await ready(t)
+  h.policy({ ...LISTED, identities: { telegram: { 55: MEMBER } } })
+  h.turn(h.a, byPerson(member))
+  for (const source of [telegram('55'), telegram('66'), { kind: 'user', rpcId: 'telegram:1:2' }, { kind: 'user', rpcId: 'telegram-post:9' }]) {
+    h.turn(h.a, source); assert.deepEqual(await outcomes(h, h.a, h.b), NOBODY)
+    h.turn(h.a, { kind: 'schedule' }); assert.deepEqual(await outcomes(h, h.a, h.b), NOBODY)
+  }
+  h.turn(h.a, byPerson(member)); h.turn(h.a, { kind: 'schedule' })
+  assert.deepEqual(await outcomes(h, h.a, h.b), all('ok'))
+})
+
+test('Telegram on a single-owner Host: the owner only if listed', async (t) => {
+  const h = await ready(t, { tenancy: false, config: { ownerTelegramIds: ['55'] } })
+  h.turn(h.a, telegram('55')); assert.deepEqual(await outcomes(h, h.a, h.b), all('ok'))
+  h.turn(h.a, { kind: 'schedule' }); assert.deepEqual(await outcomes(h, h.a, h.b), all('ok'))
+  for (const source of [telegram('66'), { kind: 'schedule' }, { kind: 'user', rpcId: 'telegram-post:9' }]) {
+    h.turn(h.a, source); assert.deepEqual(await outcomes(h, h.a, h.b), NOBODY)
+  }
+  for (const source of [{ kind: 'user', rpcId: 'r' }, { kind: 'schedule' }, webhook('any')]) {
+    h.turn(h.a, source); assert.deepEqual(await outcomes(h, h.a, h.b), all('ok'))
+  }
+  h.turn(h.a, byPerson(admin)); assert.deepEqual(await outcomes(h, h.a, h.b), NOBODY, 'a principal of another type of Host')
+})
+
+test('a webhook acts for the person who stands behind it, with the listed role', async (t) => {
+  const h = await ready(t)
+  h.turn(h.a, webhook('github')); assert.deepEqual(await outcomes(h, h.a, h.b), NOBODY, 'no file')
+  h.policy({ ...LISTED, identities: { webhook: { github: MEMBER, gone: OTHER } } })
+  h.turn(h.a, webhook('github')); assert.deepEqual(await outcomes(h, h.a, h.b), all('ok'))
+  assert.deepEqual(actedFor(h), [`person ${MEMBER}`, 'webhook'])
+  h.turn(h.a, { kind: 'schedule' }); assert.deepEqual(await outcomes(h, h.a, h.b), all('ok'), 'and owns the session it created')
+  for (const source of ['nobody-set', 'gone', 'constructor']) { h.turn(h.b, webhook(source)); assert.deepEqual(await outcomes(h, h.b, h.a), NOBODY, source) }
+  h.policy({ identities: { webhook: { github: MEMBER } } })
+  h.turn(h.a, webhook('github')); assert.deepEqual(await outcomes(h, h.a, h.b), NOBODY, 'a known role is no list')
+})
+
+test('a message from another session acts for whom that session acted, not for the owner here', async (t) => {
+  const h = await ready(t)
+  h.turn(h.b, byPerson(admin))
+  h.turn(h.a, byPerson(member))
+  const receipt = await h.call(h.a, 'send', { sessionId: 'b', message: 'please' })
+  const [message] = h.b.inbox.nextTurn
+  assert.equal(message.id, receipt.messageId)
+  h.turn(h.b, message)
+  h.policy({ members: { [ADMIN]: 'admin' } })
+  assert.deepEqual(await outcomes(h, h.b, h.a), all('person-not-a-member'), 'the member is checked, although an admin owns b')
+  h.policy(LISTED)
+  assert.deepEqual(await outcomes(h, h.b, h.a), RELAY_ONLY)
+  assert.equal((await h.call(h.b, 'send', { sessionId: 'a', message: 'done', replyTo: message.id })).status, 'accepted')
+  assert.deepEqual(actedFor(h), [`person ${MEMBER}`, 'session-message'])
+})
+
+test('a session message without a usable row', async (t) => {
+  const h = await ready(t)
+  h.turn(h.b, byPerson(member))
+  const relay = { kind: 'agent-message', form: 'relay', senderSessionId: 'a' }
+  h.turn(h.b, relay)
+  assert.deepEqual(await outcomes(h, h.b, h.a), RELAY_ONLY, '0.3.2 and other plugins: the owner here stands in')
+  h.turn(h.b, { ...relay, ledgered: true })
+  assert.deepEqual(await outcomes(h, h.b, h.a), NOBODY, 'ours, but the row is gone')
+})
+
+test('several identities in one turn: every one must be allowed', async (t) => {
+  const h = await ready(t)
+  h.policy(LISTED)
+  h.turn(h.a, byPerson(admin), byPerson(tenant(OTHER, 'tenant-member')))
+  assert.deepEqual(await outcomes(h, h.a, h.b), NOBODY)
+  h.turn(h.a, byPerson(admin), telegram('66'))
+  assert.deepEqual(await outcomes(h, h.a, h.b), NOBODY)
+  h.turn(h.a, byPerson(admin), byPerson(member))
+  assert.deepEqual(await outcomes(h, h.a, h.b), all('ok'))
+})
+
+test('the exact message regulation-request queues, with the marker, is a turn without a person', async (t) => {
+  const h = await ready(t)
+  // packages/regulation-request/src/index.ts at 196aebb4, promptAsRequester, plus `via` (dsh-workain-plugins#29).
+  const queued = via => createUserMessage({ content: [{ type: 'text', text: 'request' }],
+    source: { kind: 'user', rpcId: 'request-id', principal: admin, ...(via === undefined ? {} : { via }) } })
+  for (const via of ['agent', 'later-value', '', null, false]) {
+    h.policy(LISTED)
+    h.turn(h.a, queued(via)); assert.deepEqual(await outcomes(h, h.a, h.b), all('ok'), String(via))
+    assert.deepEqual(actedFor(h), [`person ${ADMIN}`, 'session-message'])
+    h.policy({ ...LISTED, noPerson: { rules: [{ source: 'session-message', answer: 'deny' }] } })
+    assert.deepEqual(await outcomes(h, h.a, h.b), all('no-person-policy'))
+  }
+  h.policy(LISTED)
+  h.turn(h.a, { kind: 'schedule' }); assert.equal((await h.call(h.a, 'create')).status, 'completed')
+  assert.deepEqual(actedFor(h), [`person ${ADMIN}`, 'schedule'], 'nobody else wrote, so this person stands in')
+  h.turn(h.a, byPerson(member)); h.turn(h.a, queued('agent')); h.turn(h.a, { kind: 'schedule' })
+  await h.call(h.a, 'create'); assert.deepEqual(actedFor(h), [`person ${MEMBER}`, 'schedule'], 'it does not take the session over')
+})
+
+test('a session that an agent created acts for its creator until somebody writes in it', async (t) => {
+  const h = await ready(t)
+  h.turn(h.a, byPerson(member))
+  const { sessionId } = await h.call(h.a, 'create')
+  const child = h.agents.get(sessionId)
+  h.turn(child, { kind: 'goal' }); assert.deepEqual(await outcomes(h, child, h.b), all('ok'))
+  assert.deepEqual(actedFor(h), [`person ${MEMBER}`, 'goal'])
+})
+
+test('a fork inherits the last writer', async (t) => {
+  const h = await ready(t)
+  h.turn(h.a, byPerson(member))
+  h.a.session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+  const fork = h.session('fork', h.own, h.a.session)
+  h.turns.set('fork', 0)
+  fork.session.append('turn/start', { turn: 2 }); h.message(fork, { kind: 'schedule' })
+  assert.equal((await h.call(fork, 'create')).status, 'completed')
+  assert.deepEqual(actedFor(h), [`person ${MEMBER}`, 'schedule'])
+})
+
+test('the lower of the recorded and the current role counts', async (t) => {
+  const h = await ready(t, { known: false })
+  const archive = async () => (await outcomes(h, h.a, h.b)).archive
+  const off = members => h.policy({ memberArchive: false, ...(members ? { members } : {}) })
+  off()
+  h.request(ADMIN, 'admin'); h.turn(h.a, byPerson(admin)); assert.equal(await archive(), 'ok')
+  h.turn(h.a, byPerson(tenant(ADMIN, 'tenant-member'))); assert.equal(await archive(), 'tenant-admin-required', 'recorded as a member')
+  h.turn(h.a, byPerson(admin)); h.request(ADMIN, 'member', Date.now() + 5000)
+  assert.equal(await archive(), 'tenant-admin-required', 'demoted since')
+  h.request(MEMBER, 'member'); off({ [MEMBER]: 'admin' })
+  h.turn(h.a, byPerson(member)); assert.equal(await archive(), 'tenant-admin-required', 'a promotion does not raise what was recorded')
+  off({ [ADMIN]: 'admin' }); h.turn(h.a, byPerson(member))
+  assert.deepEqual(await outcomes(h, h.a, h.b), all('person-not-a-member'))
+})
+
+test('after a restart the member list decides, and without one nobody acts until their next request', async (t) => {
+  const first = await ready(t)
+  await first.stop()
+  const h = await ready(t, { home: first.root, known: false })
+  const archiveOf = async (principal) => { h.turn(h.a, byPerson(principal)); return outcomes(h, h.a, h.b) }
+  assert.deepEqual(await archiveOf(admin), NOBODY, 'no file')
+  h.request(ADMIN, 'admin'); assert.deepEqual(await archiveOf(admin), all('ok'), 'their next request makes the role known')
+  assert.deepEqual(await archiveOf(member), NOBODY)
+  for (const value of ['{', { unresolved: true }, { personSince: { [MEMBER]: Date.now() } }]) {
+    h.policy(value); assert.deepEqual(await archiveOf(member), NOBODY, JSON.stringify(value))
+  }
+  h.policy({ memberArchive: false, members: { [MEMBER]: 'member' } })
+  assert.deepEqual(await archiveOf(member), { ...all('ok'), archive: 'tenant-admin-required' })
+})
+
+test('after a restart: an admin on the list, an admin recorded as a member, and somebody removed meanwhile', async (t) => {
+  const h = await ready(t, { known: false, files: { 'agent-policy.json': { version: 1, memberArchive: false, members: { [ADMIN]: 'admin' }, personSince: { [MEMBER]: 1 } } } })
+  h.turn(h.a, byPerson(admin)); assert.deepEqual(await outcomes(h, h.a, h.b), all('ok'))
+  h.turn(h.a, byPerson(tenant(ADMIN, 'tenant-member')))
+  assert.deepEqual(await outcomes(h, h.a, h.b), { ...all('ok'), archive: 'tenant-admin-required' })
+  h.turn(h.a, byPerson(member)); assert.deepEqual(await outcomes(h, h.a, h.b), NOBODY)
+  h.turn(h.a, byPerson(tenant(ADMIN))); assert.deepEqual(await outcomes(h, h.a, h.b), all('person-without-role'))
+})
+
+test('absent, stopped and foreign people', async (t) => {
+  const old = Date.now() - 9 * DAY
+  const h = await ready(t, { known: false, files: { 'last-seen.json': { v: 1, ws: '3', since: old, seen: { [MEMBER]: old } }, 'agent-policy.json': { version: 1, ...LISTED } } })
+  h.turn(h.a, byPerson(member)); h.turn(h.a, { kind: 'schedule' })
+  assert.deepEqual(await outcomes(h, h.a, h.b), all('person-absent'))
+  h.policy({ ...LISTED, absentDays: 10 }); assert.deepEqual(await outcomes(h, h.a, h.b), all('ok'), 'the setting counts at once')
+  h.policy({ ...LISTED, personSince: { [MEMBER]: Date.now() - DAY } }); assert.deepEqual(await outcomes(h, h.a, h.b), all('ok'), 'added yesterday')
+  h.policy({ ...LISTED, identities: { webhook: { github: MEMBER } } })
+  h.turn(h.b, webhook('github')); assert.deepEqual(await outcomes(h, h.b, h.a), all('person-absent'), 'their webhooks as well')
+  // No request for nine days, but they write over the connection they still have open.
+  h.a.session.append('agent/inbox/spliced', { target: 'next-turn', start: 0, inserted: [createUserMessage({ content: [{ type: 'text', text: 'x' }], source: byPerson(member) })] })
+  assert.deepEqual(await outcomes(h, h.a, h.b), all('ok'), 'writing makes them present')
+  h.policy({ ...LISTED, stoppedPeople: [MEMBER] }); assert.deepEqual(await outcomes(h, h.a, h.b), all('person-stopped'))
+  h.policy(LISTED); h.turn(h.a, byPerson({ ...member, tenantId: '4' })); assert.deepEqual(await outcomes(h, h.a, h.b), NOBODY)
+})
+
+test('load order: nobody is taken for the owner before the type of Host is known', async (t) => {
+  const h = await ready(t, { tenancy: false, settle: false })
+  h.turn(h.a, { kind: 'user' })
+  assert.deepEqual(await outcomes(h, h.a, h.b), all('host-starting'))
+  await h.settle(); assert.deepEqual(await outcomes(h, h.a, h.b), all('ok'), 'a single-owner Host works once loading has settled')
+})
+test('load order: a tenancy Host at every step, also when a plugin fails or goes away', async (t) => {
+  const h = await ready(t, { tenancy: false, settle: false, entries: [] })
+  h.turn(h.a, { kind: 'user' })
+  assert.deepEqual(await outcomes(h, h.a, h.b), all('host-starting'))
+  const tenancy = h.mount.tenancy(); await tenancy
+  assert.deepEqual(await outcomes(h, h.a, h.b), NOBODY, 'one sign is enough')
+  await tenancy.dispose()
+  await h.settle(); assert.deepEqual(await outcomes(h, h.a, h.b), NOBODY, 'and it does not switch back')
+})
+for (const name of ['@deepseek-ai/dsh-workain-identity', '@deepseek-ai/dsh-experimental-tenancy']) {
+  test(`load order: ${name} is listed but failed to load`, async (t) => {
+    const h = await ready(t, { tenancy: false, entries: [name] })
+    h.turn(h.a, { kind: 'user' })
+    assert.deepEqual(await outcomes(h, h.a, h.b), NOBODY)
+  })
+}
+
+test('no log line holds a name or message text', async (t) => {
+  const h = await ready(t)
+  h.turn(h.a, byPerson(admin)); await outcomes(h, h.a, h.b)
+  h.turn(h.a, { kind: 'schedule' }); await outcomes(h, h.a, h.b)
+  h.turn(h.a, telegram('66')); await outcomes(h, h.a, h.b)
+  assert.ok(h.logs.some(line => line.includes('refused: no-identity')))
+  assert.ok(!h.logs.some(line => /not-for-logs|hello/.test(line)))
+})

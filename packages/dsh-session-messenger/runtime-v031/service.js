@@ -1,6 +1,5 @@
 import { createHash } from 'node:crypto'
-import { recordOf } from './access.js'
-import { createPruning } from './ledger.js'
+import { createPruning, recordOf } from './ledger.js'
 
 const ID = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/
 const MAX_RECORDS = 10000

@@ -8,6 +8,12 @@ export function addedFields(z) {
     sources: z.array(z.enum(['schedule', 'goal', 'webhook', 'session-message', 'other'])).max(5).optional() }
 }
 
+/** What a ledger row keeps of the people, sources and root turns behind it. */
+export function recordOf(acting) {
+  const actors = new Map(acting.people.map(({ record }) => [JSON.stringify(record), record]))
+  return { actors: [...actors.values()], sources: acting.sources, rootTurns: acting.rootTurns }
+}
+
 const SETTLED = new Set(['accepted', 'completed', 'rejected'])
 const EVERY = 60 * 60 * 1000
 /**
