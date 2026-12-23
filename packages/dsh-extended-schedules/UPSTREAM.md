@@ -5,6 +5,23 @@ This is a bounded local fork of `@deepseek-ai/dsh-schedule` **0.2.2-rc.5**.
 `f06a57f6fd5d7b0d2666b4d1b1a27d96aa3035a66de40ad2fc9cef3eba580040`.
 `LICENSE.upstream` is its original MIT license, SHA-256
 `ebb4f09972aee8608be255debaf78451a68e95c290f55c240dec2ecfa16ea6be`.
+
+## Supported core builds
+
+The clock transforms the **installed** schedule file, not `clock-source.js`, which is only the review copy of the
+first build below. It accepts exactly these files, never a pattern:
+
+| Core build | `lib/index.js` (`NATIVE_HASHES`) | `lib/typert.host.js` (`NATIVE_FACE_HASHES`) |
+|---|---|---|
+| 0.2.2-rc.5 and workain builds up to 52 | `f06a57f6fd5d7b0d2666b4d1b1a27d96aa3035a66de40ad2fc9cef3eba580040` | `2ae54ae911cf1e454873f15c95c7e4162f21588703acdc6c7275847e5667f831` |
+| workain build 53 (a task records who set it) | `c4a8ef73d5101b893fc2e7e2f48b8b92c310730313328a2fe8257ba75405e2fb` | `64af0dbf9c8e3b86827431ba328f89caef0970f2a944db1b71db7e3d77331263` |
+
+The Remote face holds source line numbers, so almost every edit of the schedule service changes both files. For a new
+build, put both into `tests/fixtures/`, add their hashes in `build-clock.mjs`, copy the changed files to
+`runtime-v030/`, and run the clock tests.
+
+On any other build the clock does not start. dsh's own scheduler is disabled by this package, so **no scheduled task
+runs**; the log then has one error that begins with `NO SCHEDULED TASK RUNS ON THIS HOST`. Stored tasks are kept.
 Upstream: https://github.com/deepseek-ai/deepseek-harness/tree/main/packages/schedule/schedule
 
 Read-only input installation:
@@ -13,7 +30,7 @@ The original source extraction was read-only. Deployment uses the profile plugin
 
 ## Strict Remote face preservation
 
-The original entry's removal withdraws its generated Typert contribution. Once an endpoint has had a strict definition, Gateway deliberately refuses permissive SRC fallback (`gateway/definition-unavailable`). The replacement now owns a registration of the exact canonical `@deepseek-ai/dsh-schedule/typert` manifest for its lifetime; its artifact is fingerprinted at `2ae54ae911cf1e454873f15c95c7e4162f21588703acdc6c7275847e5667f831`. Native argument/result schemas and endpoint/resource semantics are retained, not re-created. A real isolated Registry/Gateway/Peer/JSON-domain test verifies withdrawal, catalog RPC, input validation and remount, with no Session/model activation or storage mutation. A mount notification refreshes already-open failed catalogs.
+The original entry's removal withdraws its generated Typert contribution. Once an endpoint has had a strict definition, Gateway deliberately refuses permissive SRC fallback (`gateway/definition-unavailable`). The replacement now owns a registration of the exact canonical `@deepseek-ai/dsh-schedule/typert` manifest for its lifetime; its artifact is fingerprinted (see Supported core builds). Native argument/result schemas and endpoint/resource semantics are retained, not re-created. A real isolated Registry/Gateway/Peer/JSON-domain test verifies withdrawal, catalog RPC, input validation and remount, with no Session/model activation or storage mutation. A mount notification refreshes already-open failed catalogs.
 
 ## Bootstrap and deployment integration
 

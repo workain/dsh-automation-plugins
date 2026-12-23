@@ -2,15 +2,16 @@ import { dshInstallAnchor } from './dsh-install.mjs'
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
-import { realpathSync } from 'node:fs';
+import { readFileSync, realpathSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { buildClock, snapshot } from '../build-clock.mjs';
+import { buildClock } from '../build-clock.mjs';
 import { clockModuleSource, loadClockModule, apply } from '../clock-loader.js';
 const anchor = process.env.CLOCK_INSTALL_ANCHOR || dshInstallAnchor();
 const mod = await loadClockModule(anchor, { test: true });
 const nativeFile = realpathSync(createRequire(anchor).resolve('@deepseek-ai/dsh-schedule'));
 const canonical = await import(pathToFileURL(nativeFile).href);
+const snapshot = () => readFileSync(nativeFile, 'utf8');
 // Expected installed ESM targets, independent of the loader's resolver.
 const nativeRequire = createRequire(nativeFile);
 const specifiers = [...new Set([...snapshot().matchAll(/from "([^"]+)"/g)].map(match => match[1]))];
@@ -31,7 +32,7 @@ function fixture(tasks = []) {
     chain = result.catch(() => {}); return result;
   };
   const ctx = { agents: { withoutInitiator: work => work() }, logger: { warn: message => warnings.push(message) } };
-  const runtime = new Runtime(ctx, () => tasks, transact, async task => { tasks[tasks.findIndex(t => t.record.id === task.record.id)] = task; }, () => {}, { retention: { days: 30, records: 100 }, newSessionIntervalMs: 60000 }, () => {});
+  const runtime = new Runtime(ctx, () => tasks, transact, async task => { tasks[tasks.findIndex(t => t.record.id === task.record.id)] = task; }, () => {}, { retention: { days: 30, records: 100 }, newSessionIntervalMs: 60000 }, () => {}, () => ({ setBy: [] }));
   return { runtime, warnings, transact, tasks, owner: { effect: work => cleanups.push(work()) }, cleanups, inTransaction: () => inTransaction };
 }
 const remoteFaceFixture={typert:{register:()=>()=>{}},effect:fn=>fn()};
@@ -44,7 +45,7 @@ test('fingerprints, canonical errors, native exports, host-only API and unchange
   assert.equal(mod.ScheduleLogError, canonical.ScheduleLogError);
   assert.deepEqual(Object.keys(await loadClockModule(anchor)).sort(), Object.keys(canonical).sort());
   assert.equal(typeof mod.ScheduleService.prototype.registerTimedSource, 'function');
-  assert.equal(buildClock().match(/__esDecorate\(/g).length, snapshot().match(/__esDecorate\(/g).length);
+  assert.equal(buildClock(snapshot()).match(/__esDecorate\(/g).length, snapshot().match(/__esDecorate\(/g).length);
   for (const key of Object.keys(canonical.ScheduleService.Config.dict)) {
     assert.deepEqual(mod.ScheduleService.Config.dict[key].meta, canonical.ScheduleService.Config.dict[key].meta);
   }
