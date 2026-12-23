@@ -52,7 +52,7 @@ test('`via` with any value is not a person writing, context names nobody, a repl
   assert.equal(say(started, signed('1'), 'x', { surfaceOp: { replace: 1 } }), started)
   // A kind that is not on the list is like an agent's message that no row explains, whatever it says about a row.
   for (const more of [{}, { ledgered: true }]) assert.deepEqual(say(started, { kind: 'something-new', ...more }).relays, [{ id: 'message', ledgered: false, known: false, origin: null }])
-  assert.deepEqual(say(started, { kind: 'user-question-reply' }).authors, [{ from: 'reply', signed: false, askedIn: null }])
+  assert.deepEqual(say(started, { kind: 'user-question-reply' }).authors, [{ from: 'reply', signed: false, person: null, askedIn: null }])
 })
 
 test('a `via` message keeps the kind of its principal, and the owner stays', () => {

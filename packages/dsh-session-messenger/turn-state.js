@@ -52,16 +52,23 @@ function writerOf({ principal, rpcId }) {
 
 const turnOf = ({ sessionId, turn } = {}) => name(sessionId) && turnNumber(turn) ? { sessionId, turn } : undefined
 
+/** A member of an organization without the recorded roles, for a check that only the roles of that moment decide. */
+function personOnly(principal) {
+  const { roles, ...person } = tenantPerson(principal) ?? {}
+  return roles ? person : undefined
+}
+
 /**
  * Who set a timer, as dsh recorded it: turns of agents, and people who did it themselves. The roles recorded with these
  * people are left out, because only their roles at the moment of a check count.
- * `unknown` says why somebody may be missing: `older-build`, `record-lost`, or `unrecorded` where the message says nothing.
+ * `unknown` says why somebody may be missing: `older-build`, `record-lost`, or, where the message says nothing, `unrecorded`
+ * for dsh's own timers and `old-plugin` for jobs, which dsh-extended-schedules sends.
  */
-function settersOf({ setBy, settersUnknown }) {
-  if (!Array.isArray(setBy)) return { setBy: [], unknown: 'unrecorded' }
+function settersOf({ kind, setBy, settersUnknown }) {
+  if (!Array.isArray(setBy)) return { setBy: [], unknown: kind === 'extended-schedule' ? 'old-plugin' : 'unrecorded' }
   const known = setBy.slice(0, MAX_SETTERS).flatMap((setter) => {
-    const { roles, ...person } = tenantPerson(setter?.principal) ?? {}
-    return roles ? [{ person }] : turnOf(setter ?? undefined) ?? []
+    const person = personOnly(setter?.principal)
+    return person ? [{ person }] : turnOf(setter ?? undefined) ?? []
   })
   const complete = settersUnknown === undefined && known.length === setBy.length
   return { setBy: known, unknown: complete ? null : settersUnknown === 'older-build' ? 'older-build' : 'record-lost' }
@@ -79,8 +86,8 @@ function authorOf(source) {
   }
   if (kind === 'webhook') return { from: 'webhook', source: name(source.source) ? source.source : null }
   if (CONTEXT_KINDS.has(kind)) return undefined
-  // The answer to an agent's question. With a principal a person gave it.
-  if (kind === 'user-question-reply') return { from: 'reply', signed: source.principal !== undefined, askedIn: turnOf(source.askedIn ?? undefined) ?? null }
+  // The answer to an agent's question. With a principal a person gave it; `person` is `null` if it names no member.
+  if (kind === 'user-question-reply') return { from: 'reply', signed: source.principal !== undefined, person: personOnly(source.principal) ?? null, askedIn: turnOf(source.askedIn ?? undefined) ?? null }
   return TIMERS.has(kind) ? { from: 'timer', source: TIMERS.get(kind), ...settersOf(source) } : null
 }
 
@@ -102,10 +109,13 @@ export const origins = node => [...node.started, ...node.relays.flatMap(relay =>
 /** The turns that a message names: the one that asked for it, or those that set its timer. */
 export const causes = author => [author.cause, author.askedIn, ...(author.setBy ?? []).filter(setter => setter.turn !== undefined)].filter(Boolean)
 
-/** Of the messages that a turn is about to read: the timers and goals that may leave out somebody who set them, and whether a person wrote one. */
+/** Whether a schedule's message is dsh's note about a change. A note never says who set the schedule, so one that does fired, also if `fired` has dropped it. */
+const isNotice = (state, { id, source }) => source?.kind === 'schedule' && !state?.fired.includes(id) && source.setBy === undefined
+
+/** Of the messages that a turn is about to read: the timers and goals that may leave out somebody who set them, and whether a person wrote one of them or earlier in this turn. */
 export function firedTimers(state, messages) {
-  const authors = messages.filter(({ id, source }) => source?.kind !== 'schedule' || state?.fired.includes(id)).map(({ source }) => ({ kind: source?.kind, ...authorOf(source) }))
-  return { unknown: authors.filter(({ unknown }) => unknown), person: authors.some(({ from }) => from === 'person') }
+  const authors = messages.filter(message => !isNotice(state, message)).map(({ source }) => ({ kind: source?.kind, ...authorOf(source) }))
+  return { unknown: authors.filter(({ unknown }) => unknown), person: [...state?.authors ?? [], ...authors].some(({ from }) => from === 'person') }
 }
 
 /** Keep the facts of a finished turn while a job or a subagent that it started can still report. */
@@ -289,7 +299,7 @@ function closeCall(state, test, isError, meta) {
 
 export const turnStateDefinition = {
   key: 'workspaceSessionMessengerTurn',
-  stateVersion: 7,
+  stateVersion: 8,
   init: (header, inherited = 0) => ({ ...idle, session: { id: header?.id ?? null, inherited }, work: [], queue: { 'next-turn': [], 'next-step': [] }, taken: [], removed: [], untraced: null, fired: [], kept: [],
     owner: { writer: null, local: false, webhook: null, via: null } }),
   apply(state, event) {
@@ -333,11 +343,11 @@ function readMessage(state, event) {
   if (source?.kind === 'tool-jobs' || source?.kind === 'subagent-settled') return state.active ? noteEnd(state, data, event.time) : state
   // dsh's note that somebody changed a schedule has the same source as a schedule that fired. Only the latter is queued
   // for a turn of its own. The note goes into the next step and starts nothing, so it is context.
-  if (source?.kind === 'schedule' && !state.fired.includes(data.id)) return state
+  if (isNotice(state, data)) return state
   let author = authorOf(source)
   if (author === undefined) return state
-  // Beyond the bound nobody is dropped silently: such a timer counts as one whose record is lost.
-  if (author?.setBy && state.authors.reduce((sum, other) => sum + (other.setBy?.length ?? 0), author.setBy.length) > MAX_SETTERS) author = { ...author, setBy: [], unknown: 'record-lost' }
+  // Beyond the bound nobody is dropped silently: such a timer counts as one whose record is lost. A repeated one takes no room.
+  if (author?.setBy && !state.authors.some(other => JSON.stringify(other) === JSON.stringify(author)) && state.authors.reduce((sum, other) => sum + (other.setBy?.length ?? 0), author.setBy.length) > MAX_SETTERS) author = { ...author, setBy: [], unknown: 'record-lost' }
   if (author === null) {
     if (!state.active || state.overflow) return state
     if (state.relays.length >= MAX_RELAYS) return { ...state, overflow: true }
@@ -405,8 +415,8 @@ export function turnStateSchema(z) {
     z.object({ from: z.literal('webhook'), source: text.nullable() }).strict(),
     z.object({ from: z.literal('timer'), source: z.enum(['schedule', 'goal']),
       setBy: z.array(z.union([ref, z.object({ person: person.omit({ roles: true }) }).strict()])).max(MAX_SETTERS),
-      unknown: z.enum(['older-build', 'record-lost', 'unrecorded']).nullable() }).strict(),
-    z.object({ from: z.literal('reply'), signed: z.boolean(), askedIn: ref.nullable() }).strict()])
+      unknown: z.enum(['older-build', 'record-lost', 'unrecorded', 'old-plugin']).nullable() }).strict(),
+    z.object({ from: z.literal('reply'), signed: z.boolean(), person: person.omit({ roles: true }).nullable(), askedIn: ref.nullable() }).strict()])
   const turn = z.number().int().nonnegative().nullable()
   const by = z.enum(['job', 'subagent']), seq = z.number().int().nonnegative()
   const origin = z.object({ by, turn, child: text.nullable(), at: z.number().int().nonnegative().nullable() }).strict()
