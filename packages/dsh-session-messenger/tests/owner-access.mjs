@@ -30,5 +30,5 @@ export const turnOf = ({ relays = [], person = relays.length === 0, ...rest } = 
 /** Stand-in for children.js in tests that create no child: it only knows which sessions have a record. child-session.test.mjs has the real one. */
 export function recordsOnly() {
   const recorded = new Set()
-  return { settled: async () => {}, depthOf: () => 0, running: () => 0, during: (_id, _check, run) => run(), recorded: session => recorded.has(session.id), finish: async ({ id }) => { recorded.add(id) } }
+  return { settled: async () => {}, depthOf: () => 0, places: { full: () => false, hold: () => () => {}, woke() {} }, during: (_id, _check, run) => run(), recorded: session => recorded.has(session.id), finish: async ({ id }) => { recorded.add(id) } }
 }

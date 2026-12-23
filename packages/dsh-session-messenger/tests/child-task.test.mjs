@@ -2,7 +2,7 @@
 // when something stops in between. dsh's own packages do the work (real-host.mjs).
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { writeFileSync } from 'node:fs'
+import { rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { FOREVER, startRealHost, until } from './real-host.mjs'
 import { ADMIN, byPerson, createUserMessage, load, MEMBER, member, messenger, ORG } from './workain-host.mjs'
@@ -110,6 +110,7 @@ const CHANGES = {
   'the creator may write less': [h => h.ctx.permissionPresets.set(h.agents.get('a').session, 'read-only'), 'permissions-changed'],
   'the new session may write more': [(h, id) => h.ctx.permissionPresets.set(h.ctx.sessions.get(id), 'danger-full-access'), 'task-not-sent'],
   'the new session is archived': [(h, id) => h.archived.push(id), 'operation-or-persistence-not-confirmed|task-not-sent'],
+  'somebody wrote there and got an answer': [async (h, id) => { const c = h.agents.get(id); c.followup(message(byPerson(member), 'first')); await ended(h, c) }, 'task-not-sent'],
   'somebody writes there first': [(h, id) => { h.agents.get(id).followup(message(byPerson(member), 'first')) }, 'task-not-sent'],
 }
 for (const [what, [change, expected]] of Object.entries(CHANGES)) test(`no task is sent when, right before it, ${what}`, async (t) => {
@@ -214,30 +215,129 @@ test('a blank session that a person asked for counts once it works', async (t) =
   assert.equal((await child(h, b, {}, byPerson(member))).task, 'sent', 'and no longer when it is done')
 })
 
-test('an idle session with an unread message holds a place, and the refusal says so; an archived one holds none', async (t) => {
-  const h = await organization(t, { limits: { runningPerHost: 1, createsPerMinute: 100 } }), a = await h.session('a')
-  const c = h.agents.get((await child(h, a, { task: undefined }, byPerson(member))).sessionId)
-  const wait = () => { c.send(message(byPerson(member), 'unread'), 'next-turn', false); assert.deepEqual([c.status, c.inbox.nextTurn.length], ['idle', 1]) }
-  wait()
-  const { refused } = await child(h, a, {}, byPerson(member))
-  assert.match(refused, /running-limit: .* all 1 places .* 0 working, 1 idle with an unread message.*when a person archives it/)
-  // The two ways out that the refusal names.
-  h.archived.push(c.id)
-  const next = h.agents.get((await child(h, a, {}, byPerson(member))).sessionId); await ended(h, next)
-  h.archived.length = 0
-  assert.equal(reason(await child(h, a, {}, byPerson(member))), 'running-limit')
-  assert.equal((await use(h, a, SEND, { sessionId: c.id, message: 'x' }, byPerson(member))).status, 'accepted')
-  await until(() => c.status === 'idle' && c.inbox.nextTurn.length === 0, 'both messages read')
-  assert.equal((await child(h, a, {}, byPerson(member))).task, 'sent')
+/** A step that lasts until `done` is called. */
+const WORK = [['bash', { command: 'until [ -e release ]; do sleep 0.02; done', description: 'x' }]]
+const done = h => writeFileSync(join(h.own.path, 'release'), '')
+const full = limit => ({ limits: { runningPerHost: limit, createsPerMinute: 100, createsPerRootTurn: 100 } })
+const blank = async (h, agent, source = byPerson(member)) => h.agents.get((await child(h, agent, { task: undefined }, source)).sessionId)
+const works = h => [...h.agents.list()].filter(agent => !['a', 'b', 'x'].includes(agent.id) && agent.status !== 'idle').length
+
+for (const source of [byPerson(member), SCHEDULE]) test(`messages do not start more blank children than may work, ${source === SCHEDULE ? 'without' : 'with'} a person; what was refused can be sent later`, async (t) => {
+  const h = await organization(t, full(1)), a = await h.session('a'), made = []
+  if (source === SCHEDULE) await use(h, a, CREATE, {}, byPerson(member))
+  for (let i = 0; i < 4; i++) { made.push(await blank(h, a, source)); h.play(made[i].id, WORK, 'done') }
+  const send = i => use(h, a, SEND, { operationId: `m-${i}`, sessionId: made[i].id, message: 'x' }, source)
+  assert.equal((await send(0)).status, 'accepted')
+  const before = h.table('receipts').size
+  for (const i of [1, 2, 3]) { const answer = await send(i); assert.equal(reason(answer), 'running-limit'); assert.match(answer.refused, /Nothing was sent.*the same call works/) }
+  assert.equal(works(h), 1)
+  assert.deepEqual([h.table('receipts').size, made.slice(1).map(c => c.inbox.nextTurn.length + read(h, c).length)], [before, [0, 0, 0]], 'no row, so nothing counts, and no message')
+  assert.equal((await use(h, a, SEND, { sessionId: made[0].id, message: 'more' }, source)).status, 'accepted', 'one that works can get more')
+  done(h); await until(() => made[0].status === 'idle' && made[0].inbox.nextTurn.length === 0)
+  assert.equal((await send(1)).status, 'accepted', 'the same call')
+  await ended(h, made[1])
 })
 
-test('the limit of working sessions stops creations, not the messages that wake a blank child', async (t) => {
-  const h = await organization(t, { limits: { runningPerHost: 1, createsPerMinute: 100 } }), a = await h.session('a'), made = []
-  for (let i = 0; i < 2; i++) made.push(h.agents.get((await child(h, a, { task: undefined }, byPerson(member))).sessionId))
-  for (const { id } of made) { h.play(id, FOREVER); assert.equal((await use(h, a, SEND, { sessionId: id, message: 'x' }, byPerson(member))).status, 'accepted') }
-  await until(() => made.every(({ status }) => status === 'running'))
-  const { refused } = await child(h, a, {}, byPerson(member))
-  assert.match(refused, /running-limit: .* 2 working, 0 idle/); assert.doesNotMatch(refused, /archives it/)
+test('with the default limit timers cannot have more than 20 children work at once', async (t) => {
+  const h = await organization(t, { limits: { createsPerMinute: 100 } }), senders = [], made = []
+  for (const id of ['a', 'b', 'x']) { const agent = await h.session(id); await use(h, agent, 'list_workspace_sessions', { operationId: undefined }, byPerson(member)); senders.push(agent) }
+  await Promise.all(senders.map(async (agent) => { for (let i = 0; i < 8; i++) { const c = await blank(h, agent, SCHEDULE); h.play(c.id, FOREVER); made.push([agent, c]) } }))
+  assert.equal(made.length, 24)
+  const answers = (await Promise.all(senders.map(async (agent) => { const list = []; for (const [from, c] of made) if (from === agent) list.push(reason(await use(h, agent, SEND, { sessionId: c.id, message: 'x' }, SCHEDULE))); return list }))).flat()
+  assert.deepEqual([answers.filter(x => x === 'accepted').length, answers.filter(x => x === 'running-limit').length, works(h)], [20, 4, 20])
+})
+
+test('sends and a creation at the same moment do not pass the limit together', async (t) => {
+  const h = await organization(t, full(1)), a = await h.session('a'), b = await h.session('b'), x = await h.session('x'), all = [a, b, x], made = []
+  for (const agent of all) { const c = await blank(h, agent); h.play(c.id, WORK, 'done'); made.push(c) }
+  const answers = await Promise.all(all.map((agent, i) => use(h, agent, SEND, { sessionId: made[i].id, message: 'x' }, byPerson(member))))
+  assert.deepEqual(answers.map(reason).sort(), ['accepted', 'running-limit', 'running-limit'])
+  done(h); await until(() => works(h) === 0)
+
+  // One that is reserved and not in the inbox yet has its place already. `hold` stops it right there.
+  const hold = (table, status) => {
+    const { put } = table, reached = Promise.withResolvers(), gate = Promise.withResolvers()
+    table.put = async function (key, row) { const saved = await put.call(this, key, row); if (row.status === status) { table.put = put; reached.resolve(); await gate.promise } return saved }
+    return { reached: reached.promise, go: gate.resolve }
+  }
+  const { create } = h.ctx.sessionController, inside = Promise.withResolvers(), gate = Promise.withResolvers()
+  h.ctx.sessionController.create = async (request) => { inside.resolve(); await gate.promise; return create(request) }
+  const creating = child(h, a, {}, byPerson(member)); await inside.promise
+  try { assert.equal(reason(await use(h, b, SEND, { sessionId: made[1].id, message: 'x' }, byPerson(member))), 'running-limit', 'a creation with a task that is under way') }
+  finally { h.ctx.sessionController.create = create; gate.resolve(); done(h) }
+  await ended(h, h.agents.get((await creating).sessionId))
+
+  // The other way round: the creation waits for the reservation of the message, and then sees it.
+  rmSync(join(h.own.path, 'release'))
+  const held = hold(h.table('receipts'), 'reserved'), sending = use(h, b, SEND, { sessionId: made[1].id, message: 'x' }, byPerson(member))
+  await held.reached
+  const other = child(h, a, {}, byPerson(member))
+  await new Promise(resolve => setTimeout(resolve, 100)); held.go()
+  assert.deepEqual([reason(await sending), reason(await other)], ['accepted', 'running-limit'])
+  done(h)
+})
+
+test('a place that is taken while a message is on its way refuses the message', async (t) => {
+  const h = await organization(t, full(1)), a = await h.session('a'), b = await h.session('b'), first = await blank(h, a), second = await blank(h, b)
+  h.play(first.id, FOREVER)
+  const { sessionQuery } = h.ctx, { filterSessions } = sessionQuery, reached = Promise.withResolvers(), gate = Promise.withResolvers()
+  sessionQuery.filterSessions = async function (...args) { sessionQuery.filterSessions = filterSessions; reached.resolve(); await gate.promise; return filterSessions.apply(this, args) }
+  const sending = use(h, b, SEND, { sessionId: second.id, message: 'x' }, byPerson(member)); await reached.promise
+  // A person starts the other one meanwhile, without asking the messenger.
+  first.followup(message(byPerson(member))); gate.resolve()
+  assert.equal(reason(await sending), 'running-limit')
+  assert.deepEqual([h.table('receipts').size, read(h, second).length, second.inbox.nextTurn.length], [0, 0, 0])
+})
+
+test('a child can always write to the session that created it; others cannot start that one while the Host is full', async (t) => {
+  // Two at first, because the creator works while it creates.
+  const h = await organization(t, full(2)), a = await h.session('a')
+  // A session that an agent created, and that has a child of its own.
+  const creator = h.agents.get((await use(h, a, CREATE, {}, byPerson(member))).sessionId), c = await blank(h, creator)
+  h.play(c.id, WORK, [[SEND, { operationId: 'result', sessionId: creator.id, message: 'the result' }]], 'done')
+  assert.equal((await use(h, creator, SEND, { sessionId: c.id, message: 'x' }, byPerson(member))).status, 'accepted')
+  await until(() => c.status === 'running' && creator.status === 'idle')
+  h.rules(full(1))
+  assert.equal(reason(await use(h, a, SEND, { sessionId: creator.id, message: 'x' }, byPerson(member))), 'running-limit')
+  h.play(creator.id, 'read')
+  done(h); await until(() => h.answers(c, SEND).length === 1)
+  assert.equal(h.answers(c, SEND)[0].status, 'accepted')
+  await until(() => read(h, creator).some(item => JSON.stringify(item).includes('the result')), 'the result')
+})
+
+test('a message that only waits holds no place; one that dsh starts on later does', async (t) => {
+  const h = await organization(t, full(1)), a = await h.session('a'), waiting = await blank(h, a), busy = await blank(h, a), third = await blank(h, a)
+  const send = c => use(h, a, SEND, { sessionId: c.id, message: 'x' }, byPerson(member))
+  waiting.send(message(byPerson(member), 'unread'), 'next-turn', false)
+  assert.deepEqual([waiting.status, waiting.inbox.nextTurn.length], ['idle', 1])
+  // While dsh maintains a session, it is idle and starts on its messages after that.
+  const gate = Promise.withResolvers(), maintained = busy.runMaintenance(() => gate.promise)
+  try {
+    assert.equal((await send(busy)).status, 'accepted'); assert.deepEqual([busy.status, busy.inbox.nextTurn.length], ['idle', 1])
+    for (const c of [waiting, third]) assert.equal(reason(await send(c)), 'running-limit')
+    assert.equal(reason(await child(h, a, {}, byPerson(member))), 'running-limit')
+    h.archived.push(busy.id)
+    const other = await child(h, a, {}, byPerson(member)); assert.equal(other.task, 'sent', 'dsh starts nothing in an archived one')
+    await ended(h, h.agents.get(other.sessionId)); h.archived.length = 0
+  } finally { gate.resolve() }
+  await maintained; await ended(h, busy)
+  assert.equal((await send(waiting)).status, 'accepted'); await until(() => waiting.status === 'idle' && waiting.inbox.nextTurn.length === 0)
+})
+
+test('after a stop of the Host a waiting message holds no place until something starts the session', async (t) => {
+  const first = await organization(t, full(1)), sender = await first.session('a'), c = await blank(first, sender)
+  c.send(message(byPerson(member), 'unread'), 'next-turn', false)
+  for (const agent of [sender, c]) await first.ctx.sessions.flush(agent.session)
+  const home = first.copy(); await first.stop()
+  const h = await organization(t, { ...full(1), home, attached: [c.id] }), a = await h.session('a', true), waiting = await h.session(c.id, true)
+  assert.deepEqual([waiting.status, waiting.inbox.nextTurn.length], ['idle', 1])
+  // The copied files are in another folder than the sessions were made for.
+  h.ctx.permissionPresets.set(a.session, 'read-only')
+  const other = await child(h, a, {}, byPerson(member)); assert.equal(other.task, 'sent')
+  await ended(h, h.agents.get(other.sessionId))
+  h.play(waiting.id, FOREVER)
+  assert.equal((await use(h, a, SEND, { sessionId: waiting.id, message: 'x' }, byPerson(member))).status, 'accepted')
+  assert.equal(reason(await child(h, a, {}, byPerson(member))), 'running-limit', 'now it works')
 })
 
 const withTask = [CREATE, { child: true, title: 'x', task: TASK }]

@@ -31,10 +31,7 @@ export function createLifecycleService(ctx, { table, access, children, tasks, re
     if (depth > Math.min(acting.policy.limits.depth, maxDepth)) fail('depth-limit: a session that an agent created cannot create sessions of its own here. Stop, do not retry; say so and wait for a person.')
     if (counted && childLimitReached(table, ctx.workspaceRegistry, sender.id, acting.policy.limits.liveChildren)) fail('child-limit: this session has as many live sessions of its own as it may have. Archive one that is done, or say so and wait for a person.')
     // A blank session that a person asked for does not work yet.
-    if (counted || task) {
-      const { working, waiting } = children.running()
-      if (working + waiting >= acting.policy.limits.runningPerHost) fail(`running-limit: sessions that agents created hold all ${acting.policy.limits.runningPerHost} places on this Host: ${working} working, ${waiting} idle with an unread message. Stop, do not retry; say so and wait. A working one frees its place when it is done.${waiting ? ' An idle one does not start by itself: it frees its place when a new message makes it read the waiting one, or when a person archives it.' : ''}`)
-    }
+    if ((counted || task) && children.places.full(acting.policy.limits.runningPerHost)) fail(`running-limit: sessions that agents created work in all ${acting.policy.limits.runningPerHost} places on this Host. Nothing was created. Do not retry now; when one of them is done, the same call works. Say so and wait.`)
     return { child, depth, counted }
   }
   /** The creator's agent preset, which decides the tools. The Host's default is never used in its place without a word. */
@@ -124,7 +121,8 @@ export function createLifecycleService(ctx, { table, access, children, tasks, re
     } finally { observation[Symbol.dispose]() }
   }
 
-  async function executeInner(kind, args, exec) {
+  /** @param cleanup takes what must be undone when the call ends, however it ends. */
+  async function executeInner(kind, args, exec, cleanup) {
     await access.prepare(scope(exec).sender, exec.signal)
     access.identify(scope(exec).sender, kind)
     const { sender, workspace } = scope(exec)
@@ -181,7 +179,7 @@ export function createLifecycleService(ctx, { table, access, children, tasks, re
         requireRoom(reserving)
         origin = { ...place(sender, reserving, child, withTask), operationId: args.operationId, ...permissions(reserving), ...(message ? { taskMessageId: message.id } : {}) }
       }
-      if (message) tasks.requireRoom(reserving, sender.id, sessionId)
+      if (message) { tasks.requireRoom(reserving, sender.id, sessionId); cleanup.push(children.places.hold(sessionId)) }
       row = { kind, sender: sender.id, sessionId, workspaceId: workspace.id, incarnation: workspace.createdAt,
         signature, createdAt: now(), status: 'reserved', ...(naming ?? {}), ...(origin ? { origin } : {}), ...recordOfOperation(reserving) }
       await save(key, row)
@@ -247,8 +245,11 @@ export function createLifecycleService(ctx, { table, access, children, tasks, re
           children.confirmPermissions(target.session, origin)
           if (ctx.agents.get(sessionId) !== target || ctx.workspaceRegistry.archivedSessionIds.includes(sessionId) || target.status !== 'idle'
             || target.inbox.nextTurn.length || target.inbox.nextStep.length) throw Error('new session changed before its task')
+          // Somebody wrote there, and got an answer already.
+          if (target.session.snapshotEvents().some(({ type }) => type === 'turn/start')) throw Error('new session has worked before its task')
           sending = true
           target.followup(message)
+          children.places.woke(target, message.id)
           if (!await ctx.sessions.flush(target.session)) throw Error('persistence did not acknowledge inbox')
           await taskIs('sent', 'accepted')
         }
@@ -282,7 +283,7 @@ export function createLifecycleService(ctx, { table, access, children, tasks, re
     scope(exec)
     if (waiting >= 64) fail('operation-queue-full')
     waiting++
-    const operation = tail.then(() => executeInner(kind, args, exec))
+    const cleanup = [], operation = tail.then(() => executeInner(kind, args, exec, cleanup)).finally(() => { for (const undo of cleanup) undo() })
     tail = operation.catch(() => {}).finally(() => { waiting-- })
     return operation
   }

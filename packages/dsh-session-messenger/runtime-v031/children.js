@@ -196,19 +196,40 @@ export function createChildren(ctx, { operations, rowOf, recordOf, readTurnState
     try { return { header: handle.header, inherited: handle.inheritedEventCount, events: (await handle.read(0, undefined, { signal: stopping.signal })).events } } finally { await handle.close() }
   }
 
-  /**
-   * How many sessions that agents created work right now on this Host, or are about to, and how many open ones are idle with a
-   * message that they have not read. An archived one of those does not start on it.
-   */
+  /** Sessions that are being created with a task. They count before the task is in the inbox. */
+  const starting = new Set()
+  /** The last message that this plugin woke an open session with. dsh starts on it later if the session is busy with maintenance. */
+  const woken = new WeakMap()
+  /** The ids of the sessions that agents created and that work right now on this Host, or are about to. A message that only waits, as after a stop, starts nothing. */
   function running() {
-    const working = new Set(), waiting = new Set()
-    for (const [, { kind, status, sessionId, origin }] of operations.entries()) {
-      if (kind !== 'create' || status === 'rejected') continue
-      const agent = ctx.agents.get(sessionId)
-      if ((status === 'reserved' && origin?.taskMessageId) || (agent && agent.status !== 'idle')) working.add(sessionId)
-      else if (agent?.inbox.nextTurn.length > 0 && !ctx.workspaceRegistry.archivedSessionIds.includes(sessionId)) waiting.add(sessionId)
+    const ids = new Set(starting), created = new Set()
+    for (const [, row] of operations.entries()) if (row.kind === 'create' && row.status !== 'rejected') created.add(row.sessionId)
+    for (const agent of ctx.agents.list?.() ?? []) {
+      if (!created.has(agent.id) && !recordOf(agent.session)) continue
+      if (agent.status !== 'idle' || (agent.inbox.nextTurn.some(({ id }) => id === woken.get(agent)) && !ctx.workspaceRegistry.archivedSessionIds.includes(agent.id))) ids.add(agent.id)
     }
-    return { working: working.size, waiting: waiting.size }
+    return ids
+  }
+  /**
+   * The places of `runningPerHost`. A check and what it admits, `hold` or the message itself, belong in one lock.
+   */
+  const places = {
+    /** Whether there is no place for one more. */
+    full: limit => running().size >= limit,
+    /**
+     * Whether a message must not go out, because it would start one more session that an agent created. A session that works
+     * already has its place. A child may always write to its creator, or its result would be lost; that one has worked before.
+     */
+    refuses(limit, senderId, targetId) {
+      if (!places.created(targetId) || rowOf(senderId)?.sender === targetId) return false
+      const ids = running()
+      return !ids.has(targetId) && ids.size >= limit
+    },
+    /** Keep a place for a new session until the returned function is called, which is when its task is in the inbox or was given up. */
+    hold(sessionId) { starting.add(sessionId); return () => { starting.delete(sessionId) } },
+    /** Call right after the message went into the inbox. */
+    woke(agent, messageId) { woken.set(agent, messageId) },
+    created: id => rowOf(id) !== undefined || Boolean(ctx.agents.get(id) && recordOf(ctx.agents.get(id).session)),
   }
 
   /** Give creations that a stop cut off their result. Nothing is created again. */
@@ -276,7 +297,7 @@ export function createChildren(ctx, { operations, rowOf, recordOf, readTurnState
   let settled = Promise.resolve(), repaired = Promise.resolve()
   return {
     recorded: session => recordOf(session) !== null,
-    permissionsFor, finish, finishOpened, unfinished, depthOf, requireUnchanged, confirmPermissions, running,
+    permissionsFor, finish, finishOpened, unfinished, depthOf, requireUnchanged, confirmPermissions, places,
     /** Create or finish a session. `changed` is called if its creator does not have the reserved permissions any more, or nobody can tell. */
     async during(sessionId, changed, run) {
       creating.set(sessionId, changed)

@@ -50,9 +50,13 @@ export const validText = text => typeof text === 'string' && text.trim() !== '' 
  * @param reserve runs one reservation at a time, also those of created sessions with a task, which count in the same ledger.
  * Live runtime dependencies are injected so tests use the exact service without a second implementation.
  */
-export function createMessagingService(ctx, { table, createUserMessage, freezeMessage, access, unfinished = () => false, reserve = run => run(), now = Date.now }) {
+export function createMessagingService(ctx, { table, createUserMessage, freezeMessage, access, unfinished = () => false, places, reserve = run => run(), now = Date.now }) {
   if (typeof access?.require !== 'function') fail('access-check-required')
   const prune = createPruning(table)
+  /** Refuse a message that would start one more session than may work on this Host. Nothing is written, so the same call works later. */
+  function requirePlace({ policy: { limits } }, from, to) {
+    if (places?.refuses(limits.runningPerHost, from, to)) fail(`running-limit: sessions that agents created work in all ${limits.runningPerHost} places on this Host, and this message would start one more. Nothing was sent. Do not retry now; when one of them is done, the same call works. Say so and wait.`)
+  }
   let closed = false, poisoned = false, waiting = 0
   let tail = Promise.resolve()
 
@@ -162,6 +166,8 @@ export function createMessagingService(ctx, { table, createUserMessage, freezeMe
       if (limit) fail(LIMITS[limit])
     }
     requireRoom(acting)
+    // An early answer, before a session that is not loaded is opened for nothing.
+    requirePlace(acting, sender.id, a.sessionId)
     const time = now()
     const recent = records.filter(row => time - row.createdAt < 60000)
     if (recent.filter(row => row.sender === sender.id).length >= MAX_PER_MINUTE) fail('sender-rate-limit')
@@ -186,20 +192,23 @@ export function createMessagingService(ctx, { table, createUserMessage, freezeMe
       const reserving = access.require(sender, 'send', subject, false)
       requireRoom(reserving)
       if (unfinished(target.session)) fail('child-unfinished: the creation of this session did not finish, so it may have wider permissions than its creator. Do not retry; a person can write in it.')
+      requirePlace(reserving, sender.id, target.id)
       const reserved = { signature, sender: sender.id, target: target.id, workspaceId: workspace.id,
         incarnation: workspace.createdAt, messageId: delivered.id, status: 'reserved', createdAt: time, depth,
         ...(a.replyTo ? { replyTo: a.replyTo } : {}), ...recordOfMessage(reserving) }
       await save(key, reserved)
+      try {
+        scope(exec, workspace, a.sessionId)
+        access.require(sender, 'send', subject, false)
+        if (ctx.agents.get(target.id) !== target || target.inbox.nextTurn.length + target.inbox.nextStep.length >= 16) fail('target-admission-changed')
+      }
+      catch { return { ...reserved, status: 'rejected', reason: 'admission-changed-before-enqueue' } }
+      // Still in the lock: the next check of the places must see that this session starts.
+      try { target.followup(delivered); places?.woke(target, delivered.id) } catch { return { ...reserved, status: 'unknown', reason: 'delivery-or-persistence-not-confirmed' } }
       return reserved
     })
+    if (row.status !== 'reserved') { await save(key, row); return receipt(row) }
     try {
-      scope(exec, workspace, a.sessionId)
-      access.require(sender, 'send', subject, false)
-      if (ctx.agents.get(target.id) !== target || target.inbox.nextTurn.length + target.inbox.nextStep.length >= 16) fail('target-admission-changed')
-    }
-    catch { const rejected = { ...row, status: 'rejected', reason: 'admission-changed-before-enqueue' }; await save(key, rejected); return receipt(rejected) }
-    try {
-      target.followup(delivered)
       if (!await ctx.sessions.flush(target.session)) throw Error('persistence did not acknowledge inbox')
       const accepted = { ...row, status: 'accepted' }
       await save(key, accepted)
