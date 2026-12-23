@@ -284,3 +284,12 @@ test('a message or a session that was refused after its row was written does not
   assert.equal(code(await h.call(h.a, 'create')), 'completed'); assert.equal(code(await h.call(h.a, 'create')), 'create-limit')
   await refuse('operations'); assert.equal(code(await h.call(h.a, 'create')), 'completed')
 })
+
+test('a session whose creation has an unknown outcome counts: it may exist', async (t) => {
+  const h = await ready(t, { limits: { createsPerRootTurn: 1 } })
+  h.turn(h.a, byPerson(member)); assert.equal(code(await h.call(h.a, 'create')), 'completed')
+  for (const status of ['reserved', 'unknown']) {
+    for (const [key, row] of h.table('operations').entries()) await h.table('operations').put(key, { ...row, status })
+    later(); assert.equal(code(await h.call(h.a, 'create')), 'create-limit', status)
+  }
+})
