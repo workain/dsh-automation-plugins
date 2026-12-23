@@ -28,7 +28,7 @@ test('manual Remote contribution retains the contract transport', () => {
 });
 
 test('receipt readback uses the retained serialized write and does not mint a key', () => {
-  const receiptBody = source.slice(source.indexOf('async receipt()'), source.indexOf('abandon()'));
+  const receiptBody = source.slice(source.indexOf('async receipt(first'), source.indexOf('abandon()'));
   assert.match(receiptBody, /await invoke\(retained\.text\)/);
   assert.doesNotMatch(receiptBody, /randomUUID|bridge\.write|JSON\.stringify|expectedRevision\s*:/);
   assert.equal([...source.matchAll(/crypto\.randomUUID\(\)/g)].length, 1);

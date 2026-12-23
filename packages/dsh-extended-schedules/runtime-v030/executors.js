@@ -243,6 +243,7 @@ export function createExecutors(ctx, deps) {
               if (agent.inbox.remove(message.id)) { observer.finish({ kind: 'discarded' }); return { disposition: 'removed-pending' }; }
               return { disposition: 'cannot-cancel-safely' };
             } };
+        deps.clearLeftovers?.(agent);
         // Mark uncertainty before invoking a delivery which can throw after acceptance.
         admitted = true;
         try { agent.followup(message); } catch (error) { error.executionUnknown = true; error.receipt = receipt; throw error; }

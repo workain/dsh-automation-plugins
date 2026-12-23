@@ -148,8 +148,10 @@ test('unload during context read prevents admission; restart never replays unres
   const snapshot = {};
   for (const name of ['jobs', 'runs', 'operations']) { snapshot[name] = new Table(schema[name === 'jobs' ? 'job' : name === 'runs' ? 'run' : 'operation']); for (const [key, row] of f[name].entries()) await snapshot[name].put(key, row); }
   release({ text: 'UNTRUSTED', cursorBySession: {} }); await tick(); await tick(); assert.equal(f.starts.length, 0);
-  const restarted = fixture(t, snapshot); await restarted.engine.initialize(); await restarted.due(999999);
-  assert.equal(restarted.starts.length, 0); assert.equal(restarted.jobs.get(created.id).active, false);
+  const restarted = fixture(t, snapshot); await restarted.engine.initialize();
+  // The job goes on, but only at its next due time.
+  const { active, nextAt } = restarted.jobs.get(created.id); assert.equal(active, true); assert.ok(nextAt > 120000);
+  await restarted.due(nextAt - 1); await tick(); assert.equal(restarted.starts.length, 0);
 });
 
 test('models uses authorized deps.models rather than executor adapter surface', async t => {

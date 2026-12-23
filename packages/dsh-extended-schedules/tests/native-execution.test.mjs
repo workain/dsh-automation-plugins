@@ -3,12 +3,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
-import { mkdtemp, realpath, rm, readFile } from 'node:fs/promises';
+import { cp, mkdtemp, realpath, rm, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve, isAbsolute, sep } from 'node:path';
 import * as extension from '../index.js';
 import * as nativeClockLoader from '../clock-loader.js';
 import * as workerPolicy from '../worker-policy.js';
+import { createLeftovers } from '../leftovers.js';
 import { schemas, normalizeSpec } from '../schema.js';
 
 // Same trusted root as host-integration.test.mjs; never resolve from a profile.
@@ -97,8 +98,10 @@ async function safeRemove(dir) {
   await rm(absolute, { recursive: true, force: true });
 }
 
-async function fixture(t, { lateHelpers = false, realClock = false } = {}) {
+/** `after` is the folder of another fixture: this Host starts with a copy of its files, as after a kill. Its sessions are closed. */
+async function fixture(t, { lateHelpers = false, realClock = false, after } = {}) {
   const dir = await realpath(await mkdtemp(join(tmpdir(), 'extended-native-execution-')));
+  if (after) await cp(after, dir, { recursive: true });
   const ctx = new cordis.Context();
   let extensionFiber, facility, backend;
   const created = [], clock = { registered: 0, disposed: 0 };
@@ -145,9 +148,10 @@ async function fixture(t, { lateHelpers = false, realClock = false } = {}) {
     async attachSession(id) { if (!this.sessionIds.includes(id)) this.sessionIds.push(id); } };
   ctx.provide('workspaceRegistry', { list: () => [workspace], archivedSessionIds: [], resolveByPath: async p => p === dir ? workspace : undefined });
   ctx.provide('remoteAccess', { allows: () => true });
+  const opens = new Map(), opening = id => { if (!opens.has(id)) opens.set(id, coldResume(id)); return opens.get(id); };
   // External ordinary-session controller plumbing only. Creation/resume/start
   // below are unmodified AgentRegistry/AgentLoop/SubagentRuntime operations.
-  ctx.provide('sessionController', { resolveAgent: async id => ({ agent: ctx.agents.get(id) }) });
+  ctx.provide('sessionController', { resolveAgent: async id => ({ agent: ctx.agents.get(id) ?? (after && (await opening(id)).agent) }) });
   if(realClock){ctx.provide('typert',{register:()=>()=>{}});await ctx.plugin(nativeClockLoader);}
   else ctx.provide('schedule', { registerTimedSource(_owner, source) {
     clock.registered++; clock.source = source;
@@ -156,7 +160,7 @@ async function fixture(t, { lateHelpers = false, realClock = false } = {}) {
   const provider = new LocalProvider();
   ctx.llm.registerAdapter(['local-fake'], provider);
   ctx.on('agent/created', p => { created.push(p.agent); });
-  const ownerHandle = await ctx.agents.create({ sessionId: 'owner', meta: { cwd: dir, agentPreset: 'standard' },
+  const ownerHandle = after ? undefined : await ctx.agents.create({ sessionId: 'owner', meta: { cwd: dir, agentPreset: 'standard' },
     agentOptions: { provider: 'local-fake', model: 'ordinary', maxTokens: 768 },
     setup: async (child, agent) => {
       agents.installModelSelection(child);
@@ -181,7 +185,7 @@ async function fixture(t, { lateHelpers = false, realClock = false } = {}) {
         await ctx.agentPresets.mount(child, agent.session.header.agentPreset);
       } });
   }
-  return { ctx, dir, created, provider, owner: ownerHandle.agent, workspace, clock, install, unload, invoke, coldResume };
+  return { ctx, dir, created, provider, owner: ownerHandle?.agent, workspace, clock, install, unload, invoke, coldResume };
 }
 const spec = kind => ({ title: `Native ${kind}`, instruction: 'Read context, store a report twice with the same key, then finish.',
   rrule: 'DTSTART:20990101T090000Z\nRRULE:FREQ=DAILY;INTERVAL=1',
@@ -423,4 +427,110 @@ test('separate actual preset/loop boundary: late helpers, unload and cold resume
   assert.equal(f.provider.requests.length, 0);
   assert.equal(f.clock.registered, 1);
   assert.equal(f.clock.disposed, 1);
+});
+
+const said = (value, source = { kind: 'user' }) => llm.createUserMessage({ content: [{ type: 'text', text: value }], source });
+const waiting = agent => [...agent.inbox.nextTurn, ...agent.inbox.nextStep];
+/** Texts that entered a turn of the session, of all its Hosts. */
+const entered = agent => agent.session.snapshotEvents().filter(e => e.type === 'user/message').map(e => e.data.content[0].text);
+const isPrompt = value => value.startsWith('Scheduled instruction');
+const isNotice = value => value.startsWith('Notice of Extended schedules');
+/** A Host is killed while the prompt of a run waits in the queue of a busy session. Answers its files at that moment. */
+async function killedWhileWaiting(t, report = { sessionId: 'owner', wake: true }) {
+  const f = await fixture(t), free = Promise.withResolvers();
+  f.provider.plans.push(async function* () { await free.promise; yield* text('busy turn complete'); });
+  f.owner.followup(said('Long work'));
+  await until(() => f.provider.requests.length === 1, 'the session is busy');
+  const { id } = await f.invoke('create', { spec: { ...spec('existing'), report }, operationId: 'create' });
+  const { runId } = await f.invoke('run', { id, expectedRevision: 1, operationId: 'run' });
+  await until(async () => (await f.invoke('history', { id })).runs[0].status === 'running', 'the prompt is handed over');
+  assert.equal(waiting(f.owner).filter(m => m.source.runId === runId).length, 1, 'it waits in the queue');
+  await f.ctx.sessions.flush(f.owner.session);
+  const files = await realpath(await mkdtemp(join(tmpdir(), 'extended-native-execution-')));
+  t.after(() => safeRemove(files));
+  await cp(f.dir, files, { recursive: true });
+  free.resolve(); f.provider.worker('ordinary', 768); await f.owner.whenIdle(); await f.unload();
+  return { files, id, runId };
+}
+const runOf = async (f, id, runId) => (await f.invoke('history', { id })).runs.find(r => r.id === runId);
+
+test('killed while the prompt waited: the notice wakes the session, the prompt does not start', { timeout: 20000 }, async t => {
+  const { files, id, runId } = await killedWhileWaiting(t), f = await fixture(t, { after: files, lateHelpers: true });
+  f.provider.ordinary(); await f.install();
+  await until(async () => (await runOf(f, id, runId)).reportState === 'delivered', 'notice');
+  const owner = f.ctx.agents.get('owner'); await owner.whenIdle();
+  assert.equal(entered(owner).filter(isNotice).length, 1); assert.equal(entered(owner).filter(isPrompt).length, 0);
+  assert.equal(f.provider.requests.length, 1); assert.equal(owner.inbox.hasPending, false);
+  assert.equal((await runOf(f, id, runId)).status, 'unknown');
+});
+
+for (const moment of ['while the plugin starts', 'before the plugin, and writes after it', 'after the plugin']) test(`killed while the prompt waited: a person opens the session ${moment}, the prompt does not start`, { timeout: 20000 }, async t => {
+  const { files } = await killedWhileWaiting(t, {}), f = await fixture(t, { after: files, lateHelpers: true });
+  f.provider.ordinary(); f.provider.ordinary();
+  let owner;
+  if (moment === 'while the plugin starts') {
+    // The session is there before the plugin's store.
+    const storage = f.ctx.storageDomain, open = storage.open.bind(storage);
+    storage.open = async schema => { await until(() => f.ctx.agents.get('owner'), 'the session opens'); return open(schema); };
+    const installed = f.install(); owner = (await f.coldResume('owner')).agent; owner.followup(said('Hello')); await installed;
+  } else if (moment === 'after the plugin') {
+    await f.install(); owner = (await f.ctx.sessionController.resolveAgent('owner')).agent; owner.followup(said('Hello'));
+  } else {
+    owner = (await f.coldResume('owner')).agent; assert.equal(waiting(owner).length, 1);
+    await f.install(); owner.followup(said('Hello'));
+  }
+  await until(() => entered(owner).includes('Hello') && entered(owner).some(isNotice), 'person and notice'); await owner.whenIdle();
+  assert.equal(entered(owner).filter(isPrompt).length, 0); assert.equal(owner.inbox.hasPending, false);
+});
+
+test('killed while the prompt waited: a person was faster than the plugin, the prompt runs again and no notice denies it', { timeout: 20000 }, async t => {
+  const { files, id, runId } = await killedWhileWaiting(t), booted = Date.now();
+  const f = await fixture(t, { after: files, lateHelpers: true });
+  // Both Hosts of this test are one process.
+  Object.defineProperty(performance, 'timeOrigin', { value: booted, configurable: true }); t.after(() => { delete performance.timeOrigin; });
+  f.provider.ordinary(); f.provider.ordinary();
+  const owner = (await f.coldResume('owner')).agent; owner.followup(said('Hello')); await owner.whenIdle();
+  assert.equal(entered(owner).filter(isPrompt).length, 1);
+  await f.install(); await until(async () => (await runOf(f, id, runId)).reportState === 'suppressed', 'no notice');
+  assert.equal(entered(owner).filter(isNotice).length, 0); assert.equal(waiting(owner).length, 0);
+  assert.equal((await f.invoke('view', { id })).job.interruption.runId, runId, 'the page still shows it');
+});
+
+test('killed while the prompt waited: the next run in the session starts only its own prompt', { timeout: 20000 }, async t => {
+  const { files, id, runId } = await killedWhileWaiting(t), f = await fixture(t, { after: files, lateHelpers: true });
+  const real = Date.now.bind(Date); t.mock.method(Date, 'now', () => real() + 61000);
+  // Nobody can be told, so nothing opens the session before the run.
+  f.workspace.sessionIds.length = 0; await f.install(); await new Promise(resolve => setTimeout(resolve, 50));
+  f.workspace.sessionIds.push('owner'); assert.equal(f.ctx.agents.get('owner'), undefined);
+  f.provider.worker('ordinary', 768);
+  const next = await f.invoke('run', { id, expectedRevision: 1, operationId: 'next' });
+  await until(async () => (await runOf(f, id, next.runId)).finishedAt !== undefined, 'next run');
+  const owner = f.ctx.agents.get('owner'), prompts = entered(owner).filter(isPrompt);
+  assert.equal(prompts.length, 1); assert.ok(prompts[0].includes(next.runId) && !prompts[0].includes(runId));
+  assert.equal(f.provider.requests.length, 4);
+});
+
+test('a waiting prompt that cannot be removed: nothing of the plugin wakes that session', { timeout: 20000 }, async t => {
+  const { files, id, runId } = await killedWhileWaiting(t), f = await fixture(t, { after: files, lateHelpers: true });
+  f.ctx.on('agent/created', ({ agent }) => { agent.inbox.remove = () => { throw new Error('disk full'); }; }, { prepend: true });
+  await f.install(); await until(async () => (await runOf(f, id, runId)).reportState === 'suppressed', 'nobody told');
+  assert.equal((await f.invoke('view', { id })).job.interruption.runId, runId, 'the page shows the interruption');
+  const real = Date.now.bind(Date); t.mock.method(Date, 'now', () => real() + 61000);
+  const next = await f.invoke('run', { id, expectedRevision: 1, operationId: 'next' });
+  await until(async () => (await runOf(f, id, next.runId)).finishedAt !== undefined, 'next run refused');
+  assert.equal((await runOf(f, id, next.runId)).status, 'failed'); assert.match((await runOf(f, id, next.runId)).output, /disk full/);
+  const owner = f.ctx.agents.get('owner');
+  assert.equal(f.provider.requests.length, 0); assert.equal(waiting(owner).filter(m => m.source.runId === runId).length, 1);
+});
+
+test('only prompts of stored runs that are over leave a queue', { timeout: 20000 }, async t => {
+  const f = await fixture(t, { lateHelpers: true }), scheduled = (runId, scheduleId = 'job') => said(`Scheduled instruction (schedule=${scheduleId}, run=${runId}). ...`, { kind: 'extended-schedule', scheduleId, runId, targetSessionId: 'owner' });
+  const child = (runId, more = '') => said(`${more}Scheduled instruction (schedule=job, run=${runId}). ...`);
+  const over = scheduled('over'), childs = child('child'), stays = [scheduled('live'), scheduled('over'), scheduled('unknown'), scheduled('other-job', 'job-2'), child('over'), child('elsewhere'), child('child', 'Look: '),
+    said('A person'), said('A report', { kind: 'agent-message', form: 'relay', senderSessionId: 'other' })];
+  const runs = new Map([['over', { messageId: over.id }], ['live', { messageId: stays[0].id }], ['other-job', { messageId: stays[3].id }],
+    ['child', { initialSource: 'user', executorSessionId: 'owner' }], ['elsewhere', { initialSource: 'user', executorSessionId: 'other' }]].map(([id, run]) => [id, { id, jobId: 'job', ...run }]));
+  for (const message of [over, ...stays, childs]) f.owner.inject(message);
+  const leftovers = createLeftovers(f.ctx); leftovers.open(runs, id => id === 'live'); t.after(() => leftovers.close());
+  assert.deepEqual(waiting(f.owner).map(m => m.id), stays.map(m => m.id));
 });

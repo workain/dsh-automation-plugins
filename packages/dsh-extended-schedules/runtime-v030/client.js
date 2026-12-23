@@ -45,7 +45,15 @@ window.__ModuleLoader__.load({
       activeEdit: 'Recurrence state is changed with Pause / Resume after saving.', readError: 'Could not refresh authoritative state.',
       resolveFirst: 'Resolve or explicitly abandon the retained write first.', operation: 'Operation',
       retained: 'Receipt is retained while this plugin is mounted, including when this settings page is closed. Keep it open across reconnects; a full app reload loses this in-memory receipt.',
-      extended: 'Extended', associated: 'Associated extended tasks', manage: 'Manage owner’s tasks', dismiss: 'Close', paused: 'Paused', nativeUnknown: 'Native clock state is unavailable; the extended sidebar mark is hidden.',
+      extended: 'Extended', associated: 'Associated extended tasks', manage: 'Manage owner’s tasks', dismiss: 'Close', paused: 'Paused',
+      denied: 'Not done: you may not do this here. Starting, changing or resuming a task needs the right to write in every session it uses.',
+      restricted: 'You may not start, change or resume this task, because it uses a session that you may not use.',
+      withheld: 'Details are not shown, because this run used a session that you may not read.',
+      cut_continues: 'The previous run was interrupted, because the Host or the plugin stopped. It is not repeated; the task goes on at its next due time.',
+      cut_off: 'The previous run was interrupted, because the Host or the plugin stopped. It is not repeated; the task is off.',
+      cut_paused: 'Paused, because the Host or the plugin stopped during three runs in a row. Check the history before you resume the task.',
+      cut_older: 'Paused by an earlier version of the plugin, because the Host or the plugin stopped during a run. Check the history before you resume the task.',
+      nativeUnknown: 'Native clock state is unavailable; the extended sidebar mark is hidden.',
     };
     const ru = {
       title: 'Расширенные задачи', intro: 'Повторяющиеся инструкции в текущем рабочем пространстве. Здесь управляются расширенные задачи.',
@@ -86,7 +94,15 @@ window.__ModuleLoader__.load({
       activeEdit: 'Повторение меняется кнопками «Приостановить» / «Включить» после сохранения.', readError: 'Не удалось обновить актуальное состояние.',
       resolveFirst: 'Сначала проверьте сохранённую запись или явно откажитесь от проверки.', operation: 'Операция',
       retained: 'Запрос хранится в памяти, пока плагин подключён, в том числе после закрытия настроек. Сохраняйте страницу при переподключении; полная перезагрузка приложения теряет запрос.',
-      extended: 'Расширенные', associated: 'Связанные расширенные задачи', manage: 'Управлять задачами владельца', dismiss: 'Закрыть', paused: 'Приостановлена', nativeUnknown: 'Состояние штатных часов недоступно; расширенная отметка в дереве скрыта.',
+      extended: 'Расширенные', associated: 'Связанные расширенные задачи', manage: 'Управлять задачами владельца', dismiss: 'Закрыть', paused: 'Приостановлена',
+      denied: 'Не выполнено: здесь у вас нет на это прав. Чтобы запустить, изменить или включить задание, нужно право писать во все сессии, которые оно использует.',
+      restricted: 'Вы не можете запустить, изменить или включить это задание: оно использует сессию, которая вам недоступна.',
+      withheld: 'Подробности не показаны: этот запуск использовал сессию, которую вам нельзя читать.',
+      cut_continues: 'Предыдущий запуск прерван: Host или плагин остановился. Он не повторяется; задание продолжится в следующий срок.',
+      cut_off: 'Предыдущий запуск прерван: Host или плагин остановился. Он не повторяется; задание выключено.',
+      cut_paused: 'Приостановлена: Host или плагин останавливался во время трёх запусков подряд. Перед включением проверьте историю.',
+      cut_older: 'Приостановлена прежней версией плагина: Host или плагин остановился во время запуска. Перед включением проверьте историю.',
+      nativeUnknown: 'Состояние штатных часов недоступно; расширенная отметка в дереве скрыта.',
     };
     // A Standard Schema string codec needs no schema library dependency.
     const stringSchema = { '~standard': { version: 1, vendor: NS, validate: value =>
@@ -211,9 +227,9 @@ window.__ModuleLoader__.load({
           const request = { operation, ownerSessionId, args: { ...args, operationId } };
           // The serialized bytes are retained independently of the form/slot mount.
           publish({ receipt: { text: JSON.stringify(request), request, busy: false, locked: true, result: null, error: '' } });
-          return bridge.receipt();
+          return bridge.receipt(true);
         },
-        async receipt() {
+        async receipt(first = false) {
           const retained = state.receipt;
           if (!retained || retained.busy || !retained.locked) return;
           publish({ receipt: { ...retained, busy: true, error: '' } });
@@ -226,8 +242,10 @@ window.__ModuleLoader__.load({
             const conflict = ['revision-conflict-refresh-required', 'revision-conflict', 'revision_conflict'].includes(error.code)
               || error.hostMessage === 'Extended schedules: revision-conflict-refresh-required'
               || error.message === 'Extended schedules: revision-conflict-refresh-required';
-            publish({ receipt: { ...retained, busy: false, locked: !conflict, result: null,
-              error: conflict ? 'conflict' : message(error) }, version: state.version + 1 });
+            // The Host refuses before it writes. On a repeated request the first one may still have applied.
+            const denied = first === true && ['Extended schedules: access-denied', 'Extended schedules: job-not-found'].includes(error.hostMessage);
+            publish({ receipt: { ...retained, busy: false, locked: !conflict && !denied, result: null,
+              error: conflict ? 'conflict' : denied ? 'denied' : message(error) }, version: state.version + 1 });
           }
         },
         abandon() { if (state.receipt && !state.receipt.busy) publish({ receipt: null, version: state.version + 1 }); },
@@ -324,11 +342,17 @@ window.__ModuleLoader__.load({
       return t('status') + ': ' + t(item.status) + ' · ' + t('model') + ': '
         + (item.model ? (item.provider ? item.provider + ' / ' : '') + item.model : t('existing')) + ' · ' + t('nextAt') + ': ' + next;
     }
+    /** The interruption in the reader's language; any other issue as the Host worded it. */
+    function issue(item, t) {
+      const cut = item.interruption, key = cut && 'cut_' + cut.kind;
+      if (!cut || !Object.hasOwn(en, key)) return item.lastIssue || null;
+      return t(key) + ' ' + cut.runId + ', ' + t('startedAt') + ': ' + new Date(cut.startedAt).toLocaleString();
+    }
     function AmbientTasks({ items, t, onOwner, locked }) {
       return E('div', null, ...items.map(item => E('div', { className: 'es-ambient-task', key: item.id },
         E('strong', null, item.title), E('small', null, taskSummary(item, t)),
         E('small', null, t('owner'), ': ', item.ownerSessionId),
-        item.lastIssue ? E('small', null, item.lastIssue) : null,
+        issue(item, t) ? E('small', null, issue(item, t)) : null,
         onOwner ? E('button', { type: 'button', disabled: locked, onClick: () => onOwner(item.ownerSessionId) }, t('manage')) : null)));
     }
     function ExtendedMark({ sessionId, ambient, locale, t: injectedT }) {
@@ -496,6 +520,7 @@ window.__ModuleLoader__.load({
         E('strong', null, run.id), E('p', null, t('status'), ': ', runStatus(run.status)),
         E('p', null, t('startedAt'), ': ', timestamp(run.startedAt), ' · ', t('finishedAt'), ': ', timestamp(run.finishedAt)),
         run.executorSessionId ? E('p', null, t('sessionId'), ': ', run.executorSessionId) : null,
+        run.withheld === true ? E('p', { role: 'note' }, t('withheld')) : null,
         run.reason ? E('p', null, t('reason'), ': ', run.reason) : null,
         run.cancellationDisposition ? E('p', null, t('disposition'), ': ', run.cancellationDisposition) : null,
         run.output !== undefined ? E('div', null, E('strong', null, t('output')), E('pre', null, String(run.output))) : null,
@@ -503,10 +528,12 @@ window.__ModuleLoader__.load({
       const jobCard = job => E('article', { className: 'es-card', key: job.id },
         E('h3', null, job.title), E('p', null, job.id, ' · ', t(job.active ? 'active' : 'inactive'), ' · ', t('revision'), ': ', String(job.revision)),
         E('p', null, t('nextAt'), ': ', timestamp(job.nextAt)), E('p', null, job.rrule),
+        issue(job, t) ? E('p', { role: 'note' }, issue(job, t)) : null,
+        job.restricted === true ? E('p', { role: 'note' }, t('restricted')) : null,
         E('div', { className: 'es-row' },
-          button('view', () => show(job, false), busy), button('edit', () => show(job, true), busy),
-          button(job.active ? 'pause' : 'resume', () => mutate('edit', { id: job.id, expectedRevision: job.revision, patch: { active: !job.active } }), busy),
-          button('run', () => setConfirmation({ operation: 'run', job }), busy || Boolean(job.activeRunId)),
+          button('view', () => show(job, false), busy), button('edit', () => show(job, true), busy || job.restricted === true),
+          button(job.active ? 'pause' : 'resume', () => mutate('edit', { id: job.id, expectedRevision: job.revision, patch: { active: !job.active } }), busy || job.restricted === true && !job.active),
+          button('run', () => setConfirmation({ operation: 'run', job }), busy || job.restricted === true || Boolean(job.activeRunId)),
           button('cancel', () => mutate('cancel', { id: job.id, expectedRevision: job.revision }), busy || !job.activeRunId),
           button('history', () => showHistory(job.id), busy),
           button('delete', () => setConfirmation({ operation: 'delete', job }), busy || job.active || Boolean(job.activeRunId))));
@@ -526,8 +553,8 @@ window.__ModuleLoader__.load({
         E('p', { className: 'es-muted' }, t('catalogNote')),
         E('div', { className: 'es-row' }, button('refresh', refresh, loading || !b.ready || Boolean(b.receipt && b.receipt.busy)), button('newJob', () => { setEditing(null); setForm(fresh()); setCatalog({ providers: [], models: [] }); }, busy || !owner || !b.ready)),
         receipt ? E('section', { className: 'es-card', 'aria-live': 'polite' },
-          E('p', null, t(receipt.busy ? 'pending' : receipt.locked ? 'unknown' : receipt.error === 'conflict' ? 'conflict' : 'completed')),
-          receipt.error && receipt.error !== 'conflict' ? E('p', { role: 'alert' }, localError(receipt.error)) : null,
+          E('p', null, t(receipt.busy ? 'pending' : receipt.locked ? 'unknown' : receipt.error === 'conflict' || receipt.error === 'denied' ? receipt.error : 'completed')),
+          receipt.error && receipt.error !== 'conflict' && receipt.error !== 'denied' ? E('p', { role: 'alert' }, localError(receipt.error)) : null,
           E('p', null, t('operation'), ': ', receipt.request.operation, ' · ', t('operationId'), ': ', receipt.request.args.operationId),
           receipt.result ? E('div', null, E('strong', null, t('result')), E('pre', null, pretty(receipt.result))) : null,
           E('details', null, E('summary', null, t('request')), E('pre', null, receipt.text)),
