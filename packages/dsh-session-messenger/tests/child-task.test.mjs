@@ -192,6 +192,22 @@ test('the policy for turns without a person is asked for the creation and for th
   for (const operation of ['create', 'send']) assert.equal(h.logs.filter(line => line.includes(`${operation} by session a for person ${MEMBER}, without a person (schedule)`)).length, 1, `${operation} is logged once`)
 })
 
+const FORBIDDEN = {
+  'the policy denies messages of such a turn, but not creations': [SCHEDULE, h => h.rules({ noPerson: { default: 'allow', rules: [{ id: 'x', source: 'schedule', operation: 'send', answer: 'deny' }] } })],
+  'the person may not write in the new session': [byPerson(member), (h, id) => {
+    const access = h.ctx.remoteAccess, decide = access.decide.bind(access)
+    access.decide = request => request.resources.some(resource => resource.id === id) ? { kind: 'deny', reason: 'private' } : decide(request)
+  }],
+}
+for (const [what, [source, change]] of Object.entries(FORBIDDEN)) test(`the right to send is checked once more right before the task: ${what}`, async (t) => {
+  const h = await organization(t), a = await h.session('a')
+  assert.equal((await use(h, a, CREATE, {}, byPerson(member))).status, 'completed', 'the turn that sets the timer')
+  beforeTask(h, id => change(h, id))
+  const made = await child(h, a, {}, source)
+  assert.deepEqual([made.status, made.task, made.reason], ['unknown', 'not-sent', 'task-not-sent'], made.refused)
+  assert.deepEqual([read(h, h.agents.get(made.sessionId)).length, taskRow(h, made.taskMessageId).status], [0, 'rejected'])
+})
+
 test('only so many sessions that agents created work at the same time on the Host', async (t) => {
   const h = await organization(t, { limits: { runningPerHost: 1, createsPerMinute: 100 } }), a = await h.session('a'), b = await h.session('b')
   const { create } = h.ctx.sessionController
@@ -271,6 +287,8 @@ test('sends and a creation at the same moment do not pass the limit together', a
 
   // The other way round: the creation waits for the reservation of the message, and then sees it.
   rmSync(join(h.own.path, 'release'))
+  // Whoever came first above has used up its long step. This one must still be at work when the creation is checked.
+  h.model.steps.set(made[1].id, [WORK, 'done'])
   const held = hold(h.table('receipts'), 'reserved'), sending = use(h, b, SEND, { sessionId: made[1].id, message: 'x' }, byPerson(member))
   await held.reached
   const other = child(h, a, {}, byPerson(member))
@@ -291,7 +309,7 @@ test('a place that is taken while a message is on its way refuses the message', 
   assert.deepEqual([h.table('receipts').size, read(h, second).length, second.inbox.nextTurn.length], [0, 0, 0])
 })
 
-for (const what of ['a child', 'a session created without a person']) test(`${what} can always write to the session that created it; others cannot start that one while the Host is full`, async (t) => {
+for (const what of ['a child', 'a session created without a person']) test(`${what} can always write to the session that created it; while the Host is full, others cannot start that one, and it can start no other`, async (t) => {
   // Two at first, because the creator works while it creates.
   const h = await organization(t, full(2)), a = await h.session('a')
   // A session that an agent created, and that has a child of its own.
@@ -299,14 +317,16 @@ for (const what of ['a child', 'a session created without a person']) test(`${wh
   // A timer needs a turn that set it.
   await use(h, creator, 'list_workspace_sessions', { operationId: undefined }, byPerson(member))
   const c = what === 'a child' ? await blank(h, creator) : h.agents.get((await use(h, creator, CREATE, {}, SCHEDULE)).sessionId)
-  h.play(c.id, WORK, [[SEND, { operationId: 'result', sessionId: creator.id, message: 'the result' }]], 'done')
+  const other = await blank(h, a)
+  h.play(c.id, WORK, [[SEND, { operationId: 'other', sessionId: other.id, message: 'x' }]], [[SEND, { operationId: 'result', sessionId: creator.id, message: 'the result' }]], 'done')
   assert.equal((await use(h, creator, SEND, { sessionId: c.id, message: 'x' }, byPerson(member))).status, 'accepted')
   await until(() => c.status === 'running' && creator.status === 'idle')
   h.rules(full(1))
   assert.equal(reason(await use(h, a, SEND, { sessionId: creator.id, message: 'x' }, byPerson(member))), 'running-limit')
   h.play(creator.id, 'read')
-  done(h); await until(() => h.answers(c, SEND).length === 1)
-  assert.equal(h.answers(c, SEND)[0].status, 'accepted')
+  done(h); await until(() => h.answers(c, SEND).length === 2)
+  assert.deepEqual(h.answers(c, SEND).map(reason), ['running-limit', 'accepted'])
+  assert.equal(read(h, other).length, 0)
   await until(() => read(h, creator).some(item => JSON.stringify(item).includes('the result')), 'the result')
 })
 
@@ -339,11 +359,13 @@ test('a child may wake its creator while the Host is full, an ordinary session m
 
 test('20 chains of ordinary sessions with a child at the end: at most twice the limit work', async (t) => {
   const h = await organization(t, full(100)), open = gated(h)
-  const chains = await Promise.all(Array.from({ length: 20 }, async (_, index) => {
-    const chain = [await ordinary(h, await h.session(`root-${index}`))]
+  // Four at a time. All together, each creation waits for the others, too long on a busy machine.
+  const chains = []
+  while (chains.length < 20) chains.push(...await Promise.all([0, 1, 2, 3].map(async (index) => {
+    const chain = [await ordinary(h, await h.session(`root-${chains.length + index}`))]
     while (chain.length < 4) chain.push(await ordinary(h, chain.at(-1)))
     return [...chain, await blank(h, chain.at(-1))]
-  }))
+  })))
   // Everybody passes the message on to the one above, and goes on working.
   for (const [index, chain] of chains.entries()) for (const [at, agent] of chain.entries()) {
     h.play(agent.id, ...(at === 4 ? [[['gate', {}]]] : []), ...(at === 0 ? [] : [[[SEND, { operationId: `up-${index}`, sessionId: chain[at - 1].id, message: 'x' }]]]), FOREVER)
@@ -432,6 +454,25 @@ test('a task that was certainly not sent is given back to the request', async (t
   const [lost] = h.answers(b, CREATE)
   assert.deepEqual([lost.task, taskRow(h, lost.taskMessageId).counted, taskRow(h, lost.taskMessageId).status], ['not-sent', true, 'rejected'])
   assert.deepEqual(h.answers(b, SEND).map(reason), ['accepted', 'message-budget'])
+})
+
+test('a task whose storing is not confirmed stays unknown and still counts for the request', async (t) => {
+  const h = await organization(t, { limits: { messagesPerRootTurn: 1 } }), a = await h.session('a'), b = await h.session('b'); await h.session('c')
+  const { sessions } = h.ctx, { flush } = sessions
+  beforeTask(h, (id) => {
+    const target = h.agents.get(id), { followup } = target
+    // The message goes into the inbox, and then dsh does not confirm that it is on the disk.
+    target.followup = function (...args) { sessions.flush = async () => { sessions.flush = flush; return false }; return followup.apply(this, args) }
+  })
+  h.play('b', [[CREATE, { ...withTask[1], operationId: 'unsure' }]], [[SEND, { operationId: 'after', sessionId: 'c', message: 'x' }]], 'done')
+  await use(h, a, SEND, { sessionId: 'b', message: 'x' }, byPerson(member))
+  await until(() => h.answers(b, SEND).length === 1 && b.status === 'idle')
+  const [made] = h.answers(b, CREATE)
+  assert.deepEqual([made.status, made.task, made.reason], ['unknown', 'unknown', 'operation-or-persistence-not-confirmed'])
+  assert.deepEqual([taskRow(h, made.taskMessageId).status, taskRow(h, made.taskMessageId).counted], ['unknown', true])
+  assert.equal(reason(h.answers(b, SEND)[0]), 'message-budget')
+  await ended(h, h.agents.get(made.sessionId))
+  assert.equal(read(h, h.agents.get(made.sessionId)).filter(({ id }) => id === made.taskMessageId).length, 1, 'it did arrive, so giving it back would be wrong')
 })
 
 test('a creation that hangs does not hold up the messages of other sessions', async (t) => {
