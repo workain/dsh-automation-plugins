@@ -171,14 +171,9 @@ export function createLifecycleService(ctx, { table, access, children, maxDepth 
     }
     try {
       if (kind === 'create') {
-        const unchanged = () => {
-          const { preset, sandbox, never } = permissions(reserving)
-          if (preset === origin.preset && sandbox === origin.sandbox && never === origin.never) return
-          row = { ...row, reason: 'permissions-changed' }
-          fail('permissions-changed')
-        }
+        const changed = () => { row = { ...row, reason: 'permissions-changed' } }
         // The new session gets its permissions and its record while dsh opens it, before anybody else can use it.
-        const created = await children.during(sessionId, unchanged, () => ctx.sessionController.create({ sessionId, workspaceId: workspace.id, ...(agentPreset ? { agentPreset } : {}) }))
+        const created = await children.during(sessionId, changed, () => ctx.sessionController.create({ sessionId, workspaceId: workspace.id, ...(agentPreset ? { agentPreset } : {}) }))
         // Never retry creation or adopt a different identity on an unexpected native fallback.
         if (validId(created?.sessionId)) row = { ...row, sessionId: created.sessionId }
         if (created?.sessionId !== sessionId) throw Error('native creation changed reserved identity')
@@ -191,7 +186,7 @@ export function createLifecycleService(ctx, { table, access, children, maxDepth 
         const target = ctx.agents.get(sessionId)
         if (!target || target.session.header.origin === 'subagent' || target.status !== 'idle'
           || target.inbox.nextTurn.length || target.inbox.nextStep.length) throw Error('new session is not blank/idle')
-        if (row.reason === undefined) await children.during(sessionId, unchanged, () => children.finish(target))
+        if (row.reason === undefined) await children.during(sessionId, changed, () => children.finish(target))
         if (!children.recorded(target.session)) throw Error('the origin record is missing')
         if (child) {
           if (!await ctx.sessions.flush(target.session)) throw Error('new session persistence not acknowledged')

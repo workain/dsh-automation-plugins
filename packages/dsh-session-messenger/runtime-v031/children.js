@@ -54,8 +54,8 @@ async function pluginRecords(ctx) {
  */
 export function createChildren(ctx, { operations, rowOf, recordOf, readTurnState, hostType, loadAppend = () => pluginRecords(ctx) }) {
   const stopping = new AbortController()
-  /** Checks of creations that are under way, by the id of the new session. */
-  const checks = new Map()
+  /** What to call if the creator's permissions are no longer the reserved ones, by the id of a session that is being created. */
+  const creating = new Map()
   const warn = text => { ctx.logger.warn(`workspace-session-messenger: ${text}`) }
 
   /** Whether a person wrote in this session, or `undefined` while the type of the Host is unknown and decides it. */
@@ -103,6 +103,28 @@ export function createChildren(ctx, { operations, rowOf, recordOf, readTurnState
   }
 
   /**
+   * The creator must still have what the row says, also when a creation is finished after a stop or a reload: somebody may have
+   * restricted it since. Whatever cannot be read counts as a change. `never` in the row only is narrower, so it may stay.
+   * @param child the new session. Its own folder is compared, not the one that it should have.
+   */
+  function requireUnchanged(creator, child, origin) {
+    const { workspaceRoot } = permissionServices().sandbox.resolve({ session: child })
+    const { preset, sandbox, never } = permissionsFor(creator, workspaceRoot, hostType())
+    const presets = ctx.get('agentPresets')
+    if (preset !== origin.preset || sandbox !== origin.sandbox || (never && !origin.never)
+      || (presets && presets.presetForSession(creator) !== presets.presetForSession(child))) fail('permissions-changed')
+  }
+
+  /**
+   * Run `use` with the creator's session. Nothing is awaited between reading a loaded session and `use`; one that is not
+   * loaded cannot change, and is read from its log without opening it.
+   */
+  async function withCreator(id, use) {
+    const open = ctx.sessions.get(id)
+    return open ? use(open) : await ctx.sessionQuery.inspectSession(id, stored => use(ctx.sessions.get(id) ?? stored), stopping.signal)
+  }
+
+  /**
    * Give a created session what its row says: a child its permissions, then every session its record. The record comes last and
    * nothing is awaited in between, so a session that has one, also in a log that a stop cut off, has its permissions.
    */
@@ -110,16 +132,23 @@ export function createChildren(ctx, { operations, rowOf, recordOf, readTurnState
     const first = rowOf(id)
     if (!first?.origin || recordOf(session)) return
     const append = await loadAppend()
-    const row = rowOf(id)
-    // After a change of the creator's permissions nobody knows which ones the child should have.
-    if (!row?.origin || row.status === 'rejected' || row.reason === 'permissions-changed' || recordOf(session)) return
-    const { origin } = row, wrote = personWrote(session)
-    if (wrote === undefined) return
-    checks.get(id)?.()
-    // A person who writes in it has taken it over, with the permissions that they see there.
-    if (origin.child && !wrote) setPermissions(session, origin)
-    append(session, ORIGIN_RECORD, { version: 1, child: origin.child, parentSessionId: row.sender, workspaceId: row.workspaceId,
-      operationId: origin.operationId, depth: origin.depth, taskMessageId: null, permissionPreset: origin.preset })
+    let compared = false
+    const complete = (creator) => {
+      const row = rowOf(id)
+      // After a change of the creator's permissions nobody knows which ones the child should have.
+      if (!row?.origin || row.status === 'rejected' || row.reason === 'permissions-changed' || recordOf(session)) return
+      const { origin } = row, wrote = personWrote(session)
+      if (wrote === undefined) return
+      // A person who writes in it has taken it over, with the permissions that they see there.
+      if (origin.child && !wrote) { requireUnchanged(creator, session, origin); compared = true; setPermissions(session, origin) }
+      append(session, ORIGIN_RECORD, { version: 1, child: origin.child, parentSessionId: row.sender, workspaceId: row.workspaceId,
+        operationId: origin.operationId, depth: origin.depth, taskMessageId: null, permissionPreset: origin.preset })
+    }
+    if (!first.origin.child || personWrote(session)) return complete()
+    try { await withCreator(first.sender, complete) } catch (error) {
+      if (!compared) creating.get(id)?.()
+      throw error
+    }
   }
 
   /** The same for a session that is being opened. It must never stop dsh from opening it. */
@@ -204,10 +233,10 @@ export function createChildren(ctx, { operations, rowOf, recordOf, readTurnState
   return {
     recorded: session => recordOf(session) !== null,
     permissionsFor, finish, finishOpened, unfinished, depthOf,
-    /** Run `check` right before the new session gets its permissions. It throws if they are no longer the right ones. */
-    async during(sessionId, check, run) {
-      checks.set(sessionId, check)
-      try { return await run() } finally { checks.delete(sessionId) }
+    /** Create or finish a session. `changed` is called if its creator does not have the reserved permissions any more, or nobody can tell. */
+    async during(sessionId, changed, run) {
+      creating.set(sessionId, changed)
+      try { return await run() } finally { creating.delete(sessionId) }
     },
     /** Try to write the row that the session list shows once the session is not loaded. The next turn or start writes it otherwise. */
     async cacheRow(session) {

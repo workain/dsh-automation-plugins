@@ -2,10 +2,12 @@
 // acts, and whether the session list still knows its parent. dsh's own packages do the work (real-host.mjs).
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { FOREVER, startRealHost, until } from './real-host.mjs'
-import { ADMIN, admin, byPerson, createUserMessage, MEMBER, member, messenger, ORG } from './workain-host.mjs'
+import { ADMIN, admin, byPerson, createUserMessage, load, MEMBER, member, messenger, ORG } from './workain-host.mjs'
+
+const { setApprovalPolicy } = await load('@deepseek-ai/dsh-user-approval')
 
 const KEY = 'workainSession/origin', RECORD = 'plugin:workain-session-messenger/origin'
 const OWNER = { kind: 'user' }, CREATE = 'create_workspace_session', SEND = 'send_session_message'
@@ -45,20 +47,23 @@ const STOPS = {
   'after the title': (h, wait) => { const { rename } = h.ctx.sessionController; h.ctx.sessionController.rename = async (request) => { await rename(request); return wait() } },
 }
 const NO_LOG = ['before dsh creates the session', 'before the record is on the disk']
-/** A Host that was killed while a `read-only` session created a child, started again. */
-async function cutOffFiles(t, where) {
+const people = (h) => { h.request(MEMBER, 'member'); h.policy({ workspaceId: ORG, owner: ADMIN, members: { [ADMIN]: 'admin', [MEMBER]: 'member' }, noPerson: { default: 'allow' } }) }
+/** The files of a Host that was killed while a session created a child. `meanwhile` happens before that, during the creation. */
+async function cutOffFiles(t, where, { creator = 'read-only', meanwhile, ...options } = {}) {
   let h
-  h = await start(t, { mount: (ctx) => { ctx.on('agent/created', async ({ agent }) => { if (agent.id !== 'a') await h?.before?.() }) } })
+  h = await start(t, { ...options, mount: (ctx) => { ctx.on('agent/created', async ({ agent }) => { if (agent.id !== 'a') await h?.before?.() }) } })
   const a = await h.session('a'), reached = Promise.withResolvers(), released = Promise.withResolvers()
   released.promise.catch(() => {})
-  h.ctx.permissionPresets.set(a.session, 'read-only')
+  h.ctx.permissionPresets.set(a.session, creator)
   const { sessions } = h.ctx, flush = sessions.flush, onDisk = !NO_LOG.includes(where)
   STOPS[where](h, () => { reached.resolve(); return released.promise })
   const args = { operationId: 'cut-off', child: true, title: 'A child' }
-  h.play('a', [[CREATE, args]]); a.followup(message(OWNER))
+  if (options.tenancy) people(h)
+  h.play('a', [[CREATE, args]]); a.followup(message(options.tenancy ? byPerson(member) : OWNER))
   await reached.promise
   const [{ sessionId }] = rows(h)
   assert.equal(rows(h)[0].status, 'reserved')
+  await meanwhile?.(h, a)
   await flush.call(sessions, a.session)
   // dsh writes a log in batches. This is the state after one of them, or before the first.
   if (onDisk) assert.equal(await flush.call(sessions, sessions.get(sessionId)), true)
@@ -118,6 +123,45 @@ test('a child whose creation cannot be finished is refused to agents until a per
   assert.equal(may(h, c)[0], 'workspace-write', 'the person has seen it so')
 })
 
+/** What can happen to the creator while its child is created. In the first case the child gets its permissions later, in the others never. */
+const custom = (h, a) => { h.ctx.permissionPresets.set(a.session, 'read-only'); setApprovalPolicy(a.session, 'never') }
+const MEANWHILE = {
+  nothing: undefined,
+  'an ordinary preset': (h, a) => { h.ctx.permissionPresets.set(a.session, 'read-only') },
+  'settings of its own': custom,
+}
+for (const tenancy of [false, true]) for (const [name, meanwhile] of Object.entries(MEANWHILE)) test(`after a stop a child is finished with what its creator has then: ${name}, ${tenancy ? 'organization' : 'single owner'}`, async (t) => {
+  const { home, id } = await cutOffFiles(t, 'before the child has its permissions', { creator: 'danger-full-access', meanwhile, tenancy })
+  // Whoever opens the child first: its creator may be loaded or not.
+  for (const loaded of [true, false]) {
+    const own = `${home}-${loaded}`
+    cpSync(home, own, { recursive: true }); t.after(() => rmSync(own, { recursive: true, force: true }))
+    const h = await start(t, { home: own, attached: [id], tenancy })
+    if (tenancy) people(h)
+    if (loaded) await h.session('a', true)
+    const c = await h.session(id, true), a = h.agents.get('a') ?? await h.session('a', true)
+    const sent = reason(await use(h, a, SEND, { sessionId: id, message: 'x' }, tenancy ? byPerson(member) : OWNER))
+    assert.deepEqual([sent, may(h, c), records(h, c)], meanwhile ? ['child-unfinished', ['workspace-write', 'ask'], 0] : ['accepted', ['danger-full-access', 'never'], 1], `creator loaded: ${loaded}`)
+    await h.stop()
+  }
+})
+
+test('a child stays unfinished if its creator cannot be read, or has another agent preset', async (t) => {
+  const { home, id } = await cutOffFiles(t, 'before the child has its permissions')
+  const h = await start(t, { home, attached: [id], presets: { main: false, other: false } })
+  const { inspectSession } = h.ctx.sessionQuery, { presetForSession } = h.ctx.agentPresets, attempts = []
+  const open = async () => { const c = h.agents.get(id) ?? await h.session(id, true); attempts.push([may(h, c)[0], records(h, c)]) }
+  h.ctx.sessionQuery.inspectSession = async () => { throw Error('damaged') }
+  await open()
+  h.ctx.sessionQuery.inspectSession = inspectSession
+  h.ctx.agentPresets.presetForSession = session => session.id === id ? 'main' : 'other'
+  const again = async () => { await h.plugin.dispose(); h.plugin = h.ctx.plugin(messenger, {}); await h.plugin }
+  await again(); await open()
+  h.ctx.agentPresets.presetForSession = presetForSession
+  await again(); await open()
+  assert.deepEqual(attempts, [['workspace-write', 0], ['workspace-write', 0], ['read-only', 1]])
+})
+
 test('a second messenger finishes a child that is open already', async (t) => {
   const { h, id } = await cutOff(t, 'before the child has its permissions')
   await h.plugin.dispose()
@@ -168,6 +212,32 @@ test('a child that is archived longer than receipts are kept and then restored h
   h.archived.length = 0
   assert.equal(reason(await use(h, c, SEND, { sessionId: 'a', message: 'x' }, SCHEDULE)), 'no-identity')
   assert.equal((await use(h, c, SEND, { sessionId: 'a', message: 'x' }, byPerson(member))).status, 'accepted')
+})
+
+test('forward again after a return to an older version: with its files a child has nobody, with the files that were set aside it has its people', async (t) => {
+  const { h, a, b, id } = await withChild(t)
+  assert.equal((await use(h, a, SEND, { sessionId: b.id, message: 'x' }, byPerson(member))).status, 'accepted')
+  await until(() => b.status === 'idle')
+  const both = ['workspace_session_lifecycle.json', 'workspace_session_messenger.json'], aside = h.copy(), older = h.copy()
+  // What the older version leaves: its own files, in its own version, without anything of the time before.
+  for (const name of both) {
+    const path = join(older, 'storage', name), file = JSON.parse(readFileSync(path, 'utf8'))
+    assert.equal(file.unit.version, 3)
+    writeFileSync(path, JSON.stringify({ ...file, unit: { ...file.unit, version: 2 }, tables: {} }))
+  }
+  await h.stop()
+  for (const [home, expected] of [[older, 'no-identity'], [aside, 'accepted']]) {
+    const next = await start(t, { tenancy: true, home, attached: [b.id, id] })
+    assert.deepEqual(await listed(next, id), { parentSessionId: 'a', depth: 1 })
+    next.request(MEMBER, 'member')
+    const c = await next.session(id, true)
+    await next.session('b', true)
+    const timer = () => use(next, c, SEND, { sessionId: b.id, message: 'x' }, SCHEDULE)
+    assert.equal(reason(await timer()), expected)
+    assert.equal((await use(next, c, SEND, { sessionId: b.id, message: 'x' }, byPerson(member))).status, 'accepted')
+    assert.equal(reason(await timer()), 'accepted')
+    await next.stop()
+  }
 })
 
 /** A Host with this many children, and what its files are after `change`. */
@@ -235,7 +305,7 @@ test('a message that nobody signed is a person on a single-owner Host only', asy
   for (const [options, expected] of [[{}, 'accepted'], [{ tenancy: true }, 'child-unfinished'], [{ settle: false }, 'host-starting']]) {
     const { home, id } = await cutOffFiles(t, 'before the child has its permissions')
     const h = await start(t, { home, attached: [id], ...options }), a = await h.session('a', true), { installAnchor } = h.ctx.profileContext
-    if (options.tenancy) { h.request(MEMBER, 'member'); h.policy({ workspaceId: ORG, owner: ADMIN, members: { [ADMIN]: 'admin', [MEMBER]: 'member' }, noPerson: { default: 'allow' } }) }
+    if (options.tenancy) people(h)
     h.ctx.profileContext.installAnchor = '/nowhere/package.json'
     const c = await h.session(id, true)
     h.play(id, 'done'); c.followup(message(OWNER)); await until(() => h.events(c, 'turn/end').length === 1 && c.status === 'idle')

@@ -3,7 +3,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { startRealHost, until } from './real-host.mjs'
-import { ADMIN, admin, byPerson, createUserMessage, load, MEMBER, member, ORG } from './workain-host.mjs'
+import { ADMIN, admin, byPerson, createUserMessage, load, MEMBER, member, messenger, ORG } from './workain-host.mjs'
 
 const { buildForkSeed } = await load('@deepseek-ai/dsh-session')
 const { setApprovalPolicy } = await load('@deepseek-ai/dsh-user-approval')
@@ -153,6 +153,40 @@ test('permissions that change while the child is created stop the creation, and 
   assert.equal(records(h, c).length, 0)
   assert.equal(reason(await use(h, a, SEND, { sessionId: c.id, message: 'x' })), 'child-unfinished')
   assert.equal((await child(h, a, args)).sessionId, c.id); assert.equal(h.calls.create.length, 1)
+})
+
+test('whatever goes wrong when the permissions are compared counts as a change, also after the messenger is loaded again', async (t) => {
+  for (const options of [{}, { tenancy: true }]) {
+    let change
+    const h = await start(t, { ...options, presets: { main: false, other: false }, mount: (ctx) => { ctx.on('agent/created', ({ agent }) => { if (agent.id !== 'a') change?.(agent) }) } })
+    if (options.tenancy) { h.request(MEMBER, 'member'); h.policy({ workspaceId: ORG, owner: ADMIN, members: { [ADMIN]: 'admin', [MEMBER]: 'member' }, noPerson: { default: 'allow' } }) }
+    const source = options.tenancy ? byPerson(member) : OWNER, a = await h.session('a'), { create } = h.ctx.sessionController
+    const { presetForSession } = h.ctx.agentPresets, { resolve } = h.ctx.sandboxPolicy
+    const CHANGES = {
+      'settings that match no preset': ['danger-full-access', () => { h.ctx.permissionPresets.set(a.session, 'read-only'); setApprovalPolicy(a.session, 'never') }],
+      'permissions that cannot be read': ['danger-full-access', () => { h.ctx.sandboxPolicy.resolve = () => { h.ctx.sandboxPolicy.resolve = resolve; throw Error('gone') } }],
+      'another agent preset': ['danger-full-access', () => { h.ctx.agentPresets.presetForSession = session => session === a.session ? 'other' : 'main' }],
+      'another folder for the child': ['workspace-write', undefined],
+    }
+    for (const [name, [creator, during]] of Object.entries(CHANGES)) {
+      h.ctx.permissionPresets.set(a.session, creator)
+      change = during
+      if (!during) h.ctx.sessionController.create = async ({ sessionId, agentPreset }) => {
+        await h.ctx.agents.create({ sessionId, agentOptions: { provider: 'played', model: 'played' }, meta: { cwd: h.root } })
+        h.own.sessionIds.push(sessionId)
+        return { sessionId, agentPreset }
+      }
+      const made = await child(h, a, {}, source)
+      change = undefined; h.ctx.sessionController.create = create; h.ctx.sandboxPolicy.resolve = resolve; h.ctx.agentPresets.presetForSession = presetForSession
+      assert.deepEqual([made.status, made.reason], ['unknown', 'permissions-changed'], name)
+      const c = h.agents.get(made.sessionId), before = [h.ctx.sandboxPolicy.resolve({ session: c.session }).mode, h.ctx.approval.overrideOf(c.session)]
+      assert.deepEqual(before, ['workspace-write', 'ask'], name)
+      await h.plugin.dispose(); h.plugin = h.ctx.plugin(messenger, {}); await h.plugin
+      assert.deepEqual([h.ctx.sandboxPolicy.resolve({ session: c.session }).mode, h.ctx.approval.overrideOf(c.session), records(h, c).length], [...before, 0], name)
+      assert.equal(reason(await use(h, a, SEND, { sessionId: c.id, message: 'x' }, source)), 'child-unfinished', name)
+    }
+    await h.stop()
+  }
 })
 
 test('a child has its creator’s agent preset; one that is gone or broken is never replaced without a word', async (t) => {
