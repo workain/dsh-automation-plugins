@@ -1,6 +1,7 @@
 /**
- * On core build 53 this package must run the timer code of build 53, which records who set a timer. If the clock ran the
- * code of build 52 there, every timer would still fire, but the session messenger could not tell who set it.
+ * On each core build this package must run the timer code of that build. If the clock ran the code of another build,
+ * every timer would still fire, but build 52 does not record who set it, and build 53 does not record a turn that only
+ * reminders started.
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -11,15 +12,15 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import * as clockLoader from '../runtime-v030/clock-loader.js';
-import { CORE_53, installWithSchedule } from './core-53-install.mjs';
+import { CORE_53, CORE_54, installWithSchedule } from './core-install.mjs';
 
-const installAnchor = installWithSchedule(CORE_53);
-const require = createRequire(installAnchor);
-const load = name => import(pathToFileURL(require.resolve(`@deepseek-ai/${name}`)).href);
-const [{ Context }, { TypertRegistry }, { Storage }, { DomainFacility }, { JsonStorageBackend }] = await Promise.all(
-  ['cordis', 'dsh-typert-registry', 'dsh-storage', 'dsh-storage-domain', 'dsh-storage-json'].map(load));
-
-test('a timer that an agent sets on build 53 names the turn that set it when it fires', { timeout: 20_000 }, async t => {
+/** Set one timer in a turn that `source` started, on the given core build, and return the source of the fired message. */
+async function firedSource(t, core, source) {
+  const installAnchor = installWithSchedule(core);
+  const require = createRequire(installAnchor);
+  const load = name => import(pathToFileURL(require.resolve(`@deepseek-ai/${name}`)).href);
+  const [{ Context }, { TypertRegistry }, { Storage }, { DomainFacility }, { JsonStorageBackend }] = await Promise.all(
+    ['cordis', 'dsh-typert-registry', 'dsh-storage', 'dsh-storage-domain', 'dsh-storage-json'].map(load));
   const directory = await mkdtemp(join(tmpdir(), 'clock-setters-'));
   const ctx = new Context();
   const backend = new JsonStorageBackend(join(directory, 'domains'));
@@ -37,12 +38,12 @@ test('a timer that an agent sets on build 53 names the turn that set it when it 
   ctx.provide('storageDomain', facility);
   ctx.provide('profileContext', { installAnchor });
 
-  // One stand-in agent with an open turn that a person's message started.
+  // One stand-in agent whose open turn, number 7, was started by a message with this source.
   const fired = new EventTarget();
-  const message = { type: 'user/message', data: { source: { kind: 'user' } } };
+  const events = [{ type: 'turn/start', data: { turn: 7 } }, { type: 'user/message', data: { source } }];
   const agent = {
     status: 'idle', options: {}, inbox: { nextTurn: [], nextStep: [] },
-    session: { id: 'session-own', header: {}, snapshotEvents: () => [message] },
+    session: { id: 'session-own', header: {}, seq: events.length, snapshotEvents: from => events.slice(from) },
     followup: sent => fired.dispatchEvent(new CustomEvent('message', { detail: sent })),
     whenIdle: async () => {},
   };
@@ -61,5 +62,20 @@ test('a timer that an agent sets on build 53 names the turn that set it when it 
   await ctx.schedule.create({ title: 'Reminder', prompt: 'Look again', timing: { kind: 'after', after_seconds: 1 },
     target: { kind: 'session', sessionId: agent.session.id } }, agent.session.id);
   const [{ detail }] = await delivery;
-  assert.deepEqual(detail.source, { kind: 'schedule', setBy: [{ sessionId: 'session-own', turn: 7 }] });
+  return detail.source;
+}
+
+const OWN = { sessionId: 'session-own', turn: 7 };
+const OTHER = { sessionId: 'session-other', turn: 2 };
+
+for (const [build, core] of [[53, CORE_53], [54, CORE_54]]) {
+  test(`a timer that an agent sets on build ${build} names the turn that set it when it fires`, { timeout: 20_000 }, async t => {
+    assert.deepEqual(await firedSource(t, core, { kind: 'user' }), { kind: 'schedule', setBy: [OWN] });
+  });
+}
+
+test('a timer set in a turn that a reminder started also names that turn on build 54, not on build 53', { timeout: 20_000 }, async t => {
+  const reminder = { kind: 'schedule', setBy: [OTHER] };
+  assert.deepEqual((await firedSource(t, CORE_53, reminder)).setBy, [OTHER]);
+  assert.deepEqual((await firedSource(t, CORE_54, reminder)).setBy, [OTHER, OWN]);
 });

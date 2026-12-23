@@ -15,8 +15,10 @@ first build below. It accepts exactly these files, never a pattern:
 |---|---|---|
 | 0.2.2-rc.5 and workain builds up to 52 | `f06a57f6fd5d7b0d2666b4d1b1a27d96aa3035a66de40ad2fc9cef3eba580040` | `2ae54ae911cf1e454873f15c95c7e4162f21588703acdc6c7275847e5667f831` |
 | workain build 53 (a task records who set it) | `c4a8ef73d5101b893fc2e7e2f48b8b92c310730313328a2fe8257ba75405e2fb` | `64af0dbf9c8e3b86827431ba328f89caef0970f2a944db1b71db7e3d77331263` |
+| workain build 54 (a turn that only reminders started is recorded too) | `71079bfc843afd8bd7282784219df7f9f2914b57e9decf1b4c704de502b3a44c` | the same as build 53 |
 
-The Remote face holds source line numbers, so almost every edit of the schedule service changes both files. For a new
+The Remote face holds source line numbers, so almost every edit of `src/index.ts` changes both files; an edit of
+another source file changes only the first. For a new
 build, put both into `tests/fixtures/`, add their hashes in `build-clock.mjs`, copy the changed files to
 `runtime-v030/`, and run the clock tests.
 
