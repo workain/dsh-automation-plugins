@@ -2,7 +2,8 @@
 // Bob is the first admin and owns the sessions; Alice, the second one, is only behind the turns.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { ADMIN, admin, all, byPerson, createUserMessage, DAY, load, MEMBER, OTHER, outcomes, startHost, tenant } from './workain-host.mjs'
+import { existsSync } from 'node:fs'
+import { ADMIN, admin, all, byPerson, createUserMessage, DAY, load, member, MEMBER, OTHER, outcomes, startHost, tenant } from './workain-host.mjs'
 import { MAX_SETTERS, turnStateDefinition, turnStateSchema } from '../turn-state.js'
 
 const { buildForkSeed } = await load('@deepseek-ai/dsh-session')
@@ -183,6 +184,31 @@ test('an answer to an agent\'s question that no person gave: the people behind t
   single.turn(single.b, reply); assert.deepEqual(await can(single, single.b), all('ok'))
 })
 
+const SETTERS = new URL('../../dsh-extended-schedules/setters.js', import.meta.url)
+test('contract: the record that dsh-extended-schedules keeps of its jobs', { skip: existsSync(SETTERS) ? false : 'setters.js comes with dsh-automation-plugins#16' }, async (t) => {
+  const { openSetters, RECORDED_PREFIX } = await import(SETTERS), { principalOf } = await load('@deepseek-ai/dsh-typert-protocol')
+  const h = await ready(t)
+  const running = { currentInitiator: () => undefined, turnBoundaryOf: session => ({ openTurnStartSeq: 1, lastTurn: h.turns.get(session.id) }) }
+  const setters = await openSetters({ storageDomain: h.ctx.get('storageDomain'), logger: h.ctx.logger, agents: running }, { z, principalOf })
+  t.after(() => setters.close())
+  const job = { id: `${RECORDED_PREFIX}-1`, revision: 1 }, stop = who => { h.policy({ ...POLICY, stoppedPeople: who }) }
+  const fires = async (of, runBy) => { h.turn(h.b); h.message(h.b, { ...setters.attribution(of, runBy), kind: 'extended-schedule', scheduleId: of.id }); return can(h, h.b) }
+  // Set in a turn that Alice caused, then edited by a member in a browser.
+  h.turn(h.b, because(h, h.a)); await setters.create(job, setters.acting({ agent: h.b }))
+  assert.deepEqual(await fires(job), STANDS_IN); stop([OTHER]); assert.deepEqual(await fires(job), all('person-stopped'))
+  h.policy({ ...POLICY, members: { ...POLICY.members, [MEMBER]: 'member' } }); h.request(MEMBER, 'member')
+  const edited = { ...job, revision: 2 }, caller = setters.acting({ invocation: { peer: { principal: member } } })
+  await (await setters.edit(job, caller, false))(2); assert.deepEqual(await fires(edited), STANDS_IN)
+  h.policy({ ...POLICY, members: { ...POLICY.members, [MEMBER]: 'member' }, stoppedPeople: [MEMBER] }); assert.deepEqual(await fires(edited), all('person-stopped'))
+  h.policy(POLICY)
+  assert.deepEqual(await fires({ ...job, revision: 3 }), listOnly(NOT_FOUND), 'edited by the version before')
+  assert.deepEqual(await fires({ id: 'extended-job-1', revision: 1 }), listOnly(OLD), 'created by the version before')
+  // Somebody who only runs it by hand counts for that run.
+  const own = { id: `${RECORDED_PREFIX}-2`, revision: 1 }
+  await setters.create(own, { turn: [], caller: byBob[0] }); stop([OTHER])
+  assert.deepEqual(await fires(own, { turn: [], caller: byAlice[0] }), all('person-stopped')); assert.deepEqual(await fires(own), STANDS_IN)
+})
+
 /** What the messenger adds to the messages of a turn's first step. */
 async function notices(h, agent, sources, { target = 'next-turn', decision } = {}) {
   const messages = sources.map(source => createUserMessage({ content: [{ type: 'text', text: 'SECRET of the timer' }], source: { title: 'SECRET', ...source } }))
@@ -198,6 +224,7 @@ test('the notice: only for a timer that nobody can be named for, in fixed words,
   assert.deepEqual(await words([{ kind: 'schedule', ...old }]), [OF('timer')])
   assert.deepEqual(await words([{ kind: 'schedule' }]), [OF('timer')], 'sent by an older build')
   assert.deepEqual(await words([{ kind: 'goal', ...old }]), [OF('goal')])
+  assert.deepEqual(await words([{ kind: 'extended-schedule', ...old }]), [OF('scheduled job')])
   assert.deepEqual(await words([{ kind: 'schedule', ...lost }]), [`It is not known who set a timer in this turn. ${END('timer')}`])
   assert.deepEqual(await words([{ kind: 'schedule', ...old }, { kind: 'schedule', ...old }]), [OF('timer')], 'once')
   const [notice] = await notices(h, h.b, [{ kind: 'schedule', ...old }])
