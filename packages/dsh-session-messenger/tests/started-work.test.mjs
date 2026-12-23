@@ -39,7 +39,7 @@ async function acts(h, agent) {
 const LOST = ['message-without-record', 'may list']
 /** The log says why a turn may only list, in fixed words. */
 const why = h => [...new Set(h.logs.flatMap(line => / may only list sessions: (.+?)(?: \(and \d+ times before\))?$/.exec(line)?.[1] ?? []))].sort()
-const START = 'starting turn not found', ROW = 'message without a ledger row', TASK = 'subagent with a second task', CAUSE = 'via without a usable cause'
+const START = 'starting turn not found', ROW = 'message without a ledger row', TASK = 'subagent with a second task', CAUSE = 'via without a usable cause', OLD = 'row without the people behind it'
 const notFound = h => why(h).some(reason => [START, TASK, CAUSE].includes(reason))
 /** The member's session writes to `a`, and the turn that this starts is open. */
 async function memberWrites(h, to = h.a) {
@@ -800,27 +800,53 @@ const splice = (agent, target, start, removedCount, inserted, taken) => {
   agent.session.append('agent/inbox/spliced', { target, start, ...(removedCount ? { removedCount, ...(taken ? {} : { outcome: 'canceled' }) } : {}), inserted })
 }
 
-test('a rewritten subagent message is never traced, however many others wait or waited beside it', async (t) => {
-  const h = await ready(t)
-  const other = { message: id => SUBAGENT.progress(h, h.a, id), end: (id) => { splice(h.a, 'next-step', 0, 0, [text('Background subagent agent-1 finished.', { kind: 'subagent-settled', form: 'notice', summary: 's', stopReason: 'end', senderSessionId: id })]) } }
-  // Every new entry goes to the front, so `at` is where the message waits.
-  const run = async (count, order, kind, steer) => {
-    await memberWrites(h); h.turn(h.a, byPerson(admin))
-    const id = SUBAGENT.start(h, h.a), message = SUBAGENT.progress(h, h.a, id)
-    const edited = { ...message, content: [message.content[0], { type: 'text', text: 'something else' }] }
-    const fill = () => { for (let i = 0; i < count; i++) other[kind](id) }
-    const edit = (at) => { splice(h.a, 'next-step', at, 1, [edited]) }
-    if (order === 'edited first') { edit(0); fill() } else { fill(); if (order === 'edited last') edit(count) }
-    if (count > 0) splice(h.a, 'next-step', 0, count, [])
-    if (steer) { splice(h.a, 'next-step', 0, 1, []); splice(h.a, 'next-step', 0, 0, [order === 'not edited' ? message : edited]) }
-    h.turn(h.a); splice(h.a, 'next-step', 0, 1, [], true); h.message(h.a, order === 'not edited' ? message : edited)
-    return [await acts(h, h.a), why(h)]
+const WAITS = {
+  message: (h, id) => SUBAGENT.progress(h, h.a, id),
+  end: (h, id) => { splice(h.a, 'next-step', 0, 0, [text('Background subagent agent-1 finished.', { kind: 'subagent-settled', form: 'notice', summary: 's', stopReason: 'end', senderSessionId: id })]) },
+}
+const rewritten = message => ({ ...message, content: [message.content[0], { type: 'text', text: 'something else' }] })
+const TRACED = [['ok', `person ${ADMIN}`, 'subagent'], []], UNTRACED = [LOST, [ROW]]
+/** A subagent of the admin's turn writes, `steps` happen to its message in the queue, and a turn reads it. */
+async function waited(t, steps) {
+  const h = await ready(t), id = SUBAGENT.start(h, h.a), message = SUBAGENT.progress(h, h.a, id)
+  const read = steps(h, id, message) ?? message
+  h.turn(h.a); splice(h.a, 'next-step', 0, 1, [], true); h.message(h.a, read)
+  const answer = [await acts(h, h.a), why(h)]
+  await h.stop()
+  return answer
+}
+
+for (const count of [0, 255, 256, 300]) test(`a rewritten subagent message is never traced: ${count} others beside it`, async (t) => {
+  // Every other one goes to the front, so the message waits at the place `count`.
+  const others = (h, id, kind = 'message') => { for (let i = 0; i < count; i++) WAITS[kind](h, id) }
+  const edit = (h, message, at) => { const edited = rewritten(message); splice(h.a, 'next-step', at, 1, [edited]); return edited }
+  const clear = (h) => { splice(h.a, 'next-step', 0, count, []) }
+  for (const kind of ['message', 'end']) {
+    assert.deepEqual(await waited(t, (h, id, message) => { const edited = edit(h, message, 0); others(h, id, kind); clear(h); return edited }), UNTRACED, `edited, then others of kind ${kind}`)
+    assert.deepEqual(await waited(t, (h, id, message) => { others(h, id, kind); const edited = edit(h, message, count); clear(h); return edited }), UNTRACED, `others of kind ${kind}, then edited`)
   }
-  for (const count of [0, 255, 256, 300]) {
-    for (const order of ['edited first', 'edited last']) for (const kind of ['message', 'end']) assert.deepEqual(await run(count, order, kind), [LOST, [ROW]], `${count} of kind ${kind}, ${order}`)
-    assert.deepEqual(await run(count, 'edited first', 'message', true), [LOST, [ROW]], `${count}, edited, then sent on with "steer"`)
-    assert.deepEqual(await run(count, 'not edited', 'message'), [['ok', `person ${ADMIN}`, 'subagent'], []], `${count}, not edited`)
+  // dsh's "steer" removes the message and adds it again in a second event.
+  const steer = between => (h, id, message) => {
+    const edited = edit(h, message, 0); splice(h.a, 'next-step', 0, 1, []); between(h, id); splice(h.a, 'next-step', 0, 0, [edited]); return edited
   }
+  assert.deepEqual(await waited(t, steer(() => {})), UNTRACED, 'steer')
+  assert.deepEqual(await waited(t, steer((h, id) => { others(h, id); clear(h) })), UNTRACED, 'others come and go in the middle of it')
+  assert.deepEqual(await waited(t, steer((h, id) => { for (let i = 0; i < count; i++) JOB.start(h, h.a); h.turn(h.a, byPerson(admin)); others(h, id); clear(h); h.turn(h.a, byPerson(admin)) })), UNTRACED, 'and turns and jobs')
+  // Not edited: what somebody removed is remembered up to 256 times. Beyond that nobody can tell any more.
+  assert.deepEqual(await waited(t, (h, id) => { others(h, id); clear(h) }), count > 256 ? UNTRACED : TRACED, 'not edited')
+})
+
+test('waiting messages of subagents are not forgotten, however long the queue is', async (t) => {
+  const h = await ready(t), id = SUBAGENT.start(h, h.a)
+  const all = Array.from({ length: 400 }, () => createUserMessage({ content: [`Agent ${SUBAGENT.names.get(id)} sent a message: `, 'x'].map(value => ({ type: 'text', text: value })), source: { kind: 'agent-message', form: 'relay', senderSessionId: id } }))
+  for (const [index, message] of all.entries()) splice(h.a, 'next-turn', index, 0, [message])
+  const edited = rewritten(all[1]); splice(h.a, 'next-turn', 1, 1, [edited])
+  for (const [message, expected] of [[all[0], TRACED], [edited, UNTRACED]]) {
+    h.turn(h.a); splice(h.a, 'next-turn', 0, 1, [], true); h.message(h.a, message)
+    assert.deepEqual([await acts(h, h.a), why(h)], expected)
+  }
+  // One that the queue never showed.
+  h.turn(h.a, { ...all[2], id: 'never-queued' }); assert.deepEqual([await acts(h, h.a), why(h)], UNTRACED)
 })
 
 test('finished jobs whose result the agent collected do not push out one that still runs', async (t) => {
@@ -828,12 +854,12 @@ test('finished jobs whose result the agent collected do not push out one that st
     const h = await ready(t)
     await memberWrites(h)
     const running = JOB.start(h, h.a)
+    splice(h.a, 'next-step', 0, 0, [text('x', { kind: 'time-context' })])
     for (let i = 0; i < count; i++) {
       const id = JOB.start(h, h.a)
       h.a.session.append('job/settled', { jobId: id, owner: 'a', status: 'completed' })
-      // `job_output` takes the notice back out, from wherever it waits.
-      const beside = text('x', { kind: 'time-context' })
-      splice(h.a, 'next-step', 0, 0, [beside]); splice(h.a, 'next-step', 1, 0, [JOB.notice(h, h.a, id)]); splice(h.a, 'next-step', 1, 1, []); splice(h.a, 'next-step', 0, 1, [])
+      // `job_output` takes the notice back out, from behind the other message.
+      splice(h.a, 'next-step', 1, 0, [JOB.notice(h, h.a, id)]); splice(h.a, 'next-step', 1, 1, [])
     }
     h.turn(h.a, JOB.notice(h, h.a, running))
     assert.deepEqual([await acts(h, h.a), why(h)], [[REFUSED, `person ${MEMBER}`, 'job'], []], `${count} finished jobs`)
@@ -866,6 +892,8 @@ const LATER = {
   'a message after a further cause': async (h) => { await relayed(h, h.c, h.b); h.turn(h.d, queuedFrom(h, h.b)); await relayed(h, h.d, h.b); return h.b },
   'a created session': async (h) => { const agent = await made(h, h.c); h.turn(agent, { kind: 'schedule' }); return agent },
   'a message from a created session': async (h) => { const agent = await made(h, h.c); h.turn(agent, { kind: 'schedule' }); await relayed(h, agent, h.b); return h.b },
+  'a job in a created session': async (h) => { const agent = await made(h, h.c); h.turn(agent, { kind: 'schedule' }); through(h, agent, JOB); return agent },
+  'a session created in a created session': async (h) => { const first = await made(h, h.c); h.turn(first, { kind: 'schedule' }); const agent = await made(h, first); h.turn(agent, { kind: 'schedule' }); return agent },
   'a session created after a message': async (h) => { await relayed(h, h.c, h.b); const agent = await made(h, h.b); h.turn(agent, { kind: 'schedule' }); return agent },
 }
 for (const [name, reason, change] of [['stopped', 'person-stopped', { stoppedPeople: [OTHER] }], ['removed', 'person-not-a-member', { members: { [ADMIN]: 'admin' } }],
@@ -885,3 +913,69 @@ for (const [name, reason, change] of [['stopped', 'person-stopped', { stoppedPeo
     h.turn(agent, byPerson(admin)); assert.deepEqual(await outcomes(h, agent, h.old), { list: 'ok', send: 'ok', create: 'ok', archive: 'ok' }, 'Bob writes there himself')
   })
 }
+
+/** Alice's session `a`, and `c` with a message that a plugin queued there in Bob's name. */
+async function behindAlice(t) {
+  const h = await ready(t); h.d = h.session('d')
+  h.request(OTHER, 'admin'); h.policy(BOTH)
+  h.turn(h.a, byPerson(tenant(OTHER, 'tenant-admin'))); h.turn(h.c, queuedFrom(h, h.a))
+  return h
+}
+const rowsOf = h => ['receipts', 'operations'].flatMap(name => [...h.table(name).entries()].map(([, row]) => row))
+
+test('a row names the people behind the turn once each, without those it acts for', async (t) => {
+  const h = await behindAlice(t), alice = role => ({ tenantId: '3', subjectId: OTHER, roles: [role] })
+  await relayed(h, h.c, h.b); await made(h, h.b)
+  assert.deepEqual(rowsOf(h).map(row => row.behind), [[alice('tenant-admin')], [alice('tenant-admin')]])
+  // In a second way too, where she has a member's rights only.
+  h.turn(h.a, { kind: 'schedule' }); h.message(h.b, queuedFrom(h, h.a)); h.turn(h.d)
+  await relayed(h, h.b, h.d); assert.deepEqual(rowsOf(h).find(row => row.target === 'd').behind, [alice('tenant-member')])
+  // The same two in both orders.
+  for (const turns of [[2, 3], [3, 2]]) {
+    const before = new Set(h.table('operations').keys())
+    h.turn(h.c, ...turns.map(turn => queued(admin, { sessionId: 'a', turn }))); await made(h, h.c)
+    assert.deepEqual([...h.table('operations').entries()].filter(([key]) => !before.has(key)).map(([, row]) => row.behind), [[alice('tenant-member')]], turns.join())
+  }
+  for (const [what, source] of [['she acts herself', queued(tenant(OTHER, 'tenant-admin'), { sessionId: 'a', turn: 2 })], ['nobody else', byPerson(admin)]]) {
+    const before = new Set(h.table('receipts').keys())
+    h.turn(h.c, source); await relayed(h, h.c, h.d)
+    assert.deepEqual([...h.table('receipts').entries()].filter(([key]) => !before.has(key)).map(([, row]) => row.behind), [[]], what)
+  }
+})
+
+test('a role that was lowered stays low in the rows, also once that person is an admin again', async (t) => {
+  const h = await behindAlice(t)
+  h.policy({ ...BOTH, members: { ...BOTH.members, [OTHER]: 'member' } }); await relayed(h, h.c, h.b)
+  h.policy(BOTH); assert.deepEqual((await acts(h, h.b))[0], REFUSED)
+})
+
+test('64 people behind a turn are written down, with 65 every tool is refused', async (t) => {
+  const h = await ready(t), people = Array.from({ length: 65 }, (_, index) => String(1000 + index))
+  h.d = h.session('d')
+  for (const id of people) h.request(id, 'admin')
+  const members = { [ADMIN]: 'admin', ...Object.fromEntries(people.map(id => [id, 'admin'])) }
+  h.policy({ ...POLICY, members })
+  h.turn(h.a, ...people.slice(0, 64).map(id => byPerson(tenant(id, 'tenant-admin')))); h.turn(h.b, byPerson(tenant(people[64], 'tenant-admin')))
+  h.turn(h.c, queuedFrom(h, h.a)); await relayed(h, h.c, h.d)
+  assert.equal(rowsOf(h)[0].behind.length, 64); assert.equal((await acts(h, h.d))[0], 'ok')
+  h.policy({ ...POLICY, members, stoppedPeople: [people[63]] }); assert.deepEqual(await acts(h, h.d), ['person-stopped'], 'the last one counts too')
+  h.policy({ ...POLICY, members }); h.message(h.d, queuedFrom(h, h.b))
+  const over = 'active-turn-unavailable-or-over-limit'
+  assert.deepEqual(await outcomes(h, h.d, h.old), { list: over, send: over, create: over, archive: over })
+})
+
+test('a row with people but without `behind` is older: list only until a person writes', async (t) => {
+  const h = await behindAlice(t)
+  const age = async () => { for (const name of ['receipts', 'operations']) for (const [key, { behind, ...row }] of h.table(name).entries()) await h.table(name).put(key, row) }
+  const old = async (agent, what) => {
+    assert.deepEqual([await acts(h, agent), why(h)], [LOST, [OLD]], what)
+    through(h, agent, JOB); assert.deepEqual([await acts(h, agent), why(h)], [LOST, [OLD]], `${what}, after a job`)
+    h.turn(h.d, queuedFrom(h, agent)); assert.deepEqual([await acts(h, h.d), why(h)], [LOST, [OLD]], `${what}, as a cause`)
+    h.turn(agent, byPerson(admin)); assert.deepEqual(await acts(h, agent), ['ok', 'a person wrote'], what)
+  }
+  await relayed(h, h.c, h.b); await age(); await old(h.b, 'a message')
+  // A schedule in a created session: its own row would not name anybody else either, and has no sign of that.
+  h.turn(h.c, queuedFrom(h, h.a)); const agent = await made(h, h.c); h.turn(agent, { kind: 'schedule' })
+  await relayed(h, agent, h.b); assert.deepEqual(rowsOf(h).find(row => row.sender === agent.id).sources, ['schedule'])
+  await age(); await old(h.b, 'a message from a schedule'); await old(agent, 'a created session')
+})

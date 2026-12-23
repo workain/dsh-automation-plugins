@@ -54,7 +54,7 @@ export async function apply(ctx, config) {
   const receipts = domain.table('receipts'), operations = lifecycleDomain.table('operations')
   const access = createAccess(ctx, { hostType, policies: { tenancy: filePolicy, 'single-owner': () => settings }, readTurnState,
     receivedBy: sessionId => new Map([...receipts.entries()].filter(([, row]) => row.target === sessionId).map(([, row]) => [row.messageId, row])),
-    originOf: sessionId => [...operations.entries()].find(([, row]) => row.kind === 'create' && row.sessionId === sessionId && row.status !== 'rejected')?.[1].actors })
+    originOf: sessionId => [...operations.entries()].find(([, row]) => row.kind === 'create' && row.sessionId === sessionId && row.status !== 'rejected')?.[1] })
   const service = createMessagingService(ctx, { table: receipts, createUserMessage, freezeMessage, access })
   const lifecycle = createLifecycleService(ctx, { table: operations, access })
   ctx.effect(() => {

@@ -1,12 +1,15 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { MAX_AUTHORS, MAX_RELAYS, turnStateDefinition as p } from '../turn-state.js'
+import { load } from './workain-host.mjs'
+import { MAX_AUTHORS, MAX_RELAYS, turnStateDefinition as p, turnStateSchema } from '../turn-state.js'
 
 const start = (state = p.init(), turn = 1) => p.apply(state, { type: 'turn/start', data: { turn } })
 const say = (state, source, id = 'message', more = {}) => p.apply(state, { type: 'user/message', data: { id, source }, ...more })
 const relay = { kind: 'agent-message', form: 'relay', senderSessionId: 'sender' }
 const signed = (subjectId, more = {}) => ({ kind: 'user', principal: { kind: 'tenant', tenantId: '3', subjectId, roles: ['tenant-member'] }, ...more })
 const person = subjectId => ({ tenantId: '3', subjectId, roles: ['tenant-member'] })
+
+const { z } = await load('zod')
 
 test('turn projection tracks only current-turn relays and preserves identity for ignored events', () => {
   const initial = p.init()
@@ -80,6 +83,42 @@ test('a schedule that fired is told from the note about a change by the queue it
   let state = queue('next-turn')
   for (let i = 0; i < 300; i++) state = p.apply(state, { type: 'agent/inbox/spliced', data: { target: 'next-step', inserted: [{ id: `n${i}`, source: { kind: 'schedule' } }] } })
   assert.deepEqual(authors(state), [{ from: 'timer', source: 'schedule' }], 'notes do not push it out')
+})
+
+test('what is remembered of the queue is bounded, and beyond that no subagent message is traced any more', () => {
+  const schema = turnStateSchema(z)
+  let count = 0
+  const report = id => ({ id, source: { kind: 'agent-message', senderSessionId: 'child' }, content: [{ type: 'text', text: 'Agent x sent a message: ' }, { type: 'text', text: 'done' }] })
+  const splice = (state, target, start, removedCount, inserted, outcome) => p.apply(state, { type: 'agent/inbox/spliced', time: 5, data: { target, start, removedCount, inserted, ...(outcome ? { outcome } : {}) } })
+  const add = (state, n, target = 'next-step') => splice(state, target, 0, 0, Array.from({ length: n }, () => report(`m${++count}`)))
+  const known = { ...p.init({ id: 'a' }), work: [{ by: 'subagent', id: 'child', turn: 0, name: 'x', seq: 1 }] }
+  // One more arrives, a turn takes it and reads it.
+  const traced = (state) => {
+    schema.parse(state)
+    const queued = splice(start(state, 9), 'next-turn', 0, 0, [report('new')]), taken = splice(queued, 'next-turn', 0, 1, [])
+    const { relays, taken: left } = p.apply(taken, { type: 'user/message', time: 6, data: report('new') })
+    assert.deepEqual(left.filter(entry => entry.id === 'new'), [], 'read, so forgotten')
+    return relays[0].origin !== null
+  }
+  assert.equal(traced(known), true)
+  assert.equal(traced(add(known, 1000)), true); assert.equal(traced(add(known, 1001)), false, 'waiting in one queue')
+  assert.equal(add(add(known, 1000), 1000, 'next-turn').untraced, false, 'each queue has its own limit')
+  const removed = n => splice(add(known, n), 'next-step', 0, n, [], 'canceled')
+  assert.equal(traced(removed(256)), true); assert.equal(traced(removed(257)), false, 'removed without being read')
+  // Taken by turns that something stopped before they read it.
+  const stopped = n => p.apply(splice(start(add(known, n)), 'next-step', 0, n, []), { type: 'turn/end' })
+  assert.equal(traced(stopped(256)), true); assert.equal(traced(stopped(257)), false)
+  const over = [1, 2].reduce(state => splice(add(state, 600), 'next-step', 0, 600, []), start(known))
+  assert.equal(traced(over), false, 'taken by one turn and not read')
+  // Other messages are followed too, but nothing of them stays.
+  const others = Array.from({ length: 900 }, (_, index) => ({ id: `o${index}`, source: { kind: 'user' } }))
+  assert.equal(traced(splice(splice(known, 'next-step', 0, 0, others), 'next-step', 0, 900, [], 'canceled')), true)
+  // The log gives places, not ids, so messages of every kind count.
+  const second = splice(splice(known, 'next-step', 0, 0, [others[0], report('x'), report('y')]), 'next-step', 1, 1, [], 'canceled')
+  assert.deepEqual([second.removed.map(({ id }) => id), second.queue['next-step'].map(({ id }) => id)], [['x'], ['o0', 'y']])
+  // One that was taken but not read, and is put back, is no new one.
+  const back = splice(p.apply(splice(start(splice(known, 'next-step', 0, 0, [report('x')])), 'next-step', 0, 1, []), { type: 'turn/end' }), 'next-step', 0, 0, [report('x')])
+  assert.equal(back.queue['next-step'][0].again, true)
 })
 
 test('copied history starts no work of this session', () => {

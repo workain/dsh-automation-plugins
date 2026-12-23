@@ -27,7 +27,7 @@ const OPERATION = { list: 'read', send: 'send', create: 'create', archive: 'arch
  * @param policies one reader of the current policy per type of Host.
  * @param readTurnState reads the turn state of a session.
  * @param receivedBy reads the ledger rows of the messages a session received, by message id.
- * @param originOf lists whom the agent that created a session acted for.
+ * @param originOf reads the ledger row of the call that created a session.
  */
 export function createAccess(ctx, { hostType, policies, readTurnState, receivedBy, originOf, now = Date.now }) {
   /** One decision. An empty list of resources would be allowed by `decide()`, so it is refused here. */
@@ -101,9 +101,9 @@ export function createAccess(ctx, { hostType, policies, readTurnState, receivedB
       rowsOf: receivedBy, originOf, causeOf: cause => lookups.get(causeKey(cause))?.value,
       oneTask: (child, at) => lookups.has(childKey(child, at)) ? lookups.get(childKey(child, at)).value ?? null : undefined })
     const vetted = actor => about(actor, () => vet(actor, { policy, identity, now: now() }))
-    turn.behind.forEach(vetted)
+    const behind = turn.behind.map(vetted)
     const people = turn.actors.map(vetted)
-    return { ...turn, host, policy, people }
+    return { ...turn, host, policy, people, behind }
   }
 
   function check(agent, tool, target) {

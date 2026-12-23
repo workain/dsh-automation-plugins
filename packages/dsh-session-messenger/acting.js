@@ -12,7 +12,8 @@ const RANK = { 'tenant-member': 1, 'tenant-admin': 2 }
 const LISTED = { member: 'tenant-member', admin: 'tenant-admin' }
 /** Why a turn may only list sessions. The log says it with these words, so that somebody can count them. */
 const WHY = { row: 'message without a ledger row', kind: 'message of an unlisted kind', task: 'subagent with a second task', start: 'starting turn not found',
-  cause: 'via without a usable cause', context: 'context only' }
+  cause: 'via without a usable cause', context: 'context only',
+  old: 'row without the people behind it' }
 const DAY = 24 * 60 * 60 * 1000
 
 /** Something this check needs from another log is not read yet, because it arrived meanwhile. Not a missing turn. */
@@ -29,10 +30,10 @@ class TooFar extends Error {}
  * Find everyone the active turn acts for, and which root turns it belongs to.
  * @param state the turn state of the session `sessionId`.
  * @param facts `host`, `policy`, `identity`, `now`; `rowsOf(sessionId)` reads the ledger rows of the messages a session
- *   received, by message id; `originOf(sessionId)` lists whom the agent that created a session acted for;
+ *   received, by message id; `originOf(sessionId)` reads the row of the call that created a session;
  *   `causeOf(cause)` answers the turn state of another turn, `oneTask(child, at)` whether a subagent had one task only,
  *   `null` if that cannot be found. Both answer `undefined` when nobody has looked yet.
- * @returns `actors`, the people `behind` a queued message, who must still be allowed to act too, the `sources` the policy
+ * @returns `actors`, the people `behind` a queued message or a row, who must still be allowed to act too, the `sources` the policy
  *   is asked with, whether a `person` wrote in the turn, `why` it may only list sessions (empty if it may do more), the `rootTurns`
  *   that a create counts for and the `messageRoots` that a message counts for, whether its messages are `counted`,
  *   and what the log `shows`.
@@ -97,12 +98,16 @@ export function actorsOf(state, { sessionId, host, policy, identity, now, rowsOf
       if (single) return local || writer === null ? [OWNER] : written(writer)
       if (writer) return capped(written(writer))
       const creator = originOf(id)
-      if (creator?.length) return capped(creator)
+      if (creator?.actors) { checkRow(creator); return capped(creator.actors) }
       if (webhook !== null) return capped(behindWebhook(webhook))
       return via ? capped([via]) : nobody()
     }
     /** People for whom this turn does not act, but who asked for it. If one of them may not act any more, it may do nothing. */
     const check = (actors) => { for (const actor of actors) behind.set(JSON.stringify(actor), actor) }
+    /** The same for the people whom a row names. One written before rows had them may leave somebody out. */
+    const checkRow = (row) => { if (row.behind) check(row.behind); else why.add(WHY.old) }
+    /** These people act because `asking` asked for it, so with no more than each of those may do now. */
+    const askedBy = (asking, people) => asking.every(actor => roleNow(actor) === 'admin') ? people : capped(people)
     /** What the turn before says about this one: how far back it goes, who must still be allowed to act, and why it may only list. */
     const pass = (before) => { steps = Math.max(steps, before.steps + 1); for (const reason of before.why) why.add(reason); check(before.behind) }
     const tooFar = () => { if (step > 0) throw new TooFar() }
@@ -166,8 +171,7 @@ export function actorsOf(state, { sessionId, host, policy, identity, now, rowsOf
           const cause = causing(author.cause)
           const people = author.by ? written(author.by) : owner()
           // The principal is a copy, so it brings no more than the turn that asked for the message had.
-          const roles = cause?.actors.map(roleNow)
-          add(roles?.every(role => role === 'admin') ? people : capped(people))
+          add(cause ? askedBy(cause.actors, people) : capped(people))
           counted = true
           if (cause) { root(cause.rootTurns, cause.messageRoots); pass(cause); check(cause.actors) } else { root([own]); why.add(WHY.cause) }
           from('session-message')
@@ -191,7 +195,7 @@ export function actorsOf(state, { sessionId, host, policy, identity, now, rowsOf
       if (row?.actors === undefined && relay.ledgered) nobody()
       if (row === undefined && relay.origin) { follow(relay.origin); continue }
       counted = true
-      add(row?.actors ?? owner())
+      if (row?.actors) { checkRow(row); add(askedBy(row.behind ?? [], row.actors)) } else add(owner())
       if (row === undefined) why.add(relay.known ? WHY.row : WHY.kind)
       const messages = row ? row.rootTurns ?? [`message:${relay.id}`] : [own]
       root(row?.createRootTurns ?? messages, messages)
