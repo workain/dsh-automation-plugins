@@ -34,6 +34,8 @@ function inARow(runs,job) {
 
 /** Reason of a run whose start failed, so that its prompt was never sent. */
 export const START_FAILED='The start failed; the task text was not sent.'
+/** Reason of a run that a person cancelled while it was starting. It says nothing about whether the job can start. */
+export const START_CANCELLED='Cancelled while it was starting; the task text was not sent.'
 /** Starts in a row that may fail before somebody is told. */
 export const MAX_FAILED_STARTS=3
 /** A job's `lastIssue` then. It gives no cause, because an error text may name a session that a reader may not see. */
@@ -41,12 +43,13 @@ export const FAILING=`The last ${MAX_FAILED_STARTS} starts of this task failed. 
 
 /** The job after a run that is over: with the issue once too many starts in a row have failed, without it after one that worked. */
 export function afterStart(runs,job,done) {
+  if(done.reason.startsWith(START_CANCELLED))return job
   if(!done.reason.startsWith(START_FAILED)) {
     if(job.lastIssue!==FAILING)return job
     const {lastIssue:_,...rest}=job
     return rest
   }
-  const own=ofJob(runs,job).filter(run=>run.jobRevision===job.revision).slice(0,MAX_FAILED_STARTS)
+  const own=ofJob(runs,job).filter(run=>run.jobRevision===job.revision&&!run.reason?.startsWith(START_CANCELLED)).slice(0,MAX_FAILED_STARTS)
   // Another issue says why the job is off, and stays.
   return !job.lastIssue&&own.length===MAX_FAILED_STARTS&&own.every(run=>run.reason?.startsWith(START_FAILED))?{...job,lastIssue:FAILING}:job
 }

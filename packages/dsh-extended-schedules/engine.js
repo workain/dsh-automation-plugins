@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { failure, validId } from './authority.js'
-import { afterCut, afterFinished, afterStart, CUT, FAILING, failingText, interruptionOf, isCut, lastTold, latestRun, noticeText, saysSo, START_FAILED } from './interruptions.js'
+import { afterCut, afterFinished, afterStart, CUT, FAILING, failingText, interruptionOf, isCut, lastTold, latestRun, noticeText, saysSo, START_CANCELLED, START_FAILED } from './interruptions.js'
 import { isLost, LOOK_BACK_MS, LOST_NOTE } from './messages.js'
 import { normalizeSpec } from './schema.js'
 import { RECORDED_PREFIX, unrecorded } from './setters.js'
@@ -290,7 +290,8 @@ export function createEngine(ctx,deps) {
       // Unloading aborts every run. One that a person or its deadline had ended before keeps that status.
       const cut=closed&&!entry?.superseded&&!successful&&!terminal.has(run.status)
       const status=entry?.superseded||cut?'cancelled':terminal.has(run.status)?run.status:(successful?'completed':cancelled?'cancelled':'failed')
-      const reason=cut?CUT.cancelled:isCut(run)?run.reason:entry?.superseded?'Human input superseded this scheduled run.':typeof outcome.reason==='string'?outcome.reason:JSON.stringify(outcome.reason??{kind:'unknown'})
+      const reason=cut?CUT.cancelled:isCut(run)?run.reason:entry?.superseded?'Human input superseded this scheduled run.':
+        status==='cancelled'&&outcome.reason===START_FAILED?START_CANCELLED:typeof outcome.reason==='string'?outcome.reason:JSON.stringify(outcome.reason??{kind:'unknown'})
       const output=entry?.superseded?'Scheduled result suppressed after human steering.':run.reportDraft??outcome.output
       const done=schema.run.parse({...run,status,finishedAt:now(),output:trim(output),reason:entry?.skipped&&!isCut({reason})?`${trim(reason,1900)} (${SKIPPED})`:trim(reason,2048),...(outcome.usage?{usage:outcome.usage}:{})})
       await put(runs,id,done)

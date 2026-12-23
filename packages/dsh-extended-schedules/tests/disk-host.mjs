@@ -17,7 +17,8 @@ const MINUTE = 60_000;
 /**
  * @param options.time what the clock says now.
  * @param options.cancel what stopping a run answers, or a list with one answer per attempt; by default it cannot be stopped.
- * @param options.missing sessions that are gone. @param options.stuck starting a run ends only with the stop, like a subagent's.
+ * @param options.missing sessions that are gone. @param options.stuck starting a run ends only with the stop, like a subagent's;
+ *   with 'refused' it ends with an ordinary error then, so that the prompt was surely not sent.
  * @param options.sessionLogs the log of each session. @param options.leftovers what removes the prompts of cut runs from the queues.
  * @param options.onNotice called when a notice is written. @param options.engine another engine.js, for a comparison.
  */
@@ -58,7 +59,7 @@ export async function diskHost(root, { time = START, cancel = 'cannot-cancel-saf
         // `stuck` may be a promise too: then the start gives up only after that. Like the real one, the stop waits for it.
         const { promise, resolve } = Promise.withResolvers(); givingUp.push(promise);
         await new Promise(resolve => signal.addEventListener('abort', resolve)); await stuck; resolve();
-        throw Object.assign(new Error('aborted'), { executionUnknown: true });
+        throw Object.assign(new Error('aborted'), { executionUnknown: stuck !== 'refused' });
       }
       const { promise, resolve, reject } = Promise.withResolvers();
       starts.push({ id: run.id, end: (reason = 'completed') => resolve({ reason, output: '' }), fail: reject });

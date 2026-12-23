@@ -4,12 +4,15 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { FAILING, failingText, START_FAILED } from '../interruptions.js';
+import { FAILING, failingText, START_CANCELLED, START_FAILED } from '../interruptions.js';
 import { isLost, LOOK_BACK_MS, LOST_NOTE } from '../messages.js';
 import { diskHost } from './disk-host.mjs';
 
 const MINUTE = 60_000, textOf = ({ message }) => message.content[0].text;
-const spliced = (target, start, inserted = [], removedCount) => ({ type: 'agent/inbox/spliced', data: { target, start, inserted: inserted.map(id => ({ id })), ...(removedCount ? { removedCount } : {}) } });
+// As dsh writes them: only what a turn takes has no `outcome`.
+const inbox = (target, start, removedCount, inserted, outcome) => ({ type: 'agent/inbox/spliced', data: { target, start, ...(removedCount ? { removedCount } : {}), inserted: inserted.map(id => ({ id })), ...(outcome ? { outcome } : {}) } });
+const queued = (target, start, inserted) => inbox(target, start, 0, inserted), taken = (target, start, count) => inbox(target, start, count, []), cleared = (target, start, count) => inbox(target, start, count, [], 'canceled');
+const turnStart = { type: 'turn/start', data: { turn: 1 } }, turnEnd = kind => ({ type: 'turn/end', data: { turn: 1, reason: { kind } } });
 const seen = id => ({ type: 'user/message', data: { id } });
 async function disk(t) {
   const root = await mkdtemp(join(tmpdir(), 'extended-lost-')), hosts = [];
@@ -31,13 +34,22 @@ async function restart({ start, host }, sessionLogs, more = {}) {
 
 test('a message is lost only if it was neither read nor waits in a queue', () => {
   assert.equal(isLost([], 'm'), true);
-  assert.equal(isLost([spliced('next-turn', 0, ['m'])], 'm'), false, 'it waits');
-  assert.equal(isLost([spliced('next-turn', 0, ['a', 'm']), spliced('next-turn', 0, [], 1)], 'm'), false, 'only the other one left');
-  assert.equal(isLost([spliced('next-turn', 0, ['a', 'm']), spliced('next-turn', 1, [], 1)], 'm'), true, 'emptied by the stop');
-  assert.equal(isLost([spliced('next-turn', 0, ['m']), spliced('next-turn', 0, [], 1), seen('m')], 'm'), false, 'read');
-  assert.equal(isLost([spliced('next-turn', 0, ['m']), spliced('next-step', 0, ['b']), spliced('next-step', 0, [], 1)], 'm'), false, 'each queue for itself');
-  assert.equal(isLost([spliced('next-turn', 0, ['m']), spliced('next-step', 0, ['b']), spliced('next-turn', 0, [], 1)], 'm'), true, 'each queue for itself');
+  assert.equal(isLost([queued('next-turn', 0, ['m'])], 'm'), false, 'it waits');
+  assert.equal(isLost([queued('next-turn', 0, ['a', 'm']), turnStart, taken('next-turn', 0, 1), seen('a'), turnEnd('completed')], 'm'), false, 'only the other one left');
+  assert.equal(isLost([queued('next-turn', 0, ['a', 'm']), cleared('next-turn', 1, 1)], 'm'), true, 'emptied by the stop');
+  assert.equal(isLost([queued('next-turn', 0, ['m']), turnStart, taken('next-turn', 0, 1), seen('m')], 'm'), false, 'read');
+  assert.equal(isLost([queued('next-turn', 0, ['m']), queued('next-step', 0, ['b']), cleared('next-step', 0, 1)], 'm'), false, 'each queue for itself');
+  assert.equal(isLost([queued('next-turn', 0, ['m']), queued('next-step', 0, ['b']), cleared('next-turn', 0, 1)], 'm'), true, 'each queue for itself');
   assert.equal(isLost([seen('other')], 'm'), true);
+});
+
+test('a message that a turn has just taken is not lost before that turn is over', () => {
+  const before = [queued('next-turn', 0, ['m']), turnStart, taken('next-turn', 0, 1)];
+  assert.equal(isLost(before, 'm'), false, 'dsh still waits for its hooks');
+  assert.equal(isLost([...before, turnEnd('interrupted')], 'm'), true, 'the Host was killed then');
+  assert.equal(isLost([...before, turnEnd('aborted'), { ...turnStart, data: { turn: 2 } }], 'm'), true, 'a later turn does not have it');
+  assert.equal(isLost([turnStart, queued('next-step', 0, ['m']), taken('next-step', 0, 1)], 'm'), false, 'taken between two steps');
+  assert.equal(isLost([turnStart, queued('next-step', 0, ['m']), cleared('next-step', 0, 1)], 'm'), true, 'emptied during a turn');
 });
 
 test('a lost report is sent again, once', async t => {
@@ -49,7 +61,7 @@ test('a lost report is sent again, once', async t => {
   const third = await restart({ ...f, host: next }, { manager: [seen(run.reportMessageId)] }); assert.equal(third.sent.length, 0);
 });
 
-for (const [name, logs] of [['it was read', id => ({ manager: [seen(id)] })], ['it waits in the queue', id => ({ manager: [spliced('next-turn', 0, [id])] })], ['the log cannot be read', () => ({})]]) test(`a report is not sent again: ${name}`, async t => {
+for (const [name, logs] of [['it was read', id => ({ manager: [seen(id)] })], ['it waits in the queue', id => ({ manager: [queued('next-turn', 0, [id])] })], ['a turn has just taken it', id => ({ manager: [queued('next-turn', 0, [id]), turnStart, taken('next-turn', 0, 1)] })], ['the log cannot be read', () => ({})]]) test(`a report is not sent again: ${name}`, async t => {
   const f = await reported(t), next = await restart(f, logs(f.messageId));
   assert.deepEqual(next.read, ['manager']); assert.equal(next.sent.length, 0); assert.equal(last(next, f.id).reportMessageId, f.messageId);
 });
@@ -94,7 +106,7 @@ test('a lost notice about a cut run is sent again, wherever it had gone', async 
 test('a lost ping or correction is not sent again; the history says "unknown"', async t => {
   const f = await reported(t), run = last(f.host, f.id), item = (key, messageId, status = 'delivered') => ({ key, type: 'ping', targetSessionId: 'owner', at: 1, status, messageId });
   await f.host.runs.put(run.id, { ...run, actions: [item('a', 'gone'), item('b', 'read'), item('c', 'waits'), item('d', 'refused', 'rejected')] });
-  const next = await restart(f, { manager: [seen(f.messageId)], owner: [seen('read'), spliced('next-step', 0, ['waits'])] });
+  const next = await restart(f, { manager: [seen(f.messageId)], owner: [seen('read'), queued('next-step', 0, ['waits'])] });
   assert.equal(next.sent.length, 0); const actions = next.runs.get(run.id).actions;
   assert.deepEqual(actions.map(one => one.status), ['unknown', 'delivered', 'delivered', 'rejected']); assert.equal(actions[0].note, LOST_NOTE); assert.equal(actions[1].note, undefined);
 });
@@ -137,6 +149,23 @@ test('a run that fails after its start, and an edit, are no failed starts in a r
   assert.equal(last(host, id).status, 'failed'); assert.equal(last(host, id).reason, 'failed'); missing.push('nowhere');
   await fail(); await fail(); assert.equal(host.jobs.get(id).lastIssue, undefined);
   await host.change('edit', id, { patch: { title: 'Other' } }); await fail(); assert.equal(host.jobs.get(id).lastIssue, undefined); await told([]);
+});
+
+test('starts that a person cancelled are no failed starts', async t => {
+  const start = await disk(t), host = await start({ stuck: 'refused' }), id = await host.create({ report: {} }), job = () => host.jobs.get(id);
+  const cancel = async () => { const before = host.starts.length; host.setTime(job().nextAt); await host.due(); await host.until(() => host.starts.length > before); await host.change('cancel', id); await host.until(() => !job().activeRunId); };
+  for (let i = 0; i < 3; i++) { await cancel(); assert.equal(last(host, id).status, 'cancelled'); assert.equal(last(host, id).reason, START_CANCELLED); }
+  await new Promise(resolve => setTimeout(resolve, 30));
+  assert.equal(job().lastIssue, undefined); assert.equal(job().active, true); assert.equal(host.sent.length, 0);
+});
+
+test('a cancelled start neither ends a row of failed ones nor clears the issue', async t => {
+  const f = await failing(t, { report: {} }), { id } = f; await f.fail(); await f.fail(); await f.host.close();
+  const missing = ['nowhere'], next = await f.start({ time: f.host.now() + 1000, missing, stuck: 'refused' }), job = () => next.jobs.get(id);
+  const cancel = async () => { missing.length = 0; const before = next.starts.length; next.setTime(job().nextAt); await next.due(); await next.until(() => next.starts.length > before); await next.change('cancel', id); await next.until(() => !job().activeRunId); missing.push('nowhere'); };
+  await cancel(); assert.equal(job().lastIssue, undefined);
+  await f.fail(next); assert.equal(job().lastIssue, FAILING); await f.told(['owner'], next);
+  await cancel(); assert.equal(job().lastIssue, FAILING); await f.told(['owner'], next);
 });
 
 test('a lost notice about failed starts is sent again, but not after the next failed start', async t => {
