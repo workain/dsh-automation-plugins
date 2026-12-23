@@ -3,7 +3,7 @@ import { firedTimers } from './turn-state.js'
 /** The kind of this notice. The turn state takes it for context. */
 export const NOTICE_KIND = 'session-messenger-notice'
 /** Fixed words of this Host. Nothing of the timer may get in here. */
-const NOUN = { schedule: 'timer', goal: 'goal' }
+const NOUN = { schedule: 'timer', goal: 'goal', 'extended-schedule': 'scheduled job' }
 const WHO = {
   'older-build': noun => `A ${noun} in this turn is from before this Host recorded who sets ${noun}s.`,
   'record-lost': noun => `It is not known who set a ${noun} in this turn.`,
@@ -20,9 +20,9 @@ export function noticeOldTimers(ctx, { hostType, readTurnState, recordsSetters, 
     const decision = await next()
     if (decision.kind === 'reject' || hostType() !== 'tenancy') return decision
     const { unknown, person } = firedTimers(readTurnState(agent.session), messages)
-    const texts = [...new Set(unknown.flatMap(({ source, unknown: why }) => {
+    const texts = [...new Set(unknown.flatMap(({ kind, unknown: why }) => {
       const who = WHO[why === 'unrecorded' && recordsSetters() ? 'older-build' : why]
-      return who ? `${who(NOUN[source])} ${HELP(NOUN[source])}` : []
+      return who ? `${who(NOUN[kind])} ${HELP(NOUN[kind])}` : []
     }))]
     // With a person's message in the same turn the tools work.
     if (texts.length === 0 || person) return decision
