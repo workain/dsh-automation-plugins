@@ -2,7 +2,7 @@
 // session list learns about it. dsh's own packages do the work (real-host.mjs); what happens after a stop is in child-recovery.test.mjs.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { startRealHost, until } from './real-host.mjs'
+import { FOREVER, startRealHost, until } from './real-host.mjs'
 import { ADMIN, admin, byPerson, createUserMessage, load, MEMBER, member, messenger, ORG } from './workain-host.mjs'
 
 const { buildForkSeed } = await load('@deepseek-ai/dsh-session')
@@ -244,6 +244,8 @@ test('a session has only so many live children; archiving one makes room, and th
   assert.equal((await child(h, a, {}, byPerson(member))).status, 'completed')
 })
 
+/** The sessions that a refusal names. */
+const named = ({ refused }) => refused.match(/session-[0-9a-f-]{36}/g) ?? []
 for (const tenancy of [false, true]) test(`a schedule that creates a session each time can clean up after itself: ${tenancy ? 'member on an organization’s Host' : 'single owner'}`, async (t) => {
   const limits = { createsPerMinute: 100 }, ARCHIVE = 'archive_workspace_session'
   const h = tenancy ? await organization(t, { limits }) : await start(t, { config: { limits } }), a = await h.session('a')
@@ -253,20 +255,59 @@ for (const tenancy of [false, true]) test(`a schedule that creates a session eac
   let answer
   while ((answer = await timer(h, a, CREATE)).status === 'completed') made.push(answer.sessionId)
   assert.equal(made.length, 8); assert.equal(reason(answer), 'child-limit')
-  assert.match(answer.refused, /archive_workspace_session with the sessionId of one that this session created .* new operationId/)
+  assert.match(answer.refused, /archive_workspace_session with a new operationId/)
+  assert.deepEqual(named(answer), made)
   if (tenancy) {
     // It promises nothing that this turn may not do.
     for (const rules of [{ memberArchive: false }, { noPerson: { default: 'allow', rules: [{ id: 'x', source: 'schedule', operation: 'archive', answer: 'deny' }] } }]) {
       h.rules(rules)
       const { refused } = await timer(h, a, CREATE)
-      assert.match(refused, /child-limit: .* a person has to archive one/); assert.doesNotMatch(refused, /archive_workspace_session/)
+      assert.match(refused, /child-limit: .* a person has to archive one/); assert.doesNotMatch(refused, /archive_workspace_session|session-/)
       assert.notEqual((await timer(h, a, ARCHIVE, { sessionId: made[0] })).status, 'completed')
     }
     h.rules()
   }
-  assert.equal((await timer(h, a, ARCHIVE, { sessionId: made[0] })).status, 'completed')
-  assert.equal((await timer(h, a, CREATE)).status, 'completed')
-  assert.equal(reason(await timer(h, a, CREATE)), 'child-limit')
+  // As after a compaction: all that the agent knows is what the refusal says.
+  const [known] = named(await timer(h, a, CREATE))
+  assert.equal((await timer(h, a, ARCHIVE, { sessionId: known })).status, 'completed')
+  const next = await timer(h, a, CREATE)
+  assert.equal(next.status, 'completed')
+  assert.deepEqual(named(await timer(h, a, CREATE)), [...made.slice(1), next.sessionId])
+})
+
+test('the refusal names only sessions that this very turn may archive now', async (t) => {
+  const limits = { createsPerMinute: 100, createsPerRootTurn: 100, liveChildren: 3 }
+  const h = await organization(t, { limits }), a = await h.session('a'), b = await h.session('b'), made = []
+  for (let i = 0; i < 3; i++) made.push((await child(h, a, { title: 'A secret title' }, byPerson(member))).sessionId)
+  const other = (await child(h, b, {}, byPerson(member))).sessionId, [hidden, busy, idle] = made
+  const refusal = async (source = byPerson(member)) => { const answer = await child(h, a, {}, source); assert.equal(reason(answer), 'child-limit'); assert.doesNotMatch(answer.refused, /secret/); return answer }
+  assert.deepEqual(named(await refusal()), made, `not ${other}, which another session created`)
+
+  // One that the member may not see, and an admin may.
+  const access = h.ctx.remoteAccess, decide = access.decide.bind(access)
+  access.decide = request => request.principal.subjectId === MEMBER && request.resources.some(({ id }) => id === hidden) ? { kind: 'deny', reason: 'private' } : decide(request)
+  assert.deepEqual(named(await refusal()), [busy, idle])
+  assert.notEqual((await use(h, a, 'archive_workspace_session', { sessionId: hidden }, byPerson(member))).status, 'completed')
+  assert.deepEqual(named(await refusal(byPerson(admin))), made)
+
+  // One with work in the background, as dsh reports it.
+  const quiet = h.ctx.on('workspace/session-activity', async ({ sessionId }, next) => [...sessionId === busy ? [{ kind: 'job', items: [] }] : [], ...await next()])
+  assert.deepEqual(named(await refusal()), [idle])
+  quiet()
+
+  // One that works, then one with an unread message.
+  h.play(busy, FOREVER); h.agents.get(busy).followup(message(byPerson(member))); await until(() => h.agents.get(busy).status === 'running')
+  assert.deepEqual(named(await refusal()), [idle])
+  h.agents.get(idle).send(message(byPerson(member)), 'next-turn', false)
+  const { refused } = await refusal()
+  assert.match(refused, /None that this turn may archive can be archived now/); assert.deepEqual(named({ refused }), [])
+})
+
+test('with a higher limit the refusal names eight and says how many more there are', async (t) => {
+  const h = await start(t, { config: { limits: { createsPerMinute: 100, createsPerRootTurn: 100, liveChildren: 10 } } }), a = await h.session('a'), made = []
+  for (let i = 0; i < 10; i++) made.push((await child(h, a)).sessionId)
+  const answer = await child(h, a)
+  assert.deepEqual(named(answer), made.slice(0, 8)); assert.match(answer.refused, /\(2 more not listed\)/)
 })
 
 test('creates per minute and per request also hold for children', async (t) => {

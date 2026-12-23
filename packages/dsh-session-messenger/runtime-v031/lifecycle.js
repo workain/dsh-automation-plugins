@@ -8,6 +8,10 @@ const ID = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/
 const validId = value => typeof value === 'string' && ID.test(value)
 const hash = value => createHash('sha256').update(value).digest('hex')
 const fail = code => { throw new Error(`Session lifecycle: ${code}`) }
+/** Too many live children. What the agent can do about it is worked out before it is told. */
+class ChildLimit extends Error {}
+/** How many sessions a refusal names at most. */
+const NAMED = 8
 
 /**
  * Creation/archival never prompt; optional names use native user titles. Only a child gets other permissions than the Host's
@@ -26,14 +30,7 @@ export function createLifecycleService(ctx, { table, access, children, maxDepth 
   function place(sender, acting, child) {
     const counted = child || !acting.person, depth = counted ? children.depthOf(sender.session) + 1 : 0
     if (depth > Math.min(acting.policy.limits.depth, maxDepth)) fail('depth-limit: a session that an agent created cannot create sessions of its own here. Stop, do not retry; say so and wait for a person.')
-    const live = counted ? liveChildren(table, ctx.workspaceRegistry, sender.id) : [], limit = acting.policy.limits.liveChildren
-    if (counted && live.length >= limit) {
-      // Say only what this very turn may do.
-      const mayArchive = live.some(row => row.status !== 'reserved' && access.allows(sender, 'archive', { workspaceId: row.workspaceId, sessionId: row.sessionId }))
-      fail(`child-limit: this session created ${live.length} sessions that are not archived, and it may have ${limit}. One counts until it is archived, also when its work is done. ${mayArchive
-        ? 'To free a place, call archive_workspace_session with the sessionId of one that this session created and that is done, and a new operationId; it must be idle and have no unread message. Its history stays. Then create again with a new operationId. If none is done, say so and wait for a person.'
-        : 'This turn may not archive sessions: a person has to archive one. Do not retry; say so and wait for a person.'}`)
-    }
+    if (counted && liveChildren(table, ctx.workspaceRegistry, sender.id).length >= acting.policy.limits.liveChildren) throw new ChildLimit()
     return { child, depth, counted }
   }
   /** The creator's agent preset, which decides the tools. The Host's default is never used in its place without a word. */
@@ -117,6 +114,43 @@ export function createLifecycleService(ctx, { table, access, children, maxDepth 
       if (!inbox || !Array.isArray(inbox['next-turn']) || !Array.isArray(inbox['next-step'])) fail('target-inbox-unavailable')
       if (inbox['next-turn'].length || inbox['next-step'].length) fail('target-has-pending-input')
     } finally { observation[Symbol.dispose]() }
+  }
+
+  /** Whether archive_workspace_session would take this session from this very turn, by everything that can be read without waiting. */
+  function mayArchive(exec, workspace, sessionId) {
+    try { scope(exec, workspace, sessionId) } catch { return false }
+    return access.allows(exec.agent, 'archive', { workspaceId: workspace.id, sessionId })
+  }
+  /** Whether it could be archived right now: idle, nothing unread, and nothing that dsh itself calls activity. */
+  async function archivable(sessionId, signal) {
+    try {
+      idle(sessionId)
+      await archiveObservation(sessionId, signal)
+      return (await ctx.waterfall('workspace/session-activity', { sessionId }, () => Promise.resolve([]))).length === 0
+    } catch { signal.throwIfAborted(); return false }
+  }
+  /**
+   * The refusal for too many live children. It names sessions, so it names only those that this session created and that this
+   * very turn may archive now; about any other it says nothing.
+   */
+  async function childLimit(exec) {
+    const { sender, workspace } = scope(exec), { policy } = access.require(sender, 'create', { workspaceId: workspace.id }, false)
+    const limit = policy.limits.liveChildren, most = Math.min(limit, NAMED)
+    const own = liveChildren(table, ctx.workspaceRegistry, sender.id).filter(row => row.status !== 'reserved').map(row => row.sessionId)
+    const allowed = own.filter(id => mayArchive(exec, workspace, id))
+    let looked = 0, named = []
+    while (looked < allowed.length && named.length < most) {
+      const id = allowed[looked++]
+      if (await archivable(id, exec.signal)) named.push(id)
+    }
+    // The people and the sessions may have changed while the logs were read.
+    const still = allowed.filter(id => mayArchive(exec, workspace, id))
+    named = named.filter((id) => { try { idle(id) } catch { return false } return still.includes(id) && !ctx.workspaceRegistry.archivedSessionIds.includes(id) })
+    const rest = allowed.slice(looked).filter(id => still.includes(id)).length
+    const start = `child-limit: this session has as many live sessions of its own as it may have (${limit}). One counts until it is archived, also when its work is done.`
+    if (still.length === 0) fail(`${start} This turn may not archive any of them: a person has to archive one. Do not retry; say so and wait for a person.`)
+    if (named.length === 0) fail(`${start} None that this turn may archive can be archived now: they work, or have an unread message or work in the background. Do not retry now. Once one is idle, archive_workspace_session can archive it; or say so and wait for a person.`)
+    fail(`${start} To free a place, call archive_workspace_session with a new operationId and the sessionId of one whose work is done. This session created these, and they are idle: ${named.join(', ')}${rest ? ` (${rest} more not listed)` : ''}. The history stays. Then create again. If none is done, say so and wait for a person.`)
   }
 
   async function executeInner(kind, args, exec) {
@@ -241,7 +275,7 @@ export function createLifecycleService(ctx, { table, access, children, maxDepth 
     scope(exec)
     if (waiting >= 64) fail('operation-queue-full')
     waiting++
-    const operation = tail.then(() => executeInner(kind, args, exec))
+    const operation = tail.then(() => executeInner(kind, args, exec)).catch(error => error instanceof ChildLimit ? childLimit(exec) : Promise.reject(error))
     tail = operation.catch(() => {}).finally(() => { waiting-- })
     return operation
   }
