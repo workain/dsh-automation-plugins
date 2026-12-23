@@ -1,6 +1,6 @@
 import { actorsOf, listOnly, Refusal, vet } from './acting.js'
 import { noPersonPolicy } from './policy-file.js'
-import { causes, hadOneTask, MAX_STEPS, origins, turnAt } from './turn-state.js'
+import { causes, hadOneTask, MAX_SETTING_TURNS, MAX_STEPS, origins, turnAt } from './turn-state.js'
 
 const session = id => ({ kind: 'session', id })
 /**
@@ -46,12 +46,19 @@ export function createAccess(ctx, { hostType, policies, readTurnState, receivedB
   const lookups = new Map()
   // The sessions whose passed limit is in the log already.
   const passed = new Set()
+  // The agents whose active turn has more turns behind its timers than `prepare` reads.
+  const cut = new WeakSet()
   const causeKey = ({ sessionId, turn }) => `turn ${sessionId}#${turn}`
   const childKey = (id, at) => `child ${id}@${at}`
 
   async function look(key, sessionId, signal, read) {
-    if (lookups.get(key)?.final) return lookups.get(key).value
-    let found = { value: null, final: false }
+    let found = lookups.get(key)
+    if (found?.final) {
+      // Kept as the newest, so that the next lookup of the same check does not push it out.
+      lookups.delete(key); lookups.set(key, found)
+      return found.value
+    }
+    found = { value: null, final: false }
     try { found = await ctx.sessionQuery.inspectSession(sessionId, read, signal) } catch { signal?.throwIfAborted() }
     lookups.delete(key)
     if (lookups.size >= LOOKUPS) lookups.delete(lookups.keys().next().value)
@@ -71,7 +78,8 @@ export function createAccess(ctx, { hostType, policies, readTurnState, receivedB
       ctx.logger.warn(`workspace-session-messenger: session ${agent.id} passed a queue limit, ${LIMITS[state.untraced]}: messages of its subagents are not traced any more`)
     }
     if (!state?.active) return
-    const seen = new Set()
+    const seen = new Set(), asked = new Set()
+    let tooMany = false
     let level = [{ id: agent.id, log: state, node: state }]
     for (let step = 0; step < MAX_STEPS && level.length > 0; step++) {
       const next = []
@@ -80,8 +88,13 @@ export function createAccess(ctx, { hostType, policies, readTurnState, receivedB
         if (!seen.has(key)) { seen.add(key); next.push({ id, log, node }) }
       }
       for (const { id, log, node } of level) {
-        for (const cause of node.authors.flatMap(causes)) {
-          const found = await look(causeKey(cause), cause.sessionId, signal, (session) => {
+        for (const author of node.authors) for (const cause of causes(author)) {
+          const asking = causeKey(cause)
+          if (asked.has(asking)) continue
+          // Only who set a timer can lead to so many turns.
+          if (author.setBy !== undefined && asked.size >= MAX_SETTING_TURNS) { tooMany = true; continue }
+          asked.add(asking)
+          const found = await look(asking, cause.sessionId, signal, (session) => {
             // A subagent's turn does not say for whom it works.
             const at = session.header.origin === 'subagent' ? undefined : turnAt(session, cause.turn)
             return { value: at ? { ...at.state, recorded: recorded(session) } : null, final: at?.ended === true }
@@ -98,6 +111,8 @@ export function createAccess(ctx, { hostType, policies, readTurnState, receivedB
       }
       level = next
     }
+    if (tooMany) cut.add(agent)
+    else cut.delete(agent)
   }
 
   /** Who the active turn of this agent acts for, right now. Read again for every check; nothing is kept. */
@@ -108,9 +123,12 @@ export function createAccess(ctx, { hostType, policies, readTurnState, receivedB
     // Through ctx.get each time: a kept reference would go on answering after the plugin was reloaded.
     const identity = ctx.get('workainIdentity')
     const state = readTurnState(agent.session)
+    // What was left out counts as not found.
+    const partial = cut.has(agent), missing = partial ? null : undefined
     const turn = actorsOf(state && { ...state, recorded: recorded(agent.session) }, { sessionId: agent.id, host, policy, identity, now: now(), recordsSetters: recordsSetters(),
-      rowsOf: receivedBy, originOf, causeOf: cause => lookups.get(causeKey(cause))?.value,
-      oneTask: (child, at) => lookups.has(childKey(child, at)) ? lookups.get(childKey(child, at)).value ?? null : undefined })
+      rowsOf: receivedBy, originOf, cut: partial,
+      causeOf: cause => lookups.has(causeKey(cause)) ? lookups.get(causeKey(cause)).value : missing,
+      oneTask: (child, at) => lookups.has(childKey(child, at)) ? lookups.get(childKey(child, at)).value ?? null : missing })
     const vetted = actor => about(actor, () => vet(actor, { policy, identity, now: now() }))
     const behind = turn.behind.map(vetted)
     const people = turn.actors.map(vetted)
