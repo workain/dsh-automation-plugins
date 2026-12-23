@@ -126,11 +126,31 @@ function jobOf({ content }) {
 const seen = (state, id) => [state.taken, state.removed, state.queue['next-turn'], state.queue['next-step']].flat().find(entry => entry.id === id)
 /** Forget a message once a turn has read it. */
 const forget = (state, id) => state.taken.some(entry => entry.id === id) ? { ...state, taken: state.taken.filter(entry => entry.id !== id) } : state
+/** The first `places` of a queue, and the rest. An entry with a `count` stands for that many messages. */
+function divide(queue, places) {
+  let index = 0
+  while (index < queue.length && places >= (queue[index].count ?? 1)) places -= queue[index++].count ?? 1
+  const rest = queue.slice(index)
+  if (places <= 0 || rest.length === 0) return [queue.slice(0, index), rest]
+  const [{ count, ...entry }, ...more] = rest
+  return [[...queue.slice(0, index), { ...entry, count: places }], [{ ...entry, count: count - places }, ...more]]
+}
+/** Keep only the notices of jobs that this session still knows; the others are counted. So the length has a bound. */
+function counted(state, queue) {
+  const jobs = new Set(state.work.filter(item => item.by === 'job').map(({ id }) => id)), short = []
+  for (const entry of queue) {
+    if (jobs.has(entry.job)) short.push({ id: null, job: entry.job })
+    else if (short.at(-1)?.count) short.push({ id: null, count: short.pop().count + (entry.count ?? 1) })
+    else short.push({ id: null, count: entry.count ?? 1 })
+  }
+  return short
+}
 /**
  * Beyond a limit something is forgotten, and a rewritten message could then look like a new one. So from there on no
- * message of a subagent is traced in this session any more.
+ * message of a subagent is traced in this session any more. The notices of jobs are still followed.
  */
-const untraced = state => ({ ...state, queue: { 'next-turn': [], 'next-step': [] }, taken: [], removed: [], untraced: true })
+const untraced = state => ({ ...state, untraced: true, taken: [], removed: [],
+  queue: { 'next-turn': counted(state, state.queue['next-turn']), 'next-step': counted(state, state.queue['next-step']) } })
 /** Remember messages that left the queue without being read. dsh's "steer" removes one and then adds it again. */
 function remove(state, entries) {
   const removed = [...state.removed, ...entries.filter(entry => entry.time !== undefined)]
@@ -179,14 +199,14 @@ function noteQueued(state, { data, time }) {
   const queue = state.queue[data?.target]
   if (!queue) return state
   const { target, start = 0, removedCount = 0, inserted = [], outcome } = data
-  const out = queue.slice(start, start + removedCount)
+  const [before, after] = divide(queue, start), [out, rest] = divide(after, removedCount)
   const entries = inserted.map((message) => {
     const id = name(message?.id) ? message.id : null, kind = message?.source?.kind
     if (kind === 'tool-jobs') return { id, job: jobOf(message) ?? null }
     if (kind !== 'agent-message' && kind !== 'subagent-settled') return { id }
-    const before = seen(state, id)
+    const known = seen(state, id)
     // A message that arrives takes no other one's place and was not there before.
-    return { id, time: before?.time ?? (turnNumber(time) ? time : 0), ...(before || out.length > 0 ? { again: true } : {}) }
+    return { id, time: known?.time ?? (turnNumber(time) ? time : 0), ...(known || out.length > 0 ? { again: true } : {}) }
   })
   if (target === 'next-turn') {
     const fired = inserted.filter(message => message?.source?.kind === 'schedule' && name(message.id)).map(({ id }) => id)
@@ -197,9 +217,8 @@ function noteQueued(state, { data, time }) {
   for (const { job } of out) if (job) state = mark(state, 'job', job, { waiting: false })
   // The notice of a job comes after the record of its end.
   for (const { job } of entries) if (job) state = mark(state, 'job', job, { waiting: true })
-  if (state.untraced) return state
-  const next = queue.toSpliced(start, removedCount, ...entries), back = new Set(entries.map(({ id }) => id))
-  if (next.length > MAX_QUEUE) return untraced(state)
+  const next = [...before, ...entries, ...rest], back = new Set(entries.map(({ id }) => id))
+  if (state.untraced || next.length > MAX_QUEUE) return untraced({ ...state, queue: { ...state.queue, [target]: next } })
   const gone = out.filter(entry => !back.has(entry.id))
   state = { ...state, queue: { ...state.queue, [target]: next }, removed: state.removed.filter(entry => !back.has(entry.id)) }
   // What a turn takes has no `outcome`. The turn reads it right after that.
@@ -351,7 +370,7 @@ export function turnStateSchema(z) {
     started: z.array(origin).max(MAX_AUTHORS),
     owner: z.object({ writer: z.union(writer).nullable(), local: z.boolean(), webhook: text.nullable(), via: person.nullable() }).strict(),
   }
-  const entry = z.object({ id: text.nullable(), time: seq.optional(), again: z.literal(true).optional(), job: text.nullable().optional() }).strict()
+  const entry = z.object({ id: text.nullable(), time: seq.optional(), again: z.literal(true).optional(), job: text.nullable().optional(), count: seq.optional() }).strict()
   return z.object({
     ...facts, active: z.boolean(),
     session: z.object({ id: text.nullable(), inherited: z.number().int().nonnegative() }).strict(),

@@ -979,3 +979,14 @@ test('a row with people but without `behind` is older: list only until a person 
   await relayed(h, agent, h.b); assert.deepEqual(rowsOf(h).find(row => row.sender === agent.id).sources, ['schedule'])
   await age(); await old(h.b, 'a message from a schedule'); await old(agent, 'a created session')
 })
+
+for (const [what, source, shown] of [['a timer that was set in a turn she caused', { kind: 'schedule' }, 'schedule'],
+  ['a late answer to a question that the agent asked in such a turn', { kind: 'user-question-reply', callId: 'c', outcome: 'answered' }, 'other']]) {
+  test(`known gap (harness-control#2878): stopping Alice does not stop ${what}, where Bob has written`, async (t) => {
+    const h = await behindAlice(t), stop = { ...BOTH, stoppedPeople: [OTHER] }
+    h.turn(h.c, byPerson(admin)); h.turn(h.c, queuedFrom(h, h.a))
+    h.policy(stop); assert.deepEqual(await acts(h, h.c), ['person-stopped'], 'the turn itself')
+    // dsh does not say who is behind it, so it acts for the owner of the session, as a member at most.
+    h.turn(h.c, source); assert.deepEqual(await acts(h, h.c), [REFUSED, `person ${ADMIN}`, shown])
+  })
+}

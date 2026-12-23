@@ -121,6 +121,39 @@ test('what is remembered of the queue is bounded, and beyond that no subagent me
   assert.equal(back.queue['next-step'][0].again, true)
 })
 
+test('beyond the limits of the queue jobs are still followed, wherever their notices wait', () => {
+  const schema = turnStateSchema(z), apply = (state, type, data) => p.apply(state, { type, data, time: 5, seq: 1 })
+  const splice = (state, start, removedCount, inserted, outcome) => apply(state, 'agent/inbox/spliced', { target: 'next-step', start, removedCount, inserted, ...(outcome ? { outcome } : {}) })
+  const notice = id => ({ id: `n-${id}`, source: { kind: 'tool-jobs' }, content: [{ type: 'text', text: `background job ${id} (bash: x) finished` }] })
+  const job = (state, id) => apply(apply(state, 'tool/call', { callId: `c-${id}`, name: 'bash' }), 'job/registered', { jobId: id, owner: 'a', toolCall: { rootCallId: `c-${id}` } })
+  const settle = (state, id) => apply(state, 'job/settled', { jobId: id, owner: 'a' }), answer = (state, id) => apply(state, 'tool/result', { message: { toolCallId: `c-${id}`, isError: false } })
+  const report = index => ({ id: `r${index}`, source: { kind: 'subagent-settled', senderSessionId: 'child' } }), many = n => Array.from({ length: n }, (_, index) => report(index))
+  const limits = {
+    'too many removed': [0, state => splice(splice(state, 0, 0, many(257)), 0, 257, [], 'canceled')],
+    'too many waiting': [1001, state => splice(state, 0, 0, many(1001))],
+  }
+  for (const [what, [waiting, over]] of Object.entries(limits)) for (const count of [200, 255, 256, 300]) {
+    // One notice waits since before the limit, behind everything else.
+    let state = settle(job(job(start(p.init({ id: 'a' })), 'long'), 'early'), 'early')
+    state = over(splice(state, 0, 0, [notice('early')])); assert.equal(state.untraced, true, what)
+    for (let i = 0; i < count; i++) {
+      state = answer(settle(job(state, `j${i}`), `j${i}`), `j${i}`)
+      // In the middle of the others. `job_output` takes it back out.
+      const at = Math.min(waiting, 500)
+      state = splice(splice(state, at, 0, [notice(`j${i}`)]), at, 1, [], 'canceled')
+    }
+    const unknown = splice(state, 0, 0, Array.from({ length: 700 }, (_, index) => notice(`unknown${index}`)))
+    for (const { queue } of [state, unknown]) assert.ok(queue['next-step'].length <= 3, 'the others are only counted, and so are the notices of jobs that nobody knows')
+    schema.parse(state)
+    assert.deepEqual(state.work.filter(item => item.waiting).map(({ id }) => id), ['early'], `${what}, ${count}`)
+    // Both ends are told in a later turn, and it is known which turn started the jobs.
+    state = splice(settle(apply(state, 'turn/end'), 'long'), 0, 0, [notice('long')]); state = start(state, 2)
+    state = splice(splice(state, 1 + waiting, 1, []), 0, 1, [])
+    for (const id of ['long', 'early']) state = apply(state, 'user/message', notice(id))
+    assert.deepEqual([state.started, state.work], [[{ by: 'job', turn: 1, child: null, at: null }], []], `${what}, ${count}`)
+  }
+})
+
 test('copied history starts no work of this session', () => {
   const events = [[3, 'job/registered', { jobId: 'bash-1', owner: 'a', toolCall: { rootCallId: 'c' } }], [4, 'subagent/catalog', { childId: 'child', mode: 'continuable' }]]
   for (const [inherited, expected] of [[5, 0], [3, 2]]) {
