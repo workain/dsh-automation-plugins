@@ -2,7 +2,7 @@ import { createRequire } from 'node:module';
 import { readFileSync, realpathSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { buildClock, NATIVE_HASH, isNativeVersion, sha256 } from './build-clock.mjs';
+import { buildClock, NATIVE_FACE_HASHES, NATIVE_HASHES, isNativeVersion, sha256 } from './build-clock.mjs';
 
 // Entry fingerprints from the actual rc.5 installation, not a local dependency tree.
 // A value is one exact artifact hash, or the closed list of exact artifacts accepted for that entry:
@@ -28,7 +28,7 @@ const DEPENDENCIES = {
   zod: '32e7efd49a94a765f6d10a1a0a3c02c50c246def17c80c6f0225f85525d98505',
   '@deepseek-ai/dsh-llm/brand': '6b70219e0478d3307d865309523e7e7be3f169b06c04f4eef0d49b54aaef72a2',
   '@deepseek-ai/dsh-storage-domain': 'c425203d549c358d0a72d6476cec32235e51ae8e98ef32cac8576bd4c9b217c2',
-  '@deepseek-ai/dsh-schedule': NATIVE_HASH,
+  '@deepseek-ai/dsh-schedule': NATIVE_HASHES,
 };
 
 // Deliberately bounded export-map handling for the fingerprinted installation.
@@ -79,7 +79,8 @@ export function clockModuleSource(installAnchor, { test = false } = {}) {
   const manifest = JSON.parse(readFileSync(require.resolve('@deepseek-ai/dsh-schedule/package.json'), 'utf8'));
   if (!isNativeVersion(manifest.version)) throw new Error('Unsupported native schedule version');
   // Resolve from the original importer, including any package-local dependencies.
-  const nativeRequire = createRequire(esmEntry(require, '@deepseek-ai/dsh-schedule'));
+  const nativeFile = esmEntry(require, '@deepseek-ai/dsh-schedule');
+  const nativeRequire = createRequire(nativeFile);
   const imports = new Map();
   for (const [specifier, expected] of Object.entries(DEPENDENCIES)) {
     const file = esmEntry(nativeRequire, specifier);
@@ -87,7 +88,8 @@ export function clockModuleSource(installAnchor, { test = false } = {}) {
     if (!accepted.includes(sha256(readFileSync(file)))) throw new Error('Unsupported installed dependency artifact: ' + specifier);
     imports.set(specifier, pathToFileURL(file).href);
   }
-  return buildClock(undefined, { test }).replace(/from "([^"]+)"/g, (full, specifier) => {
+  // The installed file itself is transformed, so each core build keeps its own timer code. buildClock checks its hash.
+  return buildClock(readFileSync(nativeFile, 'utf8'), { test }).replace(/from "([^"]+)"/g, (full, specifier) => {
     if (specifier.startsWith('node:')) return full;
     const resolved = imports.get(specifier);
     if (!resolved) throw new Error('Unpinned import: ' + specifier);
@@ -100,17 +102,29 @@ export function loadClockModule(installAnchor, options) {
   return import('data:text/javascript;base64,' + Buffer.from(source).toString('base64'));
 }
 
+async function nativeFace(installAnchor) {
+  const faceFile = createRequire(realpathSync(installAnchor)).resolve('@deepseek-ai/dsh-schedule/typert');
+  if (!NATIVE_FACE_HASHES.includes(sha256(readFileSync(faceFile)))) throw new Error('Unsupported native schedule Remote face');
+  return (await import(pathToFileURL(faceFile).href)).TYPERT;
+}
+
 export const name = 'extended-schedule-clock-loader';
 export const inject = ['profileContext', 'typert'];
 export async function apply(ctx, config = {}) {
-  const native = await loadClockModule(ctx.profileContext.installAnchor);
+  let native, TYPERT;
+  try {
+    native = await loadClockModule(ctx.profileContext.installAnchor);
+    TYPERT = await nativeFace(ctx.profileContext.installAnchor);
+  } catch (error) {
+    // This package has already disabled dsh's own scheduler, so nothing else runs the timers.
+    ctx.logger.error('NO SCHEDULED TASK RUNS ON THIS HOST: this version of @local/dsh-extended-schedules does not fit the '
+      + 'installed dsh build. Stored tasks are kept. Install the plugin version that belongs to this build and restart the Host. '
+      + 'Cause: ' + String(error?.message ?? error));
+    throw error;
+  }
   // Disabling the original provider withdraws its strict face. Gateway forbids
   // SRC fallback for previously registered endpoints: retain the exact native
   // descriptor under the replacement's lifetime, not a permissive new schema.
-  const require=createRequire(realpathSync(ctx.profileContext.installAnchor));
-  const faceFile=require.resolve('@deepseek-ai/dsh-schedule/typert');
-  if(sha256(readFileSync(faceFile))!=='2ae54ae911cf1e454873f15c95c7e4162f21588703acdc6c7275847e5667f831')throw new Error('Unsupported native schedule Remote face');
-  const {TYPERT}=await import(pathToFileURL(faceFile).href);
   ctx.effect(()=>ctx.typert.register(TYPERT),'extended-clock: exact native strict Remote face');
   // Native Config validation/defaults and effective user values pass through here.
   await ctx.plugin(native.default, config);
