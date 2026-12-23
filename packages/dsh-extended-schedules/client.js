@@ -47,6 +47,9 @@ window.__ModuleLoader__.load({
       retained: 'Receipt is retained while this plugin is mounted, including when this settings page is closed. Keep it open across reconnects; a full app reload loses this in-memory receipt.',
       extended: 'Extended', associated: 'Associated extended tasks', manage: 'Manage owner’s tasks', dismiss: 'Close', paused: 'Paused',
       waiting: 'Due, but its session is busy with another task. It starts as soon as that run is over.',
+      refused: 'Not done: the Host refused this, and nothing was changed.',
+      sessionGone: 'Not done: a session that this task uses is archived or gone. That can be its own session, the one it runs in, its report session or one it reads. Bring it back or change the task.',
+      startsFailed: 'The last 3 starts of this task failed. Its history says why.',
       sessionBusy: 'Not started: the session is busy with another task. Try again when that run is over.',
       denied: 'Not done: you may not do this here. Starting, changing or resuming a task needs the right to write in every session it uses.',
       restricted: 'You may not start, change or resume this task, because it uses a session that you may not use.',
@@ -98,6 +101,9 @@ window.__ModuleLoader__.load({
       retained: 'Запрос хранится в памяти, пока плагин подключён, в том числе после закрытия настроек. Сохраняйте страницу при переподключении; полная перезагрузка приложения теряет запрос.',
       extended: 'Расширенные', associated: 'Связанные расширенные задачи', manage: 'Управлять задачами владельца', dismiss: 'Закрыть', paused: 'Приостановлена',
       waiting: 'Срок наступил, но сессия занята другой задачей. Эта запустится, как только тот запуск закончится.',
+      refused: 'Не выполнено: Host отказал, ничего не изменено.',
+      sessionGone: 'Не выполнено: сессия, которую использует это задание, в архиве или удалена. Это может быть его собственная сессия, сессия, где оно выполняется, сессия отчёта или та, которую оно читает. Верните её или измените задание.',
+      startsFailed: 'Последние 3 запуска этого задания не удалось начать. Причина указана в его истории.',
       sessionBusy: 'Не запущено: сессия занята другой задачей. Попробуйте снова, когда тот запуск закончится.',
       denied: 'Не выполнено: здесь у вас нет на это прав. Чтобы запустить, изменить или включить задание, нужно право писать во все сессии, которые оно использует.',
       restricted: 'Вы не можете запустить, изменить или включить это задание: оно использует сессию, которая вам недоступна.',
@@ -185,6 +191,10 @@ window.__ModuleLoader__.load({
       if (!valid) throw new Error('invalidResult');
       return result;
     }
+    /** Refusals that the page words itself; any other is shown as the Host sent it. */
+    const REFUSALS = Object.assign(Object.create(null), { 'access-denied': 'denied', 'job-not-found': 'denied', 'session-busy-with-another-task': 'sessionBusy',
+      'owner-archived': 'sessionGone', 'session-archived': 'sessionGone', 'session-unavailable': 'sessionGone', 'session-not-in-authorized-workspace-or-tree': 'sessionGone' });
+    const worded = receipt => receipt.error === 'conflict' || Object.values(REFUSALS).includes(receipt.error);
     function createBridge(ctx) {
       let state = { ready: false, connectionError: '', receipt: null, version: 0 };
       let alive = true, mountFlight = null, disposeRemote = null;
@@ -199,6 +209,7 @@ window.__ModuleLoader__.load({
           const error = new Error(message(envelope && envelope.error) || 'unavailable');
           error.code = envelope && envelope.error && envelope.error.code;
           error.hostMessage = envelope && envelope.error && envelope.error.message;
+          error.refused = Boolean(envelope && envelope.error && envelope.error.details && envelope.error.details.refused === true);
           throw error;
         }
         if (typeof envelope.value !== 'string') throw new Error('invalidResult');
@@ -247,10 +258,10 @@ window.__ModuleLoader__.load({
               || error.hostMessage === 'Extended schedules: revision-conflict-refresh-required'
               || error.message === 'Extended schedules: revision-conflict-refresh-required';
             // The Host refuses before it writes. On a repeated request the first one may still have applied.
-            const denied = first === true && ['Extended schedules: access-denied', 'Extended schedules: job-not-found'].includes(error.hostMessage);
-            const sessionBusy = first === true && error.hostMessage === 'Extended schedules: session-busy-with-another-task';
-            publish({ receipt: { ...retained, busy: false, locked: !conflict && !denied && !sessionBusy, result: null,
-              error: conflict ? 'conflict' : denied ? 'denied' : sessionBusy ? 'sessionBusy' : message(error) }, version: state.version + 1 });
+            const refused = first === true && error.refused === true;
+            const known = refused && REFUSALS[String(error.hostMessage).replace('Extended schedules: ', '')];
+            publish({ receipt: { ...retained, busy: false, locked: !conflict && !refused, refused, result: null,
+              error: conflict ? 'conflict' : known || message(error) }, version: state.version + 1 });
           }
         },
         abandon() { if (state.receipt && !state.receipt.busy) publish({ receipt: null, version: state.version + 1 }); },
@@ -350,6 +361,7 @@ window.__ModuleLoader__.load({
     /** The interruption in the reader's language; any other issue as the Host worded it. */
     function issue(item, t) {
       const cut = item.interruption, key = cut && 'cut_' + cut.kind;
+      if (item.lastIssue === en.startsFailed) return t('startsFailed');
       if (!cut || !Object.hasOwn(en, key)) return item.lastIssue || null;
       return t(key) + ' ' + cut.runId + ', ' + t('startedAt') + ': ' + new Date(cut.startedAt).toLocaleString();
     }
@@ -477,12 +489,14 @@ window.__ModuleLoader__.load({
       React.useEffect(() => {
         if (b.ready) refresh();
         const receipt = b.receipt;
-        if (receipt && !receipt.locked && (receipt.error === 'conflict' || receipt.request.operation === 'create' || receipt.request.operation === 'edit')) {
+        if (receipt && !receipt.locked && (receipt.error === 'conflict' || !receipt.error && ['create', 'edit'].includes(receipt.request.operation))) {
           setForm(null); setEditing(null);
         }
       }, [b.ready, owner, offset, b.version]);
       const changeOwner = value => {
         if (busy) return;
+        // The same owner again changes no state, so nothing would load the list that is emptied here.
+        if (value === owner) { setOwnerDraft(value); refresh(); return; }
         generation.current++;
         setOwner(value); setOwnerDraft(value); setOffset(0); setPage(null); setDetail(null); setHistory(null); setForm(null); setEditing(null); setConfirmation(null); setError('');
       };
@@ -559,8 +573,8 @@ window.__ModuleLoader__.load({
         E('p', { className: 'es-muted' }, t('catalogNote')),
         E('div', { className: 'es-row' }, button('refresh', refresh, loading || !b.ready || Boolean(b.receipt && b.receipt.busy)), button('newJob', () => { setEditing(null); setForm(fresh()); setCatalog({ providers: [], models: [] }); }, busy || !owner || !b.ready)),
         receipt ? E('section', { className: 'es-card', 'aria-live': 'polite' },
-          E('p', null, t(receipt.busy ? 'pending' : receipt.locked ? 'unknown' : ['conflict', 'denied', 'sessionBusy'].includes(receipt.error) ? receipt.error : 'completed')),
-          receipt.error && !['conflict', 'denied', 'sessionBusy'].includes(receipt.error) ? E('p', { role: 'alert' }, localError(receipt.error)) : null,
+          E('p', null, t(receipt.busy ? 'pending' : receipt.locked ? 'unknown' : worded(receipt) ? receipt.error : receipt.refused ? 'refused' : 'completed')),
+          receipt.error && !worded(receipt) ? E('p', { role: 'alert' }, localError(receipt.error)) : null,
           E('p', null, t('operation'), ': ', receipt.request.operation, ' · ', t('operationId'), ': ', receipt.request.args.operationId),
           receipt.result ? E('div', null, E('strong', null, t('result')), E('pre', null, pretty(receipt.result))) : null,
           E('details', null, E('summary', null, t('request')), E('pre', null, receipt.text)),

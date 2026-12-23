@@ -18,11 +18,12 @@ const MINUTE = 60_000;
  * @param options.time what the clock says now.
  * @param options.cancel what stopping a run answers, or a list with one answer per attempt; by default it cannot be stopped.
  * @param options.missing sessions that are gone. @param options.stuck starting a run ends only with the stop, like a subagent's.
+ * @param options.sessionLogs the log of each session. @param options.leftovers what removes the prompts of cut runs from the queues.
  * @param options.onNotice called when a notice is written. @param options.engine another engine.js, for a comparison.
  */
-export async function diskHost(root, { time = START, cancel = 'cannot-cancel-safely', missing = [], stuck = false, onNotice, engine: file = '../engine.js' } = {}) {
+export async function diskHost(root, { time = START, cancel = 'cannot-cancel-safely', missing = [], stuck = false, sessionLogs = {}, leftovers, onNotice, engine: file = '../engine.js' } = {}) {
   const { createEngine } = await import(file);
-  const ctx = new Context(), sent = [], logs = [], starts = [], opened = [], givingUp = [];
+  const ctx = new Context(), sent = [], logs = [], starts = [], opened = [], givingUp = [], read = [];
   new Storage(ctx);
   const backend = new JsonStorageBackend(root);
   ctx.storage.backend.register('json', backend);
@@ -32,13 +33,13 @@ export async function diskHost(root, { time = START, cancel = 'cannot-cancel-saf
   const agents = new Map(workspace.sessionIds.map(id => [id, { id, session: { id, turn: 1 },
     followup: message => sent.push({ to: id, wake: true, message }), inject: message => sent.push({ to: id, wake: false, message }) }]));
   const log = message => logs.push(message);
-  const engineCtx = { logger: { warn: log, error: log }, storageDomain: facility, workspaceRegistry: { archivedSessionIds: [] },
-    sessions: { flush: async () => true }, sessionController: { async resolveAgent(id) { opened.push(id); return { agent: agents.get(id) }; } },
+  const engineCtx = { logger: { warn: log, error: log }, storageDomain: facility, workspaceRegistry: { archivedSessionIds: [] }, remoteAccess: { allows: () => true },
+    sessions: { flush: async () => true }, sessionQuery: { readSession: async id => { read.push(id); if (!sessionLogs[id]) throw new Error('no log'); return { events: sessionLogs[id] }; } }, sessionController: { async resolveAgent(id) { opened.push(id); return { agent: agents.get(id) }; } },
     agents: { get: id => agents.get(id), currentInitiator: () => undefined, turnBoundaryOf: session => ({ openTurnStartSeq: 1, lastTurn: session.turn }) } };
   const setters = await openSetters(engineCtx, { z, principalOf });
   let onChanged;
   let serial = Math.floor(Math.random() * 1e9);
-  const engine = createEngine(engineCtx, { jobs, runs, operations, schema, setters, now: () => time,
+  const engine = createEngine(engineCtx, { jobs, runs, operations, schema, setters, ...(leftovers ? { leftovers } : {}), now: () => time,
     createUserMessage: input => { onNotice?.(); return { ...input, id: `message-${++serial}` }; },
     authority: { actor: async input => ({ ...input, ownerSessionId: 'owner', workspaceId: 'workspace', workspaceCreatedAt: 'one' }), workspace: () => { if (workspace.gone) throw new Error('workspace-registration-changed'); return workspace; }, visible() {},
       scope: async (_job, id) => { if (missing.includes(id)) throw new Error(`session ${id} is archived`); return {}; } },
@@ -59,8 +60,8 @@ export async function diskHost(root, { time = START, cancel = 'cannot-cancel-saf
         await new Promise(resolve => signal.addEventListener('abort', resolve)); await stuck; resolve();
         throw Object.assign(new Error('aborted'), { executionUnknown: true });
       }
-      const { promise, resolve } = Promise.withResolvers();
-      starts.push({ id: run.id, end: (reason = 'completed') => resolve({ reason, output: '' }) });
+      const { promise, resolve, reject } = Promise.withResolvers();
+      starts.push({ id: run.id, end: (reason = 'completed') => resolve({ reason, output: '' }), fail: reject });
       return { sessionId: job.executor.sessionId ?? job.reusedSessionId ?? 'own', completion: promise, cancel: async () => {
         const disposition = Array.isArray(cancel) ? cancel.shift() : cancel;
         if (disposition === 'cancelled-owned') resolve({ reason: 'cancelled', output: '' });
@@ -74,7 +75,7 @@ export async function diskHost(root, { time = START, cancel = 'cannot-cancel-saf
   const change = (operation, id, more) => invoke(operation, { id, expectedRevision: jobs.get(id).revision, ...more });
   const due = () => engine.source.runDue({ now: time, signal: new AbortController().signal });
   let open = true;
-  return { jobs, runs, operations, workspace, sent, logs, starts, opened, engine, setters, agents, until, invoke, change, due,
+  return { jobs, runs, operations, workspace, sent, logs, starts, opened, read, engine, setters, agents, until, invoke, change, due,
     create: async more => (await invoke('create', { spec: normalizeSpec({ title: 'Watch', instruction: 'Look', rrule: 'EVERY MINUTE', active: true,
       executor: { kind: 'existing', sessionId: 'owner' }, report: { sessionId: 'manager' }, ...more }) })).id,
     onChanged: callback => { onChanged = callback; },

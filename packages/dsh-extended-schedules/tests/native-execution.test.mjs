@@ -537,6 +537,23 @@ test('a waiting prompt that cannot be removed: nothing of the plugin wakes that 
   assert.equal(f.provider.requests.length, 0); assert.equal(waiting(owner).filter(m => m.source.runId === runId).length, 1);
 });
 
+test('a notice that waits in a busy session when the Host stops is sent again by the next Host, and only then', { timeout: 30000 }, async t => {
+  const { files, id, runId } = await killedWhileWaiting(t), f = await fixture(t, { after: files, lateHelpers: true }), free = Promise.withResolvers();
+  f.provider.plans.push(async function* () { await free.promise; yield* text('never read'); });
+  const owner = (await f.coldResume('owner')).agent; owner.followup(said('Long work'));
+  await until(() => f.provider.requests.length === 1, 'the session is busy');
+  await f.install(); await until(async () => (await runOf(f, id, runId)).reportState === 'delivered', 'notice');
+  const first = (await runOf(f, id, runId)).reportMessageId; assert.ok(waiting(owner).some(m => m.id === first), 'it waits');
+  await f.unload(); const stopped = f.ctx.fiber.dispose(); free.resolve(); await stopped;
+  assert.equal(entered(owner).filter(isNotice).length, 0, 'the stop lost it');
+  const next = await fixture(t, { after: f.dir, lateHelpers: true }); next.provider.ordinary(); await next.install();
+  await until(async () => (await runOf(next, id, runId)).reportMessageId !== first && (await runOf(next, id, runId)).reportState === 'delivered', 'sent again');
+  const again = next.ctx.agents.get('owner'); await again.whenIdle(); assert.equal(entered(again).filter(isNotice).length, 1);
+  const second = (await runOf(next, id, runId)).reportMessageId; await next.unload(); await next.ctx.sessions.flush(again.session);
+  const last = await fixture(t, { after: next.dir, lateHelpers: true }); await last.install(); await new Promise(resolve => setTimeout(resolve, 200));
+  assert.equal((await runOf(last, id, runId)).reportMessageId, second); assert.equal(last.provider.requests.length, 0, 'it was read');
+});
+
 test('only prompts of stored runs that are over leave a queue', { timeout: 20000 }, async t => {
   const f = await fixture(t, { lateHelpers: true }), scheduled = (runId, scheduleId = 'job') => said(`Scheduled instruction (schedule=${scheduleId}, run=${runId}). ...`, { kind: 'extended-schedule', scheduleId, runId, targetSessionId: 'owner' });
   const child = (runId, more = '') => said(`${more}Scheduled instruction (schedule=job, run=${runId}). ...`);
