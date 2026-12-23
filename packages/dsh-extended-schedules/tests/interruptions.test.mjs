@@ -1,7 +1,7 @@
 /** A job whose run was cut off by a stop of the Host or the plugin (dsh-automation-plugins#24). */
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { cp, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -85,6 +85,35 @@ test('a one-time job started by hand before its time does not lose it, unless th
     assert.equal(job.active, active); assert.match(job.lastIssue, active ? /goes on/ : /the task is off/);
   }
 });
+
+// `cancelled-owned`: a session of its own, or a prompt that still waited. `cannot-cancel-safely`: a turn of an existing session. A kill cancels nothing.
+for (const stop of ['cannot-cancel-safely', 'cancelled-owned', 'kill']) for (const byHand of [true, false]) for (const passes of ['during the run', 'while the Host is off', 'not']) {
+  test(`a cut run counts for a due time that passed ${passes} (${stop}, ${byHand ? 'by hand' : 'on time'})`, async t => {
+    for (const rrule of ['ONCE', 'EVERY MINUTE']) {
+      const d = await disk(t), first = await d.start({ cancel: stop }), id = await first.create({ rrule });
+      if (byHand) { await first.change('run', id); await first.until(() => first.starts.length === 1); } else await first.begin(id);
+      // `null` once the only due time is taken.
+      const dueAt = first.jobs.get(id).nextAt, runId = first.jobs.get(id).activeRunId;
+      await first.until(() => first.runs.get(runId).status === 'running');
+      if (passes === 'during the run') { first.setTime((dueAt ?? first.now()) + 1000); await first.due(); }
+      let root = d.root;
+      if (stop === 'kill') { root = await mkdtemp(join(tmpdir(), 'extended-cut-')); await cp(d.root, root, { recursive: true }); t.after(() => rm(root, { recursive: true, force: true })); }
+      const time = passes === 'while the Host is off' ? (dueAt ?? first.now()) + 1000 : first.now() + 1000;
+      await first.close();
+      const next = await diskHost(root, { time, cancel: stop });
+      const goesOn = rrule !== 'ONCE' || byHand && passes === 'not', job = next.jobs.get(id);
+      assert.equal(next.runs.get(runId).reason, stop === 'cancelled-owned' ? CUT.cancelled : CUT.unknown); assert.equal(job.activeRunId, undefined);
+      assert.equal(job.active, goesOn); assert.match(job.lastIssue, goesOn ? /goes on/ : /the task is off/);
+      await next.engine.announce(); assert.equal(next.sent.length, 1);
+      await next.due(); await new Promise(resolve => setTimeout(resolve, 10)); assert.equal(next.starts.length, 0, `${rrule}: nothing starts at once`);
+      if (goesOn) {
+        assert.ok(job.nextAt > next.now()); assert.ok(textOf(next.sent[0]).includes(new Date(job.nextAt).toISOString()));
+        await next.begin(id); await next.finish(id); assert.equal(next.starts.length, 1);
+      } else { next.setTime(next.now() + 9_000_000); await next.due(); assert.equal(next.starts.length, 0); assert.equal(next.runs.size, 1); }
+      await next.close();
+    }
+  });
+}
 
 test('three cut runs in a row pause the job; a finished run or Resume starts a new count', async t => {
   const d = await disk(t); let host = await d.start(); const id = await host.create();

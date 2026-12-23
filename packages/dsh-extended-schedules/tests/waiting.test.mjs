@@ -112,8 +112,8 @@ test('its workspace is gone while it waits: it is switched off with an issue', a
   assert.equal(host.starts.length, 1); assert.equal(host.jobs.get(id).active, false); assert.match(host.jobs.get(id).lastIssue, /workspace-registration-changed/);
 });
 
-for (const rrule of ['ONCE', 'EVERY MINUTE']) test(`restart while a job waits (${rrule}): it starts afterwards, once`, async t => {
-  const f = await busy(t, { rrule }), { host, first, id } = f;
+for (const cancel of ['cannot-cancel-safely', 'cancelled-owned']) for (const rrule of ['ONCE', 'EVERY MINUTE']) test(`restart while a job waits (${rrule}, ${cancel}): it starts afterwards, once`, async t => {
+  const f = await busy(t, { rrule }, { cancel }), { host, first, id } = f;
   await host.close(); const next = await f.start({ time: f.dueAt + 10 * MINUTE });
   // The first job's run was cut off, so its passed due time is not made up for.
   assert.ok(next.jobs.get(first).nextAt > next.now()); assert.equal(next.jobs.get(id).nextAt, f.dueAt); assert.equal(next.jobs.get(id).active, true);
@@ -121,11 +121,11 @@ for (const rrule of ['ONCE', 'EVERY MINUTE']) test(`restart while a job waits ($
   assert.equal(runsOf(next, id).length, 1); assert.equal(runsOf(next, id)[0].status, 'completed');
 });
 
-test('restart while a one-time job waits whose earlier run was cut off and never announced: it still starts', async t => {
-  const start = await disk(t), host = await start(), id = await host.create({ rrule: 'ONCE' });
+for (const cancel of ['cannot-cancel-safely', 'cancelled-owned']) test(`restart while a one-time job waits whose earlier run was cut off (${cancel}) and never announced: it still starts`, async t => {
+  const start = await disk(t), host = await start({ cancel }), id = await host.create({ rrule: 'ONCE' });
   await host.change('run', id); await host.until(() => host.starts.length === 1); await host.close();
   // Nobody can be told, so the cut run stays unannounced.
-  const second = await start({ time: host.now() + 1000 }), first = await second.create(); assert.equal(second.jobs.get(id).active, true);
+  const second = await start({ time: host.now() + 1000, cancel }), first = await second.create(); assert.equal(second.jobs.get(id).active, true);
   second.setTime(second.jobs.get(id).nextAt); await second.change('run', first); await second.until(() => second.starts.length === 1);
   await second.due(); await settle(); assert.equal(second.starts.length, 1); await second.close();
   const third = await start({ time: second.now() + 10 * MINUTE }); assert.equal(third.jobs.get(id).active, true);

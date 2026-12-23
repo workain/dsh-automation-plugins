@@ -288,7 +288,9 @@ export function createEngine(ctx,deps) {
       const done=schema.run.parse({...run,status,finishedAt:now(),output:trim(output),reason:entry?.skipped&&!isCut({reason})?`${trim(reason,1900)} (${SKIPPED})`:trim(reason,2048),...(outcome.usage?{usage:outcome.usage}:{})})
       await put(runs,id,done)
       if(job?.activeRunId===id) {
-        const next={...afterFinished(job),updatedAt:now()};delete next.activeRunId
+        const next={...afterFinished(job),updatedAt:now()}
+        // Cut off by the stop: the job keeps its run id, as after a kill. The next start then knows that it did not only wait.
+        if(!cut)delete next.activeRunId
         if(entry?.context?.cursorBySession&&successful)next.cursorBySession=copy(entry.context.cursorBySession)
         if(job.executor.kind==='new_once'&&done.executorSessionId)next.reusedSessionId=done.executorSessionId
         await put(jobs,job.id,next)
