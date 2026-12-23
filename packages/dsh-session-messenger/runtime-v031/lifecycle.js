@@ -31,7 +31,10 @@ export function createLifecycleService(ctx, { table, access, children, tasks, re
     if (depth > Math.min(acting.policy.limits.depth, maxDepth)) fail('depth-limit: a session that an agent created cannot create sessions of its own here. Stop, do not retry; say so and wait for a person.')
     if (counted && childLimitReached(table, ctx.workspaceRegistry, sender.id, acting.policy.limits.liveChildren)) fail('child-limit: this session has as many live sessions of its own as it may have. Archive one that is done, or say so and wait for a person.')
     // A blank session that a person asked for does not work yet.
-    if ((counted || task) && children.running() >= acting.policy.limits.runningPerHost) fail('running-limit: as many sessions that agents created are working on this Host as may. Stop, do not retry; say so and wait.')
+    if (counted || task) {
+      const { working, waiting } = children.running()
+      if (working + waiting >= acting.policy.limits.runningPerHost) fail(`running-limit: sessions that agents created hold all ${acting.policy.limits.runningPerHost} places on this Host: ${working} working, ${waiting} idle with an unread message. Stop, do not retry; say so and wait. A working one frees its place when it is done.${waiting ? ' An idle one does not start by itself: it frees its place when a new message makes it read the waiting one, or when a person archives it.' : ''}`)
+    }
     return { child, depth, counted }
   }
   /** The creator's agent preset, which decides the tools. The Host's default is never used in its place without a word. */

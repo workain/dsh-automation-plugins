@@ -196,15 +196,19 @@ export function createChildren(ctx, { operations, rowOf, recordOf, readTurnState
     try { return { header: handle.header, inherited: handle.inheritedEventCount, events: (await handle.read(0, undefined, { signal: stopping.signal })).events } } finally { await handle.close() }
   }
 
-  /** How many sessions that agents created work right now on this Host, or are about to. */
+  /**
+   * How many sessions that agents created work right now on this Host, or are about to, and how many open ones are idle with a
+   * message that they have not read. An archived one of those does not start on it.
+   */
   function running() {
-    const ids = new Set()
-    for (const [, row] of operations.entries()) {
-      if (row.kind !== 'create' || row.status === 'rejected') continue
-      const agent = ctx.agents.get(row.sessionId)
-      if ((row.status === 'reserved' && row.origin?.taskMessageId) || (agent && (agent.status !== 'idle' || agent.inbox.nextTurn.length > 0))) ids.add(row.sessionId)
+    const working = new Set(), waiting = new Set()
+    for (const [, { kind, status, sessionId, origin }] of operations.entries()) {
+      if (kind !== 'create' || status === 'rejected') continue
+      const agent = ctx.agents.get(sessionId)
+      if ((status === 'reserved' && origin?.taskMessageId) || (agent && agent.status !== 'idle')) working.add(sessionId)
+      else if (agent?.inbox.nextTurn.length > 0 && !ctx.workspaceRegistry.archivedSessionIds.includes(sessionId)) waiting.add(sessionId)
     }
-    return ids.size
+    return { working: working.size, waiting: waiting.size }
   }
 
   /** Give creations that a stop cut off their result. Nothing is created again. */

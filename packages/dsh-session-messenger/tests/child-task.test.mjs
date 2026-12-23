@@ -155,6 +155,26 @@ for (const args of [{ child: true }, { child: false }]) test(`no task starts in 
   assert.equal(reason(await use(next, again, SEND, { sessionId, message: 'x' }, byPerson(member))), 'child-unfinished')
 })
 
+// Without a title nothing else looks at the new session between its creation and the task.
+const LAST = {
+  'is archived': (h, id) => h.archived.push(id),
+  'is another agent': (h, id) => { const { get } = h.ctx.agents, other = Object.create(h.agents.get(id)); h.ctx.agents.get = function (key) { return key === id ? other : get.call(this, key) } },
+  'already works': (h, id) => { Object.defineProperty(h.agents.get(id), 'status', { configurable: true, get: () => 'running' }) },
+}
+for (const [what, change] of Object.entries(LAST)) test(`the last check before the task: no task if the new session ${what}`, async (t) => {
+  const h = await organization(t), a = await h.session('a'), cache = h.ctx.sessionProjectionCache, { write } = cache
+  let id, sent = 0
+  // The stored list row is the last thing that is written before the check.
+  cache.write = async function (session) {
+    const done = await write.call(this, session)
+    if (session.id !== 'a' && id === undefined) { id = session.id; const agent = h.agents.get(id); agent.followup = () => { sent++ }; change(h, id) }
+    return done
+  }
+  const made = await use(h, a, CREATE, { child: false, task: TASK }, byPerson(member))
+  assert.deepEqual([made.sessionId, made.status, made.task, made.reason, sent], [id, 'unknown', 'not-sent', 'task-not-sent', 0])
+  assert.equal(taskRow(h, made.taskMessageId).status, 'rejected')
+})
+
 test('the policy for turns without a person is asked for the creation and for the message', async (t) => {
   const h = await organization(t), a = await h.session('a')
   assert.equal((await use(h, a, CREATE, {}, byPerson(member))).status, 'completed')
@@ -192,6 +212,32 @@ test('a blank session that a person asked for counts once it works', async (t) =
   assert.equal(reason(await child(h, b, {}, byPerson(member))), 'running-limit')
   writeFileSync(join(h.own.path, 'release'), ''); await ended(h, blank)
   assert.equal((await child(h, b, {}, byPerson(member))).task, 'sent', 'and no longer when it is done')
+})
+
+test('an idle session with an unread message holds a place, and the refusal says so; an archived one holds none', async (t) => {
+  const h = await organization(t, { limits: { runningPerHost: 1, createsPerMinute: 100 } }), a = await h.session('a')
+  const c = h.agents.get((await child(h, a, { task: undefined }, byPerson(member))).sessionId)
+  const wait = () => { c.send(message(byPerson(member), 'unread'), 'next-turn', false); assert.deepEqual([c.status, c.inbox.nextTurn.length], ['idle', 1]) }
+  wait()
+  const { refused } = await child(h, a, {}, byPerson(member))
+  assert.match(refused, /running-limit: .* all 1 places .* 0 working, 1 idle with an unread message.*when a person archives it/)
+  // The two ways out that the refusal names.
+  h.archived.push(c.id)
+  const next = h.agents.get((await child(h, a, {}, byPerson(member))).sessionId); await ended(h, next)
+  h.archived.length = 0
+  assert.equal(reason(await child(h, a, {}, byPerson(member))), 'running-limit')
+  assert.equal((await use(h, a, SEND, { sessionId: c.id, message: 'x' }, byPerson(member))).status, 'accepted')
+  await until(() => c.status === 'idle' && c.inbox.nextTurn.length === 0, 'both messages read')
+  assert.equal((await child(h, a, {}, byPerson(member))).task, 'sent')
+})
+
+test('the limit of working sessions stops creations, not the messages that wake a blank child', async (t) => {
+  const h = await organization(t, { limits: { runningPerHost: 1, createsPerMinute: 100 } }), a = await h.session('a'), made = []
+  for (let i = 0; i < 2; i++) made.push(h.agents.get((await child(h, a, { task: undefined }, byPerson(member))).sessionId))
+  for (const { id } of made) { h.play(id, FOREVER); assert.equal((await use(h, a, SEND, { sessionId: id, message: 'x' }, byPerson(member))).status, 'accepted') }
+  await until(() => made.every(({ status }) => status === 'running'))
+  const { refused } = await child(h, a, {}, byPerson(member))
+  assert.match(refused, /running-limit: .* 2 working, 0 idle/); assert.doesNotMatch(refused, /archives it/)
 })
 
 const withTask = [CREATE, { child: true, title: 'x', task: TASK }]
