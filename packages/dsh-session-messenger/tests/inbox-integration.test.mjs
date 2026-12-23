@@ -7,6 +7,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { join, dirname } from 'node:path'
 import { createMessagingService } from '../service.js'
 import { turnStateDefinition } from '../turn-state.js'
+import { ownerAccess } from './owner-access.mjs'
 
 const logOf = new WeakMap()
 
@@ -68,7 +69,7 @@ test('two isolated real Sessions exchange messages through actual loop followup/
     sessions: { async flush(session) { storedLogs.set(session.id, JSON.stringify(logOf.get(session))); return true } },
   }
   const service = createMessagingService(ctx, { table, ...factories,
-    readTurnState: session => logOf.get(session).reduce(turnStateDefinition.apply, turnStateDefinition.init()) })
+    access: ownerAccess(session => logOf.get(session).reduce(turnStateDefinition.apply, turnStateDefinition.init()), table) })
   const exec = agent => ({ agent, signal: new AbortController().signal })
   try {
     const first = await service.send({ sessionId: bob.id, message: 'Test question', operationId: 'integration-question' }, exec(alice))

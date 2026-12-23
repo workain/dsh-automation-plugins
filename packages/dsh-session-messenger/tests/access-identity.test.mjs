@@ -243,6 +243,40 @@ for (const name of ['@deepseek-ai/dsh-workain-identity', '@deepseek-ai/dsh-exper
   })
 }
 
+test('rights that end between the check and the effect: nothing happens', async (t) => {
+  const h = await ready(t)
+  const stop = () => { h.policy({ ...LISTED, stoppedPeople: [MEMBER] }) }
+  const step = async (run) => { h.policy(LISTED); h.turn(h.a, byPerson(member)); return await run() }
+  // While the recipient is looked up, before anything is reserved.
+  const { sessionController, workspaceRegistry } = h.ctx, { resolveAgent } = sessionController
+  sessionController.resolveAgent = async (id) => { stop(); return await resolveAgent(id) }
+  assert.deepEqual(await step(() => h.call(h.a, 'send', { sessionId: 'b', message: 'x' })), { refused: 'person-stopped' })
+  sessionController.resolveAgent = resolveAgent
+  assert.equal([...h.table('receipts').entries()].length, 0)
+  // While the reservation is written.
+  for (const [table, name, args] of [['receipts', 'send', { sessionId: 'b', message: 'x' }], ['operations', 'create', {}], ['operations', 'archive', { sessionId: 'b' }]]) {
+    const rows = h.table(table), { put } = rows
+    rows.put = async (key, row) => { await put.call(rows, key, row); if (row.status === 'reserved') stop() }
+    assert.equal((await step(() => h.call(h.a, name, args))).status, 'rejected', name)
+    delete rows.put
+  }
+  // While the archive waits for the native activity check.
+  const { archiveSession } = workspaceRegistry
+  workspaceRegistry.archiveSession = async (id) => { stop(); await archiveSession(id) }
+  assert.equal((await step(() => h.call(h.a, 'archive', { sessionId: 'b' }))).status, 'unknown')
+  assert.deepEqual([h.b.inbox.nextTurn, h.calls, h.archived], [[], { create: [], archive: [] }, []])
+})
+
+test('more messages in one turn than are kept: refused, also when a person wrote', async (t) => {
+  const h = await ready(t)
+  h.turn(h.b, byPerson(member))
+  const relay = () => ({ kind: 'agent-message', form: 'relay', senderSessionId: 'a' })
+  h.turn(h.b, byPerson(member), ...Array.from({ length: 65 }, relay))
+  assert.deepEqual(await outcomes(h, h.b, h.a), all('active-turn-unavailable-or-over-limit'))
+  h.turn(h.b, byPerson(member), relay())
+  assert.deepEqual(await outcomes(h, h.b, h.a), all('ok'))
+})
+
 test('no log line holds a name or message text', async (t) => {
   const h = await ready(t)
   h.turn(h.a, byPerson(admin)); await outcomes(h, h.a, h.b)

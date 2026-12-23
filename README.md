@@ -5,14 +5,15 @@
 | Пакет | Назначение |
 |---|---|
 | [Расширенные расписания](packages/dsh-extended-schedules/) (`@local/dsh-extended-schedules@0.3.0`) | Задания с явно выбранным исполнителем, контролируемыми действиями и историей запусков. |
-| [Обмен сообщениями между сессиями](packages/dsh-session-messenger/) (`@local/dsh-session-messenger@0.3.1`) | Сообщения между независимыми сессиями одного рабочего пространства, создание пустых сессий и архивирование неактивных. |
+| [Обмен сообщениями между сессиями](packages/dsh-session-messenger/) (`@local/dsh-session-messenger@0.4.0`) | Сообщения между независимыми сессиями одного рабочего пространства, создание пустых сессий и архивирование неактивных. |
 
 ## Проверка и упаковка
 
-Для нативных тестов укажите `DSH_INSTALL_DIR` — абсолютный путь **к каталогу пакета `@deepseek-ai/dsh`**, а не к профилю. Нужна совместимая установка с зависимостями. Команды выполняются из корня репозитория:
+Для нативных тестов укажите `DSH_INSTALL_DIR` — абсолютный путь **к каталогу пакета `@deepseek-ai/dsh`**, а не к профилю. Нужна совместимая установка с зависимостями. Тестам обмена сообщениями нужна ещё `WORKAIN_PLUGINS_DIR` — абсолютный путь копии `workain/dsh-workain-plugins` с identity 0.3.1 или новее. Команды выполняются из корня репозитория:
 
 ```sh
 export DSH_INSTALL_DIR=/path/to/node_modules/@deepseek-ai/dsh
+export WORKAIN_PLUGINS_DIR=/path/to/dsh-workain-plugins
 npm --prefix packages/dsh-extended-schedules test
 npm --prefix packages/dsh-session-messenger test
 npm pack ./packages/dsh-extended-schedules

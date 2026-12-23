@@ -1,8 +1,9 @@
 import { dshInstallDir } from './dsh-install.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { createRequire } from 'node:module'
-import { readFile, mkdtemp, realpath, rm } from 'node:fs/promises'
+import { createRequire, registerHooks } from 'node:module'
+import { readdirSync, readFileSync } from 'node:fs'
+import { mkdtemp, realpath, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -13,10 +14,11 @@ const load = name => import(pathToFileURL(require.resolve(name)).href)
 const { JsonStorageBackend } = await load('@deepseek-ai/dsh-storage-json')
 const { DomainFacility, defineDomain } = await load('@deepseek-ai/dsh-storage-domain')
 const { UNIT_NAME_RE } = await load('@deepseek-ai/dsh-storage')
-let source = await readFile(new URL('../runtime-v031/index.js', import.meta.url), 'utf8')
-for (const name of ['@deepseek-ai/dsh-llm/message', 'zod']) source = source.replaceAll(`'${name}'`, JSON.stringify(pathToFileURL(require.resolve(name)).href))
-for (const name of ['service.js', 'turn-state.js', 'lifecycle.js']) source = source.replace(`'./${name}'`, JSON.stringify(new URL('../runtime-v031/' + name, import.meta.url).href))
-const plugin = await import('data:text/javascript;base64,' + Buffer.from(source).toString('base64'))
+// The package is not installed here, so its own imports resolve from the installed dsh.
+const ours = new URL('../runtime-v031/', import.meta.url).href
+registerHooks({ resolve: (specifier, context, next) => context.parentURL?.startsWith(ours) && !specifier.startsWith('.') && !specifier.startsWith('node:')
+  ? { url: pathToFileURL(require.resolve(specifier)).href, shortCircuit: true } : next(specifier, context) })
+const plugin = await import('../runtime-v031/index.js')
 
 async function fixture() {
   const root = await mkdtemp(join(tmpdir(), 'dsh-message-domain-test-'))
@@ -50,10 +52,12 @@ test('real DSH domain contract and JSON backend accept the production spec', asy
 test('production apply registers four tools and prompt, and disposes both real domains', async () => {
   const f = await fixture(), registered = new Map(), cleanups = [], sections = new Map()
   const ctx = {
-    storageDomain: f.facility,
+    root: { get: () => undefined }, get: () => undefined, inject() {}, logger: { info() {}, warn() {} },
+    profileContext: { home: f.root }, storageDomain: f.facility,
     sessionProjections: { async register(definition) {
       assert.equal(definition.key, 'workspaceSessionMessengerTurn')
-      assert.deepEqual(definition.stateSchema.parse(definition.init()), { active: false, human:false, relayIds: [], overflow: false })
+      assert.deepEqual(definition.stateSchema.parse(definition.init()), { active: false, turn: null, relays: [], authors: [], overflow: false,
+        owner: { writer: null, local: false, webhook: null, via: null } })
       return { stateOf() { throw Error('not exercised') }, async dispose() {} }
     } },
     tools: { register(definition) {
@@ -81,4 +85,13 @@ test('production apply registers four tools and prompt, and disposes both real d
     assert.equal(f.facility.get(plugin.domainSpec.name), undefined)
     assert.equal(f.facility.get(plugin.lifecycleDomainSpec.name), undefined)
   } finally { for (const dispose of cleanups.reverse()) await dispose(); await f.close() }
+})
+
+test('the exported runtime is the same code as the files beside it', () => {
+  const here = new URL('../', import.meta.url), runtime = new URL('../runtime-v031/', import.meta.url)
+  const files = url => readdirSync(url).filter(name => name.endsWith('.js')).sort()
+  assert.deepEqual(files(runtime), files(here))
+  for (const name of files(here)) assert.equal(readFileSync(new URL(name, runtime), 'utf8'), readFileSync(new URL(name, here), 'utf8'), name)
+  const { files: packed } = JSON.parse(readFileSync(new URL('package.json', here), 'utf8'))
+  for (const name of files(here)) assert.ok(packed.includes(name), `${name} is packed`)
 })
