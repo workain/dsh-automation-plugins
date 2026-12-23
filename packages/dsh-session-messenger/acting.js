@@ -2,7 +2,7 @@ import { MAX_STEPS } from './turn-state.js'
 
 /** Who a turn acts for (design 3.1), and with which role (design 3.2). Nothing here reads tool arguments. */
 export class Refusal extends Error {
-  constructor(code) { super(`Session access: ${code}`); this.code = code }
+  constructor(code, hint) { super(`Session access: ${code}${hint ? `. ${hint}` : ''}`); this.code = code }
 }
 const keyOf = ({ sessionId, turn }) => `${sessionId}#${turn}`
 const refuse = code => { throw new Refusal(code) }
@@ -14,6 +14,7 @@ const LISTED = { member: 'tenant-member', admin: 'tenant-admin' }
 /** Why a turn may only list sessions. The log says it with these words, so that somebody can count them. */
 const WHY = { row: 'message without a ledger row', kind: 'message of an unlisted kind', task: 'subagent with a second task', start: 'starting turn not found',
   cause: 'via without a usable cause', context: 'context only',
+  owner: 'earlier owner of a turn unknown',
   answer: 'answer from an unknown person or without the asking turn', fork: 'fork where nobody wrote',
   old: 'row without the people behind it', limit: 'subagent message beyond a queue limit' }
 /** The same for a timer. These are the codes that the tools answer with, too. */
@@ -110,10 +111,18 @@ export function actorsOf(state, { sessionId, host, policy, identity, now, record
         known.set(JSON.stringify(actor), actor)
       }
     }
+    /** Who stood in while the first step ran. Somebody who wrote into the turn later is the owner by now. */
+    const checkEarlier = () => {
+      if (single || !node.earlierOwner) return
+      try { check(standing(node.earlierOwner)) } catch (error) {
+        if (!(error instanceof Refusal)) throw error
+        why.add(WHY.owner)
+      }
+    }
+    const owner = () => { checkEarlier(); return standing(node.owner) }
     const from = (source, shown = source) => { sources.add(source); shows.add(shown) }
     const root = (all, messages = all) => { for (const item of all) rootTurns.add(item); for (const item of messages) messageRoots.add(item) }
-    const owner = () => {
-      const { writer, local, webhook, via } = node.owner
+    const standing = ({ writer, local, webhook, via }) => {
       if (single) return local || writer === null ? [OWNER] : written(writer)
       if (writer) return capped(written(writer))
       const creator = originOf(id)
@@ -238,6 +247,7 @@ export function actorsOf(state, { sessionId, host, policy, identity, now, record
         default: add(owner()); checkSetters(author); from(author.source)
       }
     }
+    if (node.earlierOwner?.alone) checkEarlier()
     const rows = node.relays.length > 0 ? rowsOf(id) : undefined
     for (const relay of node.relays) {
       const row = rows.get(relay.id)

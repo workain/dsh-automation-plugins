@@ -64,8 +64,8 @@ test('production apply registers four tools and prompt, and disposes both real d
       }
       assert.equal(definition.key, 'workspaceSessionMessengerTurn')
       // When the state below changes, this must go up. Otherwise dsh goes on with the state that an older version stored.
-      assert.equal(definition.stateVersion, 8)
-      assert.deepEqual(definition.stateSchema.parse(definition.init()), { active: false, turn: null, relays: [], authors: [], started: [], calls: [], overflow: false,
+      assert.equal(definition.stateVersion, 10)
+      assert.deepEqual(definition.stateSchema.parse(definition.init()), { active: false, turn: null, relays: [], authors: [], started: [], calls: [], overflow: false, earlierOwner: null,
         session: { id: null, inherited: 0 }, work: [], queue: { 'next-turn': [], 'next-step': [] }, taken: [], removed: [], untraced: null, fired: [], kept: [], owner: { writer: null, local: false, webhook: null, via: null } })
       return { stateOf() { throw Error('not exercised') }, async dispose() { units.splice(units.indexOf(definition.key), 1) } }
     } },
