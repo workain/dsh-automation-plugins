@@ -135,11 +135,16 @@ function divide(queue, places) {
   const [{ count, ...entry }, ...more] = rest
   return [[...queue.slice(0, index), { ...entry, count: places }], [{ ...entry, count: count - places }, ...more]]
 }
-/** Keep only the notices of jobs that this session still knows; the others are counted. So the length has a bound. */
+/**
+ * Keep only the notices of jobs that this session still knows and the first MAX_WORK end notices of subagents, whose
+ * time of arrival counts. The others are counted, so the length has a bound.
+ */
 function counted(state, queue) {
   const jobs = new Set(state.work.filter(item => item.by === 'job').map(({ id }) => id)), short = []
+  let ends = 0
   for (const entry of queue) {
     if (jobs.has(entry.job)) short.push({ id: null, job: entry.job })
+    else if (entry.end && ends < MAX_WORK) { ends++; short.push(entry) }
     else if (short.at(-1)?.count) short.push({ id: null, count: short.pop().count + (entry.count ?? 1) })
     else short.push({ id: null, count: entry.count ?? 1 })
   }
@@ -147,34 +152,37 @@ function counted(state, queue) {
 }
 /**
  * Beyond a limit something is forgotten, and a rewritten message could then look like a new one. So from there on no
- * message of a subagent is traced in this session any more. The notices of jobs are still followed.
+ * message of a subagent is traced in this session any more. The notices of jobs and the ends of subagents are still
+ * followed. `limit` says which one it was: too many messages `waiting`, `removed` unread, or `taken` by one turn and not read.
  */
-const untraced = state => ({ ...state, untraced: true, taken: [], removed: [],
+const untraced = (state, limit) => ({ ...state, untraced: state.untraced ?? limit, taken: state.taken.filter(entry => entry.end).slice(0, MAX_WORK), removed: [],
   queue: { 'next-turn': counted(state, state.queue['next-turn']), 'next-step': counted(state, state.queue['next-step']) } })
 /** Remember messages that left the queue without being read. dsh's "steer" removes one and then adds it again. */
 function remove(state, entries) {
+  if (state.untraced) return state
   const removed = [...state.removed, ...entries.filter(entry => entry.time !== undefined)]
-  return removed.length > MAX_WORK ? untraced(state) : { ...state, removed }
+  return removed.length > MAX_WORK ? untraced(state, 'removed') : { ...state, removed }
 }
 
 /** When the message arrived in the queue, or when it was read if the log does not show that. */
 const arrival = (state, id, time) => seen(state, id)?.time ?? (turnNumber(time) ? time : 0)
 
 /**
- * The subagent that wrote this message to its parent, or `null`. dsh sets `senderSessionId` from the agent that sends
+ * The subagent that wrote this message to its parent, `null`, or `beyond` when a limit of the queue hides that. dsh sets `senderSessionId` from the agent that sends
  * (dsh, packages/subagent/subagent/src/continuation-messages.ts:53 at bd1cafb3, called from manager.ts:572). Extended
  * schedules writes the same source, so the first block counts too: dsh puts one of its own, with the
  * name from this session's record of the subagent, before the agent's text. After a change of these words in dsh the
  * message is one without a row, which may only list.
  */
 function originOf(state, { id, source, content }, time) {
+  if (source.ledgered === true || Object.hasOwn(source, 'via') || !Array.isArray(content) || content.length < 2) return null
+  const item = state.work.find(entry => entry.by === 'subagent' && entry.id === source.senderSessionId)
+  if (!item?.name || content[0]?.type !== 'text' || content[0].text !== `Agent ${item.name} sent a message: `) return null
+  if (state.untraced) return 'beyond'
   // A person can rewrite a message in the queue. It keeps its id and its source, but it is no longer the subagent's word.
   // One that the queue did not show could be such a message too.
   const entry = seen(state, id)
-  if (!entry || entry.again) return null
-  if (source.ledgered === true || Object.hasOwn(source, 'via') || !Array.isArray(content) || content.length < 2) return null
-  const item = state.work.find(entry => entry.by === 'subagent' && entry.id === source.senderSessionId)
-  return item?.name && content[0]?.type === 'text' && content[0].text === `Agent ${item.name} sent a message: ` ? { by: 'subagent', turn: item.turn, child: item.id, at: arrival(state, id, time) } : null
+  return entry && !entry.again ? { by: 'subagent', turn: item.turn, child: item.id, at: arrival(state, id, time) } : null
 }
 
 /** The end of a job or a subagent, which names nobody itself: note the turn that started it. */
@@ -206,7 +214,7 @@ function noteQueued(state, { data, time }) {
     if (kind !== 'agent-message' && kind !== 'subagent-settled') return { id }
     const known = seen(state, id)
     // A message that arrives takes no other one's place and was not there before.
-    return { id, time: known?.time ?? (turnNumber(time) ? time : 0), ...(known || out.length > 0 ? { again: true } : {}) }
+    return { id, time: known?.time ?? (turnNumber(time) ? time : 0), ...(kind === 'subagent-settled' ? { end: true } : {}), ...(known || out.length > 0 ? { again: true } : {}) }
   })
   if (target === 'next-turn') {
     const fired = inserted.filter(message => message?.source?.kind === 'schedule' && name(message.id)).map(({ id }) => id)
@@ -218,13 +226,17 @@ function noteQueued(state, { data, time }) {
   // The notice of a job comes after the record of its end.
   for (const { job } of entries) if (job) state = mark(state, 'job', job, { waiting: true })
   const next = [...before, ...entries, ...rest], back = new Set(entries.map(({ id }) => id))
-  if (state.untraced || next.length > MAX_QUEUE) return untraced({ ...state, queue: { ...state.queue, [target]: next } })
+  if (state.untraced || next.length > MAX_QUEUE) {
+    // The turn that takes an end notice reads it right after that.
+    const ends = outcome === undefined ? out.filter(entry => entry.end) : []
+    return untraced({ ...state, queue: { ...state.queue, [target]: next }, taken: [...state.taken, ...ends] }, 'waiting')
+  }
   const gone = out.filter(entry => !back.has(entry.id))
   state = { ...state, queue: { ...state.queue, [target]: next }, removed: state.removed.filter(entry => !back.has(entry.id)) }
   // What a turn takes has no `outcome`. The turn reads it right after that.
   if (outcome !== undefined) return remove(state, gone)
   const taken = [...state.taken, ...gone.filter(entry => entry.time !== undefined)]
-  return taken.length > MAX_QUEUE ? untraced(state) : { ...state, taken }
+  return taken.length > MAX_QUEUE ? untraced({ ...state, taken }, 'taken') : { ...state, taken }
 }
 
 function openCall(state, seq, id, root, tool) {
@@ -249,7 +261,7 @@ function closeCall(state, test, isError, meta) {
 export const turnStateDefinition = {
   key: 'workspaceSessionMessengerTurn',
   stateVersion: 6,
-  init: (header, inherited = 0) => ({ ...idle, session: { id: header?.id ?? null, inherited }, work: [], queue: { 'next-turn': [], 'next-step': [] }, taken: [], removed: [], untraced: false, fired: [], kept: [],
+  init: (header, inherited = 0) => ({ ...idle, session: { id: header?.id ?? null, inherited }, work: [], queue: { 'next-turn': [], 'next-step': [] }, taken: [], removed: [], untraced: null, fired: [], kept: [],
     owner: { writer: null, local: false, webhook: null, via: null } }),
   apply(state, event) {
     const { type, data } = event
@@ -299,7 +311,8 @@ function readMessage(state, event) {
     if (!state.active || state.overflow) return state
     if (state.relays.length >= MAX_RELAYS) return { ...state, overflow: true }
     const known = source?.kind === 'agent-message'
-    const relay = { id: data.id, ledgered: known && source.ledgered === true, known, origin: known ? originOf(state, data, event.time) : null }
+    const origin = known ? originOf(state, data, event.time) : null, beyond = origin === 'beyond'
+    const relay = { id: data.id, ledgered: known && source.ledgered === true, known, origin: beyond ? null : origin, ...(beyond ? { beyond } : {}) }
     return { ...state, relays: [...state.relays, relay] }
   }
   const next = { ...state, owner: remember(state.owner, author) }
@@ -365,19 +378,19 @@ export function turnStateSchema(z) {
   const origin = z.object({ by, turn, child: text.nullable(), at: z.number().int().nonnegative().nullable() }).strict()
   const facts = {
     turn, overflow: z.boolean(),
-    relays: z.array(z.object({ id: text, ledgered: z.boolean(), known: z.boolean(), origin: origin.nullable() }).strict()).max(MAX_RELAYS),
+    relays: z.array(z.object({ id: text, ledgered: z.boolean(), known: z.boolean(), origin: origin.nullable(), beyond: z.literal(true).optional() }).strict()).max(MAX_RELAYS),
     authors: z.array(author).max(MAX_AUTHORS),
     started: z.array(origin).max(MAX_AUTHORS),
     owner: z.object({ writer: z.union(writer).nullable(), local: z.boolean(), webhook: text.nullable(), via: person.nullable() }).strict(),
   }
-  const entry = z.object({ id: text.nullable(), time: seq.optional(), again: z.literal(true).optional(), job: text.nullable().optional(), count: seq.optional() }).strict()
+  const entry = z.object({ id: text.nullable(), time: seq.optional(), again: z.literal(true).optional(), job: text.nullable().optional(), end: z.literal(true).optional(), count: seq.optional() }).strict()
   return z.object({
     ...facts, active: z.boolean(),
     session: z.object({ id: text.nullable(), inherited: z.number().int().nonnegative() }).strict(),
     calls: z.array(z.object({ id: text, root: text, seq, subagents: z.boolean() }).strict()).max(MAX_WORK),
     work: z.array(z.object({ by, id: text, turn, name: text.nullable().optional(), seq: seq.optional(), done: z.boolean().optional(), waiting: z.boolean().optional() }).strict()).max(2 * MAX_WORK),
     queue: z.object({ 'next-turn': z.array(entry).max(MAX_QUEUE), 'next-step': z.array(entry).max(MAX_QUEUE) }).strict(),
-    taken: z.array(entry).max(MAX_QUEUE), removed: z.array(entry).max(MAX_WORK), untraced: z.boolean(),
+    taken: z.array(entry).max(MAX_QUEUE), removed: z.array(entry).max(MAX_WORK), untraced: z.enum(['waiting', 'removed', 'taken']).nullable(),
     fired: z.array(text).max(MAX_WORK),
     kept: z.array(z.object(facts).strict()),
   }).strict()

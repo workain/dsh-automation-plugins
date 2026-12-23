@@ -39,7 +39,7 @@ async function acts(h, agent) {
 const LOST = ['message-without-record', 'may list']
 /** The log says why a turn may only list, in fixed words. */
 const why = h => [...new Set(h.logs.flatMap(line => / may only list sessions: (.+?)(?: \(and \d+ times before\))?$/.exec(line)?.[1] ?? []))].sort()
-const START = 'starting turn not found', ROW = 'message without a ledger row', TASK = 'subagent with a second task', CAUSE = 'via without a usable cause', OLD = 'row without the people behind it'
+const START = 'starting turn not found', ROW = 'message without a ledger row', TASK = 'subagent with a second task', CAUSE = 'via without a usable cause', OLD = 'row without the people behind it', LIMIT = 'subagent message beyond a queue limit'
 const notFound = h => why(h).some(reason => [START, TASK, CAUSE].includes(reason))
 /** The member's session writes to `a`, and the turn that this starts is open. */
 async function memberWrites(h, to = h.a) {
@@ -820,20 +820,22 @@ for (const count of [0, 255, 256, 300]) test(`a rewritten subagent message is ne
   // Every other one goes to the front, so the message waits at the place `count`.
   const others = (h, id, kind = 'message') => { for (let i = 0; i < count; i++) WAITS[kind](h, id) }
   const edit = (h, message, at) => { const edited = rewritten(message); splice(h.a, 'next-step', at, 1, [edited]); return edited }
+  // The log names the limit once more than 256 were removed unread. With "steer" the message itself is one of them.
+  const refused = removed => [LOST, [removed > 256 ? LIMIT : ROW]]
   const clear = (h) => { splice(h.a, 'next-step', 0, count, []) }
   for (const kind of ['message', 'end']) {
-    assert.deepEqual(await waited(t, (h, id, message) => { const edited = edit(h, message, 0); others(h, id, kind); clear(h); return edited }), UNTRACED, `edited, then others of kind ${kind}`)
-    assert.deepEqual(await waited(t, (h, id, message) => { others(h, id, kind); const edited = edit(h, message, count); clear(h); return edited }), UNTRACED, `others of kind ${kind}, then edited`)
+    assert.deepEqual(await waited(t, (h, id, message) => { const edited = edit(h, message, 0); others(h, id, kind); clear(h); return edited }), refused(count), `edited, then others of kind ${kind}`)
+    assert.deepEqual(await waited(t, (h, id, message) => { others(h, id, kind); const edited = edit(h, message, count); clear(h); return edited }), refused(count), `others of kind ${kind}, then edited`)
   }
   // dsh's "steer" removes the message and adds it again in a second event.
   const steer = between => (h, id, message) => {
     const edited = edit(h, message, 0); splice(h.a, 'next-step', 0, 1, []); between(h, id); splice(h.a, 'next-step', 0, 0, [edited]); return edited
   }
-  assert.deepEqual(await waited(t, steer(() => {})), UNTRACED, 'steer')
-  assert.deepEqual(await waited(t, steer((h, id) => { others(h, id); clear(h) })), UNTRACED, 'others come and go in the middle of it')
-  assert.deepEqual(await waited(t, steer((h, id) => { for (let i = 0; i < count; i++) JOB.start(h, h.a); h.turn(h.a, byPerson(admin)); others(h, id); clear(h); h.turn(h.a, byPerson(admin)) })), UNTRACED, 'and turns and jobs')
+  assert.deepEqual(await waited(t, steer(() => {})), refused(1), 'steer')
+  assert.deepEqual(await waited(t, steer((h, id) => { others(h, id); clear(h) })), refused(count + 1), 'others come and go in the middle of it')
+  assert.deepEqual(await waited(t, steer((h, id) => { for (let i = 0; i < count; i++) JOB.start(h, h.a); h.turn(h.a, byPerson(admin)); others(h, id); clear(h); h.turn(h.a, byPerson(admin)) })), refused(count + 1), 'and turns and jobs')
   // Not edited: what somebody removed is remembered up to 256 times. Beyond that nobody can tell any more.
-  assert.deepEqual(await waited(t, (h, id) => { others(h, id); clear(h) }), count > 256 ? UNTRACED : TRACED, 'not edited')
+  assert.deepEqual(await waited(t, (h, id) => { others(h, id); clear(h) }), count > 256 ? refused(count) : TRACED, 'not edited')
 })
 
 test('waiting messages of subagents are not forgotten, however long the queue is', async (t) => {
@@ -980,13 +982,54 @@ test('a row with people but without `behind` is older: list only until a person 
   await age(); await old(h.b, 'a message from a schedule'); await old(agent, 'a created session')
 })
 
-for (const [what, source, shown] of [['a timer that was set in a turn she caused', { kind: 'schedule' }, 'schedule'],
-  ['a late answer to a question that the agent asked in such a turn', { kind: 'user-question-reply', callId: 'c', outcome: 'answered' }, 'other']]) {
-  test(`known gap (harness-control#2878): stopping Alice does not stop ${what}, where Bob has written`, async (t) => {
-    const h = await behindAlice(t), stop = { ...BOTH, stoppedPeople: [OTHER] }
-    h.turn(h.c, byPerson(admin)); h.turn(h.c, queuedFrom(h, h.a))
-    h.policy(stop); assert.deepEqual(await acts(h, h.c), ['person-stopped'], 'the turn itself')
-    // dsh does not say who is behind it, so it acts for the owner of the session, as a member at most.
+const FAR = {
+  removed: ['more than 256 messages and end notices of subagents left the queue unread', (h, id) => { for (let i = 0; i < 257; i++) SUBAGENT.progress(h, h.a, id); splice(h.a, 'next-step', 0, 257, []) }],
+  waiting: ['more than 1000 messages waited in one queue', (h) => { splice(h.a, 'next-step', 0, 0, Array.from({ length: 1001 }, () => text('x', { kind: 'time-context' }))) }],
+}
+for (const [limit, [words, pass]] of Object.entries(FAR)) test(`beyond a limit of the queue (${limit}): the log says so once, and only messages of subagents are list only`, async (t) => {
+  const h = await ready(t), id = SUBAGENT.start(h, h.a), passed = () => h.logs.filter(line => line.includes('passed a queue limit'))
+  pass(h, id); await h.call(h.a, 'list'); await h.call(h.a, 'list')
+  assert.deepEqual(passed(), [`workspace-session-messenger: session a passed a queue limit, ${words}: messages of its subagents are not traced any more`])
+  reports(h, h.a); assert.deepEqual([await acts(h, h.a), why(h)], [LOST, [LIMIT]]); assert.deepEqual(passed(), [], 'only once')
+  through(h, h.a, JOB); assert.deepEqual([await acts(h, h.a), why(h)], [LOST, [LIMIT]], 'passed on')
+  h.turn(h.a, SUBAGENT.progress(h, h.a, id, { source: { senderSessionId: 'nobody-we-know' } }))
+  assert.deepEqual([await acts(h, h.a), why(h)], UNTRACED, 'a message that never was from a subagent of this session keeps its reason')
+  h.turn(h.a, byPerson(admin)); assert.deepEqual(await acts(h, h.a), ['ok', 'a person wrote'])
+  // The end of a subagent that got more work after that, and before its parent reads it.
+  const child = SUBAGENT.start(h, h.a), end = SUBAGENT.notice(h, h.a, child); await sleep(5)
+  SUBAGENT.queue(h.ctx.sessions.get(child), text('more', byPerson(admin))); await sleep(5)
+  h.turn(h.a, end); assert.deepEqual([await acts(h, h.a), why(h)], TRACED)
+})
+
+test('a row without `behind` that is read together with a person\'s message gives a normal turn', async (t) => {
+  const h = await behindAlice(t)
+  assert.equal((await h.call(h.c, 'send', { sessionId: 'b', message: 'x' })).status, 'accepted')
+  for (const [key, { behind, ...row }] of h.table('receipts').entries()) await h.table('receipts').put(key, row)
+  h.turn(h.b, h.b.inbox.nextTurn.pop(), byPerson(admin)); assert.deepEqual(await acts(h, h.b), ['ok', 'a person wrote'])
+})
+
+// Where the owner of the session stands in, nothing says that Alice was behind it. He has a member's rights at most.
+const GAPS = {
+  'a timer that was set in a turn she caused': [{ kind: 'schedule' }, 'schedule'],
+  'a goal that was set in a turn she caused': [{ kind: 'goal' }, 'goal'],
+  'an answer to a question that the agent asked in such a turn': [{ kind: 'user-question-reply', callId: 'c', outcome: 'answered' }, 'other'],
+  'an unsigned message, as from /plan': [{ kind: 'user' }, 'other'],
+}
+for (const [what, [source, shown]] of Object.entries(GAPS)) for (const wrote of [true, false]) {
+  test(`known gap (harness-control#2878): stopping Alice does not stop ${what}, where ${wrote ? 'Bob has written' : 'nobody ever wrote'}`, async (t) => {
+    const h = await behindAlice(t)
+    if (wrote) { h.turn(h.c, byPerson(admin)); h.turn(h.c, queuedFrom(h, h.a)) }
+    h.policy({ ...BOTH, stoppedPeople: [OTHER] }); assert.deepEqual(await acts(h, h.c), ['person-stopped'], 'the turn itself')
     h.turn(h.c, source); assert.deepEqual(await acts(h, h.c), [REFUSED, `person ${ADMIN}`, shown])
   })
 }
+
+test('known gap (harness-control#2878): a fork of a created session has no creation row, so a schedule there does not know Alice', async (t) => {
+  const h = await behindAlice(t), agent = await made(h, h.c)
+  h.turn(agent, queuedFrom(h, h.a)); h.policy({ ...BOTH, stoppedPeople: [OTHER] })
+  h.turn(agent, { kind: 'schedule' }); assert.deepEqual(await acts(h, agent), ['person-stopped'], 'the created session itself')
+  const events = agent.session.snapshotEvents(), session = h.ctx.sessions.create('fork', { seed: buildForkSeed(events, events.length - 1), inheritedEventCount: events.length, meta: { isSeeded: true, parentSession: agent.id } })
+  const fork = { id: 'fork', session, status: 'idle', inbox: { nextTurn: [], nextStep: [] } }
+  h.agents.set('fork', fork); h.own.sessionIds.push('fork'); h.turns.set('fork', h.turns.get(agent.id))
+  h.turn(fork, { kind: 'schedule' }); assert.deepEqual(await acts(h, fork), [REFUSED, `person ${ADMIN}`, 'schedule'])
+})

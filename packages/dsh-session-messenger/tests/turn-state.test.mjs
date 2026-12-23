@@ -102,20 +102,24 @@ test('what is remembered of the queue is bounded, and beyond that no subagent me
   }
   assert.equal(traced(known), true)
   assert.equal(traced(add(known, 1000)), true); assert.equal(traced(add(known, 1001)), false, 'waiting in one queue')
-  assert.equal(add(add(known, 1000), 1000, 'next-turn').untraced, false, 'each queue has its own limit')
+  assert.equal(add(add(known, 1000), 1000, 'next-turn').untraced, null, 'each queue has its own limit')
   const removed = n => splice(add(known, n), 'next-step', 0, n, [], 'canceled')
   assert.equal(traced(removed(256)), true); assert.equal(traced(removed(257)), false, 'removed without being read')
   // Taken by turns that something stopped before they read it.
   const stopped = n => p.apply(splice(start(add(known, n)), 'next-step', 0, n, []), { type: 'turn/end' })
   assert.equal(traced(stopped(256)), true); assert.equal(traced(stopped(257)), false)
   const over = [1, 2].reduce(state => splice(add(state, 600), 'next-step', 0, 600, []), start(known))
-  assert.equal(traced(over), false, 'taken by one turn and not read')
+  assert.equal(traced(over), false, 'taken by one turn and not read'); assert.equal(over.untraced, 'taken')
   // Other messages are followed too, but nothing of them stays.
   const others = Array.from({ length: 900 }, (_, index) => ({ id: `o${index}`, source: { kind: 'user' } }))
   assert.equal(traced(splice(splice(known, 'next-step', 0, 0, others), 'next-step', 0, 900, [], 'canceled')), true)
   // The log gives places, not ids, so messages of every kind count.
   const second = splice(splice(known, 'next-step', 0, 0, [others[0], report('x'), report('y')]), 'next-step', 1, 1, [], 'canceled')
   assert.deepEqual([second.removed.map(({ id }) => id), second.queue['next-step'].map(({ id }) => id)], [['x'], ['o0', 'y']])
+  // One that takes the place of another is a rewrite, also under an id of its own. dsh's edit keeps the id.
+  const other = splice(splice(known, 'next-step', 0, 0, [report('x')]), 'next-step', 0, 1, [report('y')], 'canceled')
+  const read = p.apply(splice(start(other), 'next-step', 0, 1, []), { type: 'user/message', time: 6, data: report('y') })
+  assert.deepEqual([other.queue['next-step'][0].again, read.relays[0].origin], [true, null])
   // One that was taken but not read, and is put back, is no new one.
   const back = splice(p.apply(splice(start(splice(known, 'next-step', 0, 0, [report('x')])), 'next-step', 0, 1, []), { type: 'turn/end' }), 'next-step', 0, 0, [report('x')])
   assert.equal(back.queue['next-step'][0].again, true)
@@ -127,7 +131,7 @@ test('beyond the limits of the queue jobs are still followed, wherever their not
   const notice = id => ({ id: `n-${id}`, source: { kind: 'tool-jobs' }, content: [{ type: 'text', text: `background job ${id} (bash: x) finished` }] })
   const job = (state, id) => apply(apply(state, 'tool/call', { callId: `c-${id}`, name: 'bash' }), 'job/registered', { jobId: id, owner: 'a', toolCall: { rootCallId: `c-${id}` } })
   const settle = (state, id) => apply(state, 'job/settled', { jobId: id, owner: 'a' }), answer = (state, id) => apply(state, 'tool/result', { message: { toolCallId: `c-${id}`, isError: false } })
-  const report = index => ({ id: `r${index}`, source: { kind: 'subagent-settled', senderSessionId: 'child' } }), many = n => Array.from({ length: n }, (_, index) => report(index))
+  const report = index => ({ id: `r${index}`, source: { kind: 'agent-message', senderSessionId: 'child' } }), many = n => Array.from({ length: n }, (_, index) => report(index))
   const limits = {
     'too many removed': [0, state => splice(splice(state, 0, 0, many(257)), 0, 257, [], 'canceled')],
     'too many waiting': [1001, state => splice(state, 0, 0, many(1001))],
@@ -135,7 +139,7 @@ test('beyond the limits of the queue jobs are still followed, wherever their not
   for (const [what, [waiting, over]] of Object.entries(limits)) for (const count of [200, 255, 256, 300]) {
     // One notice waits since before the limit, behind everything else.
     let state = settle(job(job(start(p.init({ id: 'a' })), 'long'), 'early'), 'early')
-    state = over(splice(state, 0, 0, [notice('early')])); assert.equal(state.untraced, true, what)
+    state = over(splice(state, 0, 0, [notice('early')])); assert.equal(state.untraced, waiting ? 'waiting' : 'removed', what)
     for (let i = 0; i < count; i++) {
       state = answer(settle(job(state, `j${i}`), `j${i}`), `j${i}`)
       // In the middle of the others. `job_output` takes it back out.
@@ -144,13 +148,29 @@ test('beyond the limits of the queue jobs are still followed, wherever their not
     }
     const unknown = splice(state, 0, 0, Array.from({ length: 700 }, (_, index) => notice(`unknown${index}`)))
     for (const { queue } of [state, unknown]) assert.ok(queue['next-step'].length <= 3, 'the others are only counted, and so are the notices of jobs that nobody knows')
-    schema.parse(state)
+    schema.parse(state); assert.equal(state.untraced, waiting ? 'waiting' : 'removed', 'the first limit stays named')
     assert.deepEqual(state.work.filter(item => item.waiting).map(({ id }) => id), ['early'], `${what}, ${count}`)
     // Both ends are told in a later turn, and it is known which turn started the jobs.
     state = splice(settle(apply(state, 'turn/end'), 'long'), 0, 0, [notice('long')]); state = start(state, 2)
     state = splice(splice(state, 1 + waiting, 1, []), 0, 1, [])
     for (const id of ['long', 'early']) state = apply(state, 'user/message', notice(id))
     assert.deepEqual([state.started, state.work], [[{ by: 'job', turn: 1, child: null, at: null }], []], `${what}, ${count}`)
+  }
+})
+
+test('beyond the limits the time when a subagent\'s end arrived is kept, for 256 of them in each queue', () => {
+  const schema = turnStateSchema(z), end = id => ({ id, source: { kind: 'subagent-settled', senderSessionId: 'child' } })
+  const splice = (state, time, start, removedCount, inserted, outcome) => p.apply(state, { type: 'agent/inbox/spliced', time, data: { target: 'next-step', start, removedCount, inserted, ...(outcome ? { outcome } : {}) } })
+  const ends = (n, name) => Array.from({ length: n }, (_, index) => end(`${name}${index}`)), others = Array.from({ length: 1001 }, (_, index) => ({ id: `o${index}`, source: { kind: 'user' } }))
+  const known = { ...p.init({ id: 'a' }), work: [{ by: 'subagent', id: 'child', turn: 0, name: 'x', seq: 1 }] }
+  // The turn takes everything up to the message `at` and reads that one much later.
+  const arrived = (state, at, id) => p.apply(splice(start(state, 9), 90, 0, at + 1, []), { type: 'user/message', time: 99, data: end(id) }).started[0].at
+  for (const over of [state => splice(splice(state, 6, 0, 0, ends(257, 'gone')), 7, 0, 257, [], 'canceled'), state => splice(splice(state, 6, 1, 0, others), 7, 1, 1001, [], 'canceled')]) {
+    const before = over(splice(known, 5, 0, 0, [end('x')])); assert.notEqual(before.untraced, null)
+    assert.equal(arrived(before, 0, 'x'), 5, 'it waited already')
+    const after = splice(before, 8, 1, 0, ends(400, 'e')); schema.parse(after)
+    assert.ok(after.queue['next-step'].length <= 257)
+    assert.deepEqual([arrived(after, 255, 'e254'), arrived(after, 256, 'e255')], [8, 99], 'beyond 256 the time when it is read counts')
   }
 })
 

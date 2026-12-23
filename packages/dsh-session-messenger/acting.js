@@ -13,7 +13,7 @@ const LISTED = { member: 'tenant-member', admin: 'tenant-admin' }
 /** Why a turn may only list sessions. The log says it with these words, so that somebody can count them. */
 const WHY = { row: 'message without a ledger row', kind: 'message of an unlisted kind', task: 'subagent with a second task', start: 'starting turn not found',
   cause: 'via without a usable cause', context: 'context only',
-  old: 'row without the people behind it' }
+  old: 'row without the people behind it', limit: 'subagent message beyond a queue limit' }
 const DAY = 24 * 60 * 60 * 1000
 
 /** Something this check needs from another log is not read yet, because it arrived meanwhile. Not a missing turn. */
@@ -196,7 +196,7 @@ export function actorsOf(state, { sessionId, host, policy, identity, now, rowsOf
       if (row === undefined && relay.origin) { follow(relay.origin); continue }
       counted = true
       if (row?.actors) { checkRow(row); add(askedBy(row.behind ?? [], row.actors)) } else add(owner())
-      if (row === undefined) why.add(relay.known ? WHY.row : WHY.kind)
+      if (row === undefined) why.add(relay.beyond ? WHY.limit : relay.known ? WHY.row : WHY.kind)
       const messages = row ? row.rootTurns ?? [`message:${relay.id}`] : [own]
       root(row?.createRootTurns ?? messages, messages)
       from('session-message')

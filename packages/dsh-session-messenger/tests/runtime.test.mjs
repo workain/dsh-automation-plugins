@@ -56,8 +56,10 @@ test('production apply registers four tools and prompt, and disposes both real d
     profileContext: { home: f.root }, storageDomain: f.facility,
     sessionProjections: { async register(definition) {
       assert.equal(definition.key, 'workspaceSessionMessengerTurn')
+      // When the state below changes, this must go up. Otherwise dsh goes on with the state that an older version stored.
+      assert.equal(definition.stateVersion, 6)
       assert.deepEqual(definition.stateSchema.parse(definition.init()), { active: false, turn: null, relays: [], authors: [], started: [], calls: [], overflow: false,
-        session: { id: null, inherited: 0 }, work: [], queue: { 'next-turn': [], 'next-step': [] }, taken: [], removed: [], untraced: false, fired: [], kept: [], owner: { writer: null, local: false, webhook: null, via: null } })
+        session: { id: null, inherited: 0 }, work: [], queue: { 'next-turn': [], 'next-step': [] }, taken: [], removed: [], untraced: null, fired: [], kept: [], owner: { writer: null, local: false, webhook: null, via: null } })
       return { stateOf() { throw Error('not exercised') }, async dispose() {} }
     } },
     tools: { register(definition) {

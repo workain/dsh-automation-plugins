@@ -19,6 +19,9 @@ export const REQUESTS = {
 const LOG_EVERY = 10 * 60 * 1000
 const LOG_KEYS = 1000
 const LOOKUPS = 1000
+/** Which limit of the queue a session has passed (turn-state.js). */
+const LIMITS = { waiting: 'more than 1000 messages waited in one queue', removed: 'more than 256 messages and end notices of subagents left the queue unread',
+  taken: 'one turn took more than 1000 messages and end notices of subagents without reading them' }
 const OPERATION = { list: 'read', send: 'send', create: 'create', archive: 'archive' }
 
 /**
@@ -39,6 +42,8 @@ export function createAccess(ctx, { hostType, policies, readTurnState, receivedB
 
   // What other logs say: the turn behind a queued message, and whether a subagent had one task only.
   const lookups = new Map()
+  // The sessions whose passed limit is in the log already.
+  const passed = new Set()
   const causeKey = ({ sessionId, turn }) => `turn ${sessionId}#${turn}`
   const childKey = (id, at) => `child ${id}@${at}`
 
@@ -58,6 +63,11 @@ export function createAccess(ctx, { hostType, policies, readTurnState, receivedB
    */
   async function prepare(agent, signal) {
     const state = readTurnState(agent.session)
+    if (state?.untraced && !passed.has(agent.id)) {
+      if (passed.size >= LOG_KEYS) passed.delete(passed.keys().next().value)
+      passed.add(agent.id)
+      ctx.logger.warn(`workspace-session-messenger: session ${agent.id} passed a queue limit, ${LIMITS[state.untraced]}: messages of its subagents are not traced any more`)
+    }
     if (!state?.active) return
     const seen = new Set()
     let level = [{ id: agent.id, log: state, node: state }]
