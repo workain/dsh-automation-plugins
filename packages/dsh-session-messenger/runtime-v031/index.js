@@ -3,6 +3,7 @@ import { z } from 'zod'
 import { join } from 'node:path'
 import { createAccess } from './access.js'
 import { createHostType } from './host-type.js'
+import { createChildren, madeSchema, originDefinition } from './children.js'
 import { addedFields, LEDGER_VERSION } from './ledger.js'
 import { POLICY_FILE, policyFileReader, policyFromSettings } from './policy-file.js'
 import { createMessagingService } from './service.js'
@@ -21,7 +22,7 @@ const receiptSchema = z.object({
   depth: z.number().int().nonnegative(), replyTo: id.optional(),
   reason: z.enum(['admission-changed-before-enqueue', 'delivery-or-persistence-not-confirmed']).optional(), ...addedFields(z),
 }).strict()
-export const domainSpec = { name: 'workspace_session_messenger', version: LEDGER_VERSION, compatibleVersions: [1], tables: { receipts: { valueSchema: receiptSchema } } }
+export const domainSpec = { name: 'workspace_session_messenger', version: LEDGER_VERSION, compatibleVersions: [1, 2], tables: { receipts: { valueSchema: receiptSchema } } }
 const lifecycleSchema = z.object({
   kind: z.enum(['create', 'archive']), sender: id, sessionId: id, workspaceId: id,
   incarnation: z.string().min(1).max(128), signature: z.string().regex(/^[a-f0-9]{64}$/),
@@ -29,14 +30,16 @@ const lifecycleSchema = z.object({
   agentPreset: z.string().min(1).max(256).optional(),
   requestedTitle:z.string().min(1).max(4096).optional(), title:z.string().min(1).max(4096).optional(),
   titleEventSeq:z.number().int().nonnegative().optional(), targetGroup:z.array(z.string().min(1).max(256)).max(16).optional(), created:z.boolean().optional(),
-  reason: z.enum(['admission-changed-before-operation', 'operation-or-persistence-not-confirmed']).optional(), ...addedFields(z),
+  reason: z.enum(['admission-changed-before-operation', 'operation-or-persistence-not-confirmed', 'permissions-changed', 'stopped-during-creation', 'session-not-created']).optional(),
+  origin: madeSchema(z).optional(), ...addedFields(z),
 }).strict()
-export const lifecycleDomainSpec = { name: 'workspace_session_lifecycle', version: LEDGER_VERSION, compatibleVersions: [1], tables: { operations: { valueSchema: lifecycleSchema } } }
+export const lifecycleDomainSpec = { name: 'workspace_session_lifecycle', version: LEDGER_VERSION, compatibleVersions: [1, 2], tables: { operations: { valueSchema: lifecycleSchema } } }
 
 const stringId = { type: 'string', minLength: 1, maxLength: 128 }
 const textOutput = { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] }
 
-export async function apply(ctx, config) {
+/** @param options.maxDepth only for tests of what comes after slice B7. dsh passes no third argument. */
+export async function apply(ctx, config, { maxDepth } = {}) {
   const settings = policyFromSettings(config)
   const filePolicy = policyFileReader(join(ctx.profileContext.home, ...POLICY_FILE), text => ctx.logger.warn(`workspace-session-messenger: ${text}`))
   const hostType = createHostType(ctx)
@@ -45,21 +48,29 @@ export async function apply(ctx, config) {
   const watchPolicy = () => { if (hostType() === 'tenancy') filePolicy() }
   watchPolicy()
   const domain = await ctx.storageDomain.open(domainSpec)
-  let turnProjection, lifecycleDomain
+  let turnProjection, originProjection, lifecycleDomain
   try {
     lifecycleDomain = await ctx.storageDomain.open(lifecycleDomainSpec)
     turnProjection = await ctx.sessionProjections.register({ ...turnStateDefinition,
       stateSchema: turnStateSchema(z) })
-  } catch (error) { await lifecycleDomain?.close(); await domain.close(); throw error }
+    originProjection = await ctx.sessionProjections.register(originDefinition(z))
+  } catch (error) { await turnProjection?.dispose(); await lifecycleDomain?.close(); await domain.close(); throw error }
   const readTurnState = session => turnProjection.stateOf(session)
   // Asked each time, because the timer service can be reloaded or replaced by a plugin's own.
   const recordsSetters = () => ctx.get('schedule')?.recordsSetters === true
   const receipts = domain.table('receipts'), operations = lifecycleDomain.table('operations')
+  const rowOf = sessionId => [...operations.entries()].find(([, row]) => row.kind === 'create' && row.sessionId === sessionId && row.status !== 'rejected')?.[1]
+  const recordOf = session => originProjection.stateOf(session).record
+  const children = createChildren(ctx, { operations, rowOf, recordOf, readTurnState, hostType })
   const access = createAccess(ctx, { hostType, policies: { tenancy: filePolicy, 'single-owner': () => settings }, readTurnState, recordsSetters,
     receivedBy: sessionId => new Map([...receipts.entries()].filter(([, row]) => row.target === sessionId).map(([, row]) => [row.messageId, row])),
-    originOf: sessionId => [...operations.entries()].find(([, row]) => row.kind === 'create' && row.sessionId === sessionId && row.status !== 'rejected')?.[1] })
-  const service = createMessagingService(ctx, { table: receipts, createUserMessage, freezeMessage, access })
-  const lifecycle = createLifecycleService(ctx, { table: operations, access })
+    originOf: rowOf, recorded: session => recordOf(session) !== null })
+  const service = createMessagingService(ctx, { table: receipts, createUserMessage, freezeMessage, access, unfinished: children.unfinished })
+  const lifecycle = createLifecycleService(ctx, { table: operations, access, children, maxDepth })
+  ctx.on('agent/created', children.finishOpened)
+  // Sessions that are open already when the plugin is loaded again.
+  for (const agent of ctx.agents?.list?.() ?? []) await children.finishOpened({ agent })
+  children.start()
   ctx.effect(() => {
     const timer = setInterval(watchPolicy, 30000)
     timer.unref()
@@ -104,6 +115,7 @@ export async function apply(ctx, config) {
         description: 'Create an independent session without prompting its model, using normal owner defaults. Optional title and targetGroup apply and verify naming/grouping before success; use inheritGroup:true for the caller’s own group. If the user specifies a name/group, pass them IN THIS CALL, not as a later promise. Both remain optional; without them ordinary blank creation still works. Returns exact ID and metadata; unknown may mean the session already exists—never create another. Also works in a turn that a session message started, with the rights of the person that session acted for. A limited number of sessions can come from one request, counted across all sessions that work on it; when it is used up, say so and wait for a person. Reuse identical arguments and operationId only to read a receipt.',
         parameters: { type: 'object', additionalProperties: false, required: ['operationId'], properties: {
           operationId: { ...stringId, description: 'Unique sender-local durable idempotency key; never replace it to retry an unknown creation.' },
+          child: { type: 'boolean', description: 'Optional: true makes the new session a child of this one, shown under it. It needs a title and gets the permission preset and the agent preset of this session; nothing else can be chosen. On an organization’s Host it never asks for approval: what would need one is refused.' },
           title: {type:'string',description:'Optional session title, up to 4096 characters. With a group this is the leaf name; slashes are safely quoted.'},
           targetGroup: {type:'array',items:{type:'string'},description:'Optional exact group segments, max16 of up to256 characters each; [] explicitly means root. Use exact parsed segments from workspace_session_groups, not an invented path.'},
           inheritGroup: {type:'boolean',description:'Optional: true copies the calling session’s current user-title group. Use when asked for the same/own group; cannot combine true with targetGroup.'},
@@ -127,14 +139,14 @@ export async function apply(ctx, config) {
       }))
     } catch (error) {
       for (const dispose of disposers.reverse()) dispose()
-      void Promise.all([service.close(), lifecycle.close()]).then(() => turnProjection.dispose()).then(() => Promise.all([domain.close(), lifecycleDomain.close()]))
+      void Promise.all([children.close(), service.close(), lifecycle.close()]).then(() => Promise.all([turnProjection.dispose(), originProjection.dispose()])).then(() => Promise.all([domain.close(), lifecycleDomain.close()]))
       throw error
     }
     return async () => {
       // Keep native archive admission installed while admitted operations drain.
-      await Promise.all([service.close(), lifecycle.close()])
+      await Promise.all([children.close(), service.close(), lifecycle.close()])
       for (const dispose of disposers.reverse()) dispose()
-      await turnProjection.dispose()
+      await Promise.all([turnProjection.dispose(), originProjection.dispose()])
       await Promise.all([domain.close(), lifecycleDomain.close()])
     }
   }, 'workspace-session-messenger: tools, prompt and durable receipts')

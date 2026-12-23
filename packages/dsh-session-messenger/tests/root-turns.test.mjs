@@ -143,7 +143,8 @@ test('the counts hold for messages sent at the same moment, and across a restart
 })
 
 test('one request creates 10 sessions, in all its turns together, at the same moment and with archiving in between', async (t) => {
-  const h = await ready(t, { limits: { createsPerMinute: 100 } })
+  // Without a person, a session may also have only `liveChildren` live sessions of its own (child-session.test.mjs).
+  const h = await ready(t, { limits: { createsPerMinute: 100, liveChildren: 100 } })
   h.turn(h.a, byPerson(member))
   const four = await Promise.all([1, 2, 3, 4].map(() => h.call(h.a, 'create')))
   assert.deepEqual(four.map(code), Array(4).fill('completed'))

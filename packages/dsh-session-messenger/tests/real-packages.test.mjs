@@ -524,7 +524,7 @@ test('a turn from before the update, the way back to the earlier version, and fo
   }
   const second = await next(first, 8); assert.equal(second.answer, STOPPED)
   // Only the kept state is played by an earlier version. The turn behind the timer is read from the log, by this one.
-  const third = await next(second.h, 9, 8); assert.equal(third.answer, STOPPED)
+  const third = await next(second.h, turnStateDefinition.stateVersion, 8); assert.equal(third.answer, STOPPED)
   const fourth = await next(third.h, 8); assert.equal(fourth.answer, STOPPED)
 })
 

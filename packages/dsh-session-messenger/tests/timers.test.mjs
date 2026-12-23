@@ -190,7 +190,8 @@ test('a fork where nobody wrote may only list, because it does not know who is b
   h.turn(copy, timer); assert.deepEqual(await can(h, copy), listOnly('message-without-record'))
   assert.ok(h.logs.some(line => line.endsWith(`session ${copy.id} may only list sessions: fork where nobody wrote`)))
   h.turn(copy, byPerson(admin)); h.turn(copy, timer); assert.deepEqual(await can(h, copy), STANDS_IN, 'Bob wrote in it')
-  h.turn(made, timer); assert.deepEqual(await can(h, made), STANDS_IN, 'the source has its row')
+  h.turn(made, timer); const { create, ...others } = await can(h, made)
+  assert.deepEqual({ ...others, create: create.split(':')[0] }, { ...STANDS_IN, create: 'depth-limit' }, 'the source has its row')
   const other = fork(h.b); h.turn(other, timer); assert.deepEqual(await can(h, other), STANDS_IN, 'the last writer is copied')
 })
 
@@ -481,7 +482,8 @@ test('the earlier owner counts only where they stood in', async (t) => {
 })
 
 test('nobody ever wrote: whoever stood in for that reason counts too, and if nobody can be named the later turn may only list', async (t) => {
-  const h = await ready(t), made = async () => h.agents.get((await h.call(h.c, 'create')).sessionId)
+  // With the depth of today a session that an agent created could not create one itself, whoever is behind it.
+  const h = await ready(t, { maxDepth: 3 }), made = async () => h.agents.get((await h.call(h.c, 'create')).sessionId)
   const later = async (agent) => { const setBy = [here(h, agent)]; h.turn(agent, { kind: 'schedule', setBy }); return can(h, agent) }
   // Created in a turn that Alice asked for.
   h.turn(h.c, because(h, h.a)); const child = await made()

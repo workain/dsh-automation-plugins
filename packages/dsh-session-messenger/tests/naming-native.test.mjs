@@ -8,7 +8,7 @@ import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { createLifecycleService } from '../lifecycle.js'
 import { splitTitleSegs } from '../group-grammar.js'
-import { ownerAccess, turnOf } from './owner-access.mjs'
+import { ownerAccess, recordsOnly, turnOf } from './owner-access.mjs'
 
 const anchor = dshInstallDir()
 const require = createRequire(join(anchor, 'package.json'))
@@ -77,7 +77,7 @@ async function fixture(t, { senderTitle, senderSource = 'user', dropRename = fal
   const table = { get: key => rows.get(key), entries: () => rows.entries(), get size() { return rows.size }, async put(key, value) { rows.set(key, structuredClone(value)) } }
   let n = 0
   const service = createLifecycleService(ctx, { table, mint: () => `naming-created-${++n}`,
-    access: ownerAccess(() => turnOf()),
+    access: ownerAccess(() => turnOf()), children: recordsOnly(),
     normalizeTitle: input => normalizeSessionTitle(input, Number.MAX_SAFE_INTEGER) })
   t.after(async () => {
     await service.close()

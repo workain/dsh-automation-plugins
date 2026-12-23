@@ -174,6 +174,26 @@ test('beyond the limits the time when a subagent\'s end arrived is kept, for 256
   }
 })
 
+test('beyond the limits the counted places add up to the real length of the queue', () => {
+  // The log gives places, not ids. One place too many or too few, and a notice would be taken for another message.
+  const apply = (state, start, removedCount, inserted) => p.apply(state, { type: 'agent/inbox/spliced', time: 5, data: { target: 'next-step', start, removedCount, inserted, ...(removedCount ? { outcome: 'canceled' } : {}) } })
+  let id = 0
+  const other = () => ({ id: `o${++id}`, source: { kind: 'user' } }), end = () => ({ id: `e${++id}`, source: { kind: 'subagent-settled', senderSessionId: 'child' } })
+  let real = Array.from({ length: 1001 }, other), state = apply({ ...p.init({ id: 'a' }), work: [{ by: 'subagent', id: 'child', turn: 0, name: 'x', seq: 1 }] }, 0, 0, real)
+  assert.equal(state.untraced, 'waiting')
+  // [start, how many leave, what comes in]: inside a counted run, at its edges, across an end notice, and several at once.
+  for (const [start, gone, ...come] of [[500, 0, end()], [200, 0, other(), other(), other()], [503, 1], [503, 0, end()], [100, 300, other()], [0, 1], [150, 100, end(), other(), end()], [0, 0, end(), other()],
+    [700, 5, other(), other()], [1, 1], [0, 40, other()], [300, 200, end()], [10, 0, ...Array.from({ length: 30 }, other)]]) {
+    real = real.toSpliced(start, gone, ...come); state = apply(state, start, gone, come)
+    const queue = state.queue['next-step'], what = `after ${start}, ${gone}, ${come.length}`
+    assert.equal(queue.reduce((sum, entry) => sum + (entry.count ?? 1), 0), real.length, what)
+    // And the end notices are at their real places.
+    let place = 0
+    const places = queue.flatMap((entry) => { const at = place; place += entry.count ?? 1; return entry.end ? [`${entry.id}@${at}`] : [] })
+    assert.deepEqual(places, real.flatMap((entry, index) => entry.source.kind === 'subagent-settled' ? [`${entry.id}@${index}`] : []), what)
+  }
+})
+
 test('beyond the limits the longest state that can arise still fits its schema', () => {
   const schema = turnStateSchema(z), apply = (state, type, data) => p.apply(state, { type, data, time: 5, seq: 1 })
   const notice = (id, job) => ({ id, source: { kind: 'tool-jobs' }, content: [{ type: 'text', text: `background job ${job} (bash: x) finished` }] })

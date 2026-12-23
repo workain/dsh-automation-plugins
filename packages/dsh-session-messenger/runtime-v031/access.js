@@ -35,8 +35,9 @@ const OPERATION = { list: 'read', send: 'send', create: 'create', archive: 'arch
  * @param receivedBy reads the ledger rows of the messages a session received, by message id.
  * @param recordsSetters whether this dsh records who sets a timer.
  * @param originOf reads the ledger row of the call that created a session.
+ * @param recorded whether a session has an origin record of its own (children.js).
  */
-export function createAccess(ctx, { hostType, policies, readTurnState, receivedBy, originOf, recordsSetters = () => false, now = Date.now }) {
+export function createAccess(ctx, { hostType, policies, readTurnState, receivedBy, originOf, recorded = () => false, recordsSetters = () => false, now = Date.now }) {
   /** One decision. An empty list of resources would be allowed by `decide()`, so it is refused here. */
   function decide(principal, { action, resources, args }) {
     if (resources.length === 0) throw new Refusal('resource-invalid')
@@ -101,7 +102,7 @@ export function createAccess(ctx, { hostType, policies, readTurnState, receivedB
           const found = await look(asking, cause.sessionId, signal, (session) => {
             // A subagent's turn does not say for whom it works.
             const at = session.header.origin === 'subagent' ? undefined : turnAt(session, cause.turn)
-            return { value: at?.state ?? null, final: at?.ended === true }
+            return { value: at ? { ...at.state, recorded: recorded(session) } : null, final: at?.ended === true }
           })
           if (found) go(cause.sessionId, found, found)
         }
@@ -129,7 +130,7 @@ export function createAccess(ctx, { hostType, policies, readTurnState, receivedB
     const state = readTurnState(agent.session)
     // What was left out counts as not found.
     const partial = cut.has(agent), missing = partial ? null : undefined
-    const turn = actorsOf(state, { sessionId: agent.id, host, policy, identity, now: now(), recordsSetters: recordsSetters(),
+    const turn = actorsOf(state && { ...state, recorded: recorded(agent.session) }, { sessionId: agent.id, host, policy, identity, now: now(), recordsSetters: recordsSetters(),
       rowsOf: receivedBy, originOf, cut: partial,
       causeOf: cause => lookups.has(causeKey(cause)) ? lookups.get(causeKey(cause)).value : missing,
       oneTask: (child, at) => lookups.has(childKey(child, at)) ? lookups.get(childKey(child, at)).value ?? null : missing })
@@ -211,6 +212,10 @@ export function createAccess(ctx, { hostType, policies, readTurnState, receivedB
         else ctx.logger.info(`workspace-session-messenger: ${line}`)
       }
       return acting
+    },
+    /** Whether `require` would admit this call now. For what a refusal of another tool may advise; nothing is logged. */
+    allows(agent, tool, target) {
+      try { check(agent, tool, target); return true } catch (error) { if (error instanceof Refusal) return false; throw error }
     },
     /** Whether everyone the turn acts for may see this one session. One decision per person and session. */
     visible: (acting, agentId, sessionId) => (!acting.familyOnly || sessionId === agentId)

@@ -127,6 +127,8 @@ export function actorsOf(state, { sessionId, host, policy, identity, now, record
       if (writer) return capped(written(writer))
       const creator = originOf(id)
       if (creator?.actors) { checkRow(creator); return capped(creator.actors) }
+      // An agent created this session and nobody knows any more for whom. No later message without a person changes that.
+      if (log.recorded) nobody()
       // A fork copies the history, but not the row that says who is behind its source.
       if (log.session.inherited > 0) why.add(WHY.fork)
       if (webhook !== null) return capped(behindWebhook(webhook))

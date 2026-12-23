@@ -5,7 +5,7 @@ import { createRequire } from 'node:module'
 import { pathToFileURL } from 'node:url'
 import { createLifecycleService } from '../lifecycle.js'
 import { turnStateDefinition, turnStateSchema } from '../turn-state.js'
-import { ownerAccess } from './owner-access.mjs'
+import { ownerAccess, recordsOnly } from './owner-access.mjs'
 
 // Resolve only from the canonical candidate installation, never a profile or cwd.
 const require = createRequire(dshInstallAnchor())
@@ -76,7 +76,7 @@ async function fixture(t) {
     async put(key, row) { rows.set(key, structuredClone(row)) },
   }
   let minted = 0, operation = 0, turn = 0
-  service = createLifecycleService(ctx, { table, access: ownerAccess(readTurnState), mint: () => `turn-native-created-${++minted}` })
+  service = createLifecycleService(ctx, { table, access: ownerAccess(readTurnState), children: recordsOnly(), mint: () => `turn-native-created-${++minted}` })
   t.after(async () => { await service.close(); await handle.dispose(); await ctx.fiber.dispose() })
   async function append(type, data, options) {
     const event = sender.session.append(type, data, options)

@@ -2,7 +2,7 @@
  * The host of workain-host.mjs with the real agents of dsh: its agent loop, tools, bash, jobs, subagents, session log on
  * disk and queries. The only stand-in here is the model, which plays the steps that a test gives it, and the controller.
  */
-import { existsSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { load, startHost } from './workain-host.mjs'
 
@@ -30,9 +30,17 @@ const { default: SandboxPolicy } = await load('@deepseek-ai/dsh-sandbox-policy')
 const { default: LocalSandbox } = await load('@deepseek-ai/dsh-sandbox-local')
 const { default: NodePtcRuntime } = await load('@deepseek-ai/dsh-ptc-runtime-node')
 const ptcExecutor = await load('@deepseek-ai/dsh-tool-executor-ptc')
+const { default: SandboxBash } = await load('@deepseek-ai/dsh-bash-sandbox')
+const { default: ApprovalService } = await load('@deepseek-ai/dsh-user-approval')
+const { default: PermissionPresets } = await load('@deepseek-ai/dsh-permission-presets')
+const { default: SessionProjectionCache } = await load('@deepseek-ai/dsh-session-projection-cache')
+const { SessionTitleService } = await load('@deepseek-ai/dsh-session-title')
+/** The presets as dsh's base bundle configures them. */
+const PRESETS = { 'read-only': { sandbox: 'read-only', approval: 'ask' }, 'workspace-write': { sandbox: 'workspace-write', approval: 'ask' },
+  'danger-full-access': { sandbox: 'danger-full-access', approval: 'never' } }
 
 export const FOREVER = Symbol('forever')
-let calls = 0
+let calls = 0, copies = 0
 const MODEL = { provider: 'played', model: 'played' }
 const sleep = ms => new Promise(resolve => { setTimeout(resolve, ms) })
 /** Wait until `test` answers something. */
@@ -88,9 +96,14 @@ class Played extends LlmAdapter {
   }
 }
 
+/**
+ * @param options.permissions mounts dsh's sandbox, approvals, permission presets, titles and the stored projections of its session list.
+ * @param options.presets ids of agent presets, `{ [id]: broken? }`. Stand-in for dsh's registry with the two methods that are used of it.
+ * @param options.attached sessions that are in the workspace before the messenger starts, as after a restart.
+ */
 export async function startRealHost(t, options = {}) {
   const model = new Played()
-  const h = await startHost(t, { ...options, stack: async ({ ctx, root, own }) => {
+  const h = await startHost(t, { ...options, stack: async ({ ctx, root, own, calls }) => {
     await ctx.plugin(LlmRuntime, {})
     ctx.llm.registerAdapter(['played'], model)
     await ctx.plugin(SystemPrompt, {})
@@ -105,7 +118,16 @@ export async function startRealHost(t, options = {}) {
     await ctx.plugin(LocalJobRegistry, {})
     await ctx.plugin(toolJobs, options.jobs ?? {})
     await ctx.plugin(LocalSubprocess, {})
-    await ctx.plugin(LocalBash, { cwd: root })
+    if (options.permissions) {
+      await ctx.plugin(SessionProjectionCache, { writeEveryEvents: 1000, writeIntervalMs: 60000 })
+      await ctx.plugin(SandboxPolicy, { mode: 'workspace-write', workspaceRoot: root })
+      await ctx.plugin(LocalSandbox, {})
+      await ctx.plugin(SandboxBash, { cwd: root })
+      await ctx.plugin(ApprovalService, { policy: 'ask' })
+      await ctx.plugin(PermissionPresets, { presets: PRESETS })
+      await ctx.plugin(SessionTitleService, { fallbackMaxWords: 8, fallbackMaxBytes: 128, maxTitleBytes: 512 })
+      mkdirSync(own.path, { recursive: true })
+    } else await ctx.plugin(LocalBash, { cwd: root })
     await ctx.plugin(ShellEnv, { dshHome: root })
     await ctx.plugin(toolBash, {})
     await ctx.plugin(SubagentRuntime, {})
@@ -118,17 +140,29 @@ export async function startRealHost(t, options = {}) {
       await ctx.plugin(NodePtcRuntime, {})
       await ctx.plugin(ptcExecutor, {})
     }
+    own.sessionIds.push(...options.attached ?? [])
+    const chosen = new Map()
+    if (options.presets) ctx.provide('agentPresets', { presetForSession: ({ id }) => chosen.get(id) ?? 'main',
+      async resolve(id) { if (!Object.hasOwn(options.presets, id)) throw Error(`Unknown agent preset: ${id}`); return { id, ...(options.presets[id] ? { broken: 'does not load' } : {}) } } })
     await options.mount?.(ctx)
+    // The real controller gives a session the folder of its workspace, and the sandbox takes its root from there.
+    const meta = options.permissions ? { meta: { cwd: own.path } } : {}
     const open = async (id, resume) => {
       model.roots.add(id)
       const { agent } = resume ? await ctx.agents.resume({ resumeSessionId: id, agentOptions: MODEL })
-        : await ctx.agents.create({ sessionId: id, agentOptions: MODEL })
+        : await ctx.agents.create({ sessionId: id, agentOptions: MODEL, ...meta })
       if (!own.sessionIds.includes(id)) own.sessionIds.push(id)
       return agent
     }
     ctx.provide('sessionController', {
       async resolveAgent(id) { return { agent: ctx.agents.get(id) ?? await open(id, true) } },
-      async create({ sessionId }) { await open(sessionId); return { sessionId, agentPreset: 'default' } },
+      async create(request) {
+        const { sessionId, agentPreset = options.presets ? 'main' : 'default' } = request
+        calls.create.push(request); chosen.set(sessionId, agentPreset)
+        await open(sessionId)
+        return { sessionId, agentPreset }
+      },
+      async rename({ sessionId, title }) { const named = ctx.sessionTitle.rename(ctx.sessions.get(sessionId), title); return { title: named.title, seq: named.eventSeq } },
     })
     return { agents: ctx.agents, session: open, tools: ctx.tools }
   } })
@@ -147,7 +181,19 @@ export async function startRealHost(t, options = {}) {
   /** A bash job that waits for `release`. */
   h.job = ['bash', { command: 'until [ -e release ]; do sleep 0.02; done; rm release; echo output', description: 'a job', run_in_background: true }]
   h.jobsDone = () => until(() => !existsSync(join(h.root, 'release')), 'the job')
+  /** The files as a kill leaves them at this moment, for a new Host. */
+  h.copy = () => {
+    const home = `${h.root}-${++copies}`
+    cpSync(h.root, home, { recursive: true })
+    t.after(() => rmSync(home, { recursive: true, force: true }))
+    return home
+  }
   h.events = (agent, type) => agent.session.snapshotEvents().filter(event => type === undefined || event.type === type)
+  /** A timer that fires in this session. Its first turn set it, or, if it had none yet, the first turn of its creator `from`. */
+  h.timer = (agent, from) => {
+    const first = [agent, h.ctx.agents.get(from)].flatMap(one => one ? h.events(one, 'turn/start').slice(0, 1).map(({ data }) => ({ sessionId: one.id, turn: data.turn })) : [])
+    return { kind: 'schedule', setBy: first.slice(0, 1) }
+  }
   /** The parsed answers of a tool, in order. A refusal is `{ refused }`. */
   h.answers = (agent, name) => {
     const calls = new Set(h.events(agent, 'tool/call').filter(event => event.data.name === name).map(event => event.data.callId))
