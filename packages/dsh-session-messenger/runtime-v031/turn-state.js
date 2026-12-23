@@ -9,6 +9,8 @@ export const MAX_STEPS = 20
 const MAX_WORK = 256
 /** How many waiting messages of one queue are followed. dsh has no limit of its own. */
 const MAX_QUEUE = 1000
+/** The longest queue after `counted`: MAX_WORK jobs, as many ends of subagents, and a count before, between and after them. */
+const MAX_COUNTED = 4 * MAX_WORK + 1
 const MAX_NAME = 256
 
 /**
@@ -136,14 +138,14 @@ function divide(queue, places) {
   return [[...queue.slice(0, index), { ...entry, count: places }], [{ ...entry, count: count - places }, ...more]]
 }
 /**
- * Keep only the notices of jobs that this session still knows and the first MAX_WORK end notices of subagents, whose
+ * Keep only one notice of each job that this session still knows and the first MAX_WORK end notices of subagents, whose
  * time of arrival counts. The others are counted, so the length has a bound.
  */
 function counted(state, queue) {
   const jobs = new Set(state.work.filter(item => item.by === 'job').map(({ id }) => id)), short = []
   let ends = 0
   for (const entry of queue) {
-    if (jobs.has(entry.job)) short.push({ id: null, job: entry.job })
+    if (jobs.delete(entry.job)) short.push({ id: null, job: entry.job })
     else if (entry.end && ends < MAX_WORK) { ends++; short.push(entry) }
     else if (short.at(-1)?.count) short.push({ id: null, count: short.pop().count + (entry.count ?? 1) })
     else short.push({ id: null, count: entry.count ?? 1 })
@@ -389,7 +391,7 @@ export function turnStateSchema(z) {
     session: z.object({ id: text.nullable(), inherited: z.number().int().nonnegative() }).strict(),
     calls: z.array(z.object({ id: text, root: text, seq, subagents: z.boolean() }).strict()).max(MAX_WORK),
     work: z.array(z.object({ by, id: text, turn, name: text.nullable().optional(), seq: seq.optional(), done: z.boolean().optional(), waiting: z.boolean().optional() }).strict()).max(2 * MAX_WORK),
-    queue: z.object({ 'next-turn': z.array(entry).max(MAX_QUEUE), 'next-step': z.array(entry).max(MAX_QUEUE) }).strict(),
+    queue: z.object({ 'next-turn': z.array(entry).max(MAX_COUNTED), 'next-step': z.array(entry).max(MAX_COUNTED) }).strict(),
     taken: z.array(entry).max(MAX_QUEUE), removed: z.array(entry).max(MAX_WORK), untraced: z.enum(['waiting', 'removed', 'taken']).nullable(),
     fired: z.array(text).max(MAX_WORK),
     kept: z.array(z.object(facts).strict()),

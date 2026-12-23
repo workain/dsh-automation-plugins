@@ -174,6 +174,24 @@ test('beyond the limits the time when a subagent\'s end arrived is kept, for 256
   }
 })
 
+test('beyond the limits the longest state that can arise still fits its schema', () => {
+  const schema = turnStateSchema(z), apply = (state, type, data) => p.apply(state, { type, data, time: 5, seq: 1 })
+  const notice = (id, job) => ({ id, source: { kind: 'tool-jobs' }, content: [{ type: 'text', text: `background job ${job} (bash: x) finished` }] })
+  let state = start(p.init({ id: 'a' }))
+  for (let i = 0; i < 300; i++) state = apply(state, 'job/registered', { jobId: `j${i}`, owner: 'a' })
+  const jobs = state.work.map(({ id }) => id); assert.equal(jobs.length, 256)
+  // Nothing next to each other can be counted together: other, job, other, end, and so on.
+  const other = id => ({ id, source: { kind: 'user' } })
+  const worst = name => [...jobs.flatMap((job, i) => [other(`${name}a${i}`), notice(`${name}j${i}`, job), other(`${name}b${i}`), { id: `${name}e${i}`, source: { kind: 'subagent-settled', senderSessionId: 'child' } }]), other(`${name}z`)]
+  for (const target of ['next-step', 'next-turn']) {
+    state = apply(state, 'agent/inbox/spliced', { target, start: 0, inserted: worst(target) })
+    assert.equal(state.untraced, 'waiting'); assert.equal(state.queue[target].length, 1025); schema.parse(state)
+    // More of all three kinds, also a second notice of the same jobs, makes it no longer.
+    const more = apply(state, 'agent/inbox/spliced', { target, start: 1025, inserted: worst(`${target}2`) })
+    assert.equal(more.queue[target].length, 1025); schema.parse(more)
+  }
+})
+
 test('copied history starts no work of this session', () => {
   const events = [[3, 'job/registered', { jobId: 'bash-1', owner: 'a', toolCall: { rootCallId: 'c' } }], [4, 'subagent/catalog', { childId: 'child', mode: 'continuable' }]]
   for (const [inherited, expected] of [[5, 0], [3, 2]]) {
