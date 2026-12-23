@@ -81,6 +81,8 @@ export function createAccess(ctx, { hostType, policies, readTurnState, receivedB
     }
     if (!state?.active) return
     const seen = new Set(), asked = new Set()
+    // There the people behind a timer are not checked, so nobody can be missing either.
+    const single = hostType() === 'single-owner'
     let tooMany = false
     let level = [{ id: agent.id, log: state, node: state }]
     for (let step = 0; step < MAX_STEPS && level.length > 0; step++) {
@@ -90,7 +92,7 @@ export function createAccess(ctx, { hostType, policies, readTurnState, receivedB
         if (!seen.has(key)) { seen.add(key); next.push({ id, log, node }) }
       }
       for (const { id, log, node } of level) {
-        for (const author of node.authors) for (const cause of causes(author)) {
+        for (const author of node.authors) for (const cause of single && author.setBy !== undefined ? [] : causes(author)) {
           const asking = causeKey(cause)
           if (asked.has(asking)) continue
           // Only who set a timer can lead to so many turns.
