@@ -7,6 +7,8 @@ import { RECORDED_PREFIX, unrecorded } from './setters.js'
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex')
 const copy = value => structuredClone(value)
 const trim = (value,max=24000) => String(value ?? '').slice(0,max)
+/** Whether an edit does nothing but pause. */
+const pauses = (operation,args) => operation==='edit'&&args.patch?.active===false&&Object.keys(args.patch).length===1
 const terminal = new Set(['completed','failed','cancelled','timed_out','unknown'])
 
 function refuseEdit() {
@@ -27,16 +29,26 @@ export function createEngine(ctx,deps) {
     if(!validId(id))failure('invalid-job-id')
     const job=jobs.get(id)
     if(!job||job.deleted&&!includeDeleted)failure('job-not-found')
+    // A job in a session that the person may not see answers like none.
+    if(a.rights&&!a.rights.sees(job.ownerSessionId))failure('job-not-found')
     authority.visible(job,a)
     return job
   }
   function assertEditor(job,a) {if(a.kind==='agent'&&a.ownerSessionId!==job.ownerSessionId)failure('job-owner-required-for-agent-control')}
-  async function validate(spec,a,id=mint(RECORDED_PREFIX)) {
+  /** What the person of a page call needs in the job's sessions, on top of seeing it. Stopping work needs less than starting it. */
+  function assertMay(operation,args,a,...versions) {
+    if(!a.rights)return
+    const stops=['cancel','delete'].includes(operation)||pauses(operation,args)
+    if(!versions.every(job=>stops?a.rights.writes(job.ownerSessionId):a.rights.runs(job)))failure('access-denied')
+  }
+  async function validate(spec,a,id=mint(RECORDED_PREFIX),mayUse=()=>{}) {
     const parsed=schema.spec.parse(normalizeSpec(spec))
     if(Buffer.byteLength(parsed.instruction)>24000)failure('instruction-too-large')
     const recurrence=timing.prepare(parsed.rrule,now())
     const candidate={...parsed,id,ownerSessionId:a.ownerSessionId,workspaceId:a.workspaceId,workspaceCreatedAt:a.workspaceCreatedAt,
       rrule:recurrence.rrule,revision:1,createdAt:now(),updatedAt:now(),nextAt:recurrence.nextAt,cursorBySession:{}}
+    // Before anything is looked up, so that no answer tells whether a session exists.
+    mayUse(candidate)
     if(candidate.report.sessionId) {
       const recipient=await authority.scope(candidate,candidate.report.sessionId,a.signal)
       if(recipient?.descendant)failure('report-recipient-must-be-an-ordinary-session')
@@ -59,32 +71,38 @@ export function createEngine(ctx,deps) {
   /** A stored job as the caller reads it. The page words an interruption in the reader's language; the tools have `lastIssue`. */
   function shown(job,a) {
     const interruption=a.kind==='human'?interruptionOf(runs,job):undefined
-    return {...copy(job),...(interruption?{interruption}:{})}
+    return {...(a.rights?a.rights.job(job):copy(job)),...(interruption?{interruption}:{})}
   }
+  const shownRun=(run,job,a)=>a.rights?a.rights.run(run,job):copy(run)
   async function invoke(operation,args,inputActor) {
     assertOpen()
     if(!args||typeof args!=='object'||Array.isArray(args))failure('invalid-arguments')
     const writes=['create','edit','run','cancel','delete']
     const mutating=writes.includes(operation)
     const acting=mutating?setters.acting(inputActor??{}):undefined
-    const a=await authority.actor(inputActor,mutating)
+    const rights=inputActor?.rights
+    if(rights&&!rights.sees(inputActor.ownerSessionId))failure('access-denied')
+    const a={...await authority.actor(inputActor,mutating),rights}
+    rights?.renew()
     assertOpen()
     if(operation==='list') {
       const offset=args.offset??0,limit=args.limit??50
       if(!Number.isSafeInteger(offset)||offset<0||!Number.isSafeInteger(limit)||limit<1||limit>100)failure('invalid-page')
-      const rows=[...jobs.entries()].map(([,j])=>j).filter(j=>!j.deleted&&j.workspaceId===a.workspaceId&&j.workspaceCreatedAt===a.workspaceCreatedAt)
+      const rows=[...jobs.entries()].map(([,j])=>j).filter(j=>!j.deleted&&j.workspaceId===a.workspaceId&&j.workspaceCreatedAt===a.workspaceCreatedAt&&(!rights||rights.reads(j.ownerSessionId)))
       return {jobs:rows.slice(offset,offset+limit).map(j=>shown(j,a)),total:rows.length,nextOffset:offset+limit<rows.length?offset+limit:null}
     }
     if(operation==='view'||operation==='history') {
       const job=jobOf(args.id,a,operation==='history')
-      if(operation==='view')return {job:shown(job,a),...(job.activeRunId&&runs.get(job.activeRunId)?{activeRun:copy(runs.get(job.activeRunId))}:{})}
+      if(rights&&!rights.reads(job.ownerSessionId))failure('job-not-found')
+      if(operation==='view')return {job:shown(job,a),...(job.activeRunId&&runs.get(job.activeRunId)?{activeRun:shownRun(runs.get(job.activeRunId),job,a)}:{})}
       const offset=args.offset??0,limit=args.limit??20
       if(!Number.isSafeInteger(offset)||offset<0||!Number.isSafeInteger(limit)||limit<1||limit>100)failure('invalid-page')
       const rows=[...runs.entries()].map(([,r])=>r).filter(r=>r.jobId===job.id).sort((x,y)=>y.startedAt-x.startedAt)
-      return {runs:copy(rows.slice(offset,offset+limit)),total:rows.length,nextOffset:offset+limit<rows.length?offset+limit:null}
+      return {runs:rows.slice(offset,offset+limit).map(r=>shownRun(r,job,a)),total:rows.length,nextOffset:offset+limit<rows.length?offset+limit:null}
     }
     if(operation==='models') {
       const discover=deps.models??adapters.models
+      if(rights&&!rights.writes(a.ownerSessionId))failure('access-denied')
       if(typeof discover!=='function')failure('model-discovery-unavailable')
       return discover(a.ownerSessionId,args.provider,a.signal)
     }
@@ -92,16 +110,17 @@ export function createEngine(ctx,deps) {
     const receipt=receiptFor(a,operation,args)
     if(receipt.old)return operationResult(receipt.old,true)
     let prepared
-    if(operation==='create')prepared=await validate(args.spec,a)
+    const mayUse=job=>assertMay(operation,args,a,job)
+    if(operation==='create')prepared=await validate(args.spec,a,undefined,mayUse)
     else {
-      const job=jobOf(args.id,a,operation==='delete');assertEditor(job,a)
+      const job=jobOf(args.id,a,operation==='delete');assertEditor(job,a);mayUse(job)
       if(args.expectedRevision!==job.revision)failure('revision-conflict-refresh-required')
       if(operation==='edit') {
         const patch=schema.patch.parse(args.patch)
         const fields=Object.keys(patch)
         if(!fields.length)failure('empty-patch')
         const full=Object.fromEntries(Object.keys(schema.spec.shape).map(k=>[k,copy(job[k])]))
-        const checked=await validate({...full,...patch}, {...a,ownerSessionId:job.ownerSessionId},job.id)
+        const checked=await validate({...full,...patch}, {...a,ownerSessionId:job.ownerSessionId},job.id,mayUse)
         prepared={...checked,ownerSessionId:job.ownerSessionId,createdAt:job.createdAt,cursorBySession:job.cursorBySession,
           ...(job.activeRunId?{activeRunId:job.activeRunId}:{}),...(job.reusedSessionId?{reusedSessionId:job.reusedSessionId}:{}),
           ...(job.lastStartedAt!==undefined?{lastStartedAt:job.lastStartedAt}:{}),revision:job.revision+1}
@@ -112,7 +131,10 @@ export function createEngine(ctx,deps) {
       const duplicate=receiptFor(a,operation,args)
       if(duplicate.old)return operationResult(duplicate.old,true)
       if(operations.size>=10000)failure('operation-ledger-full')
+      rights?.renew()
       const current=operation==='create'?undefined:jobOf(args.id,a,operation==='delete')
+      const recheck=()=>assertMay(operation,args,a,...[current,prepared].filter(Boolean))
+      recheck()
       if(current){assertEditor(current,a);if(current.revision!==args.expectedRevision)failure('revision-conflict-refresh-required')}
       if(operation==='create'&&([...jobs.entries()].filter(([,j])=>!j.deleted).length>=200||jobs.size>=10000))failure('job-capacity-reached')
       if(operation==='run'&&current.activeRunId)failure('job-already-running')
@@ -122,7 +144,7 @@ export function createEngine(ctx,deps) {
       let settleSetters
       if(operation==='create')await setters.create(prepared,acting)
       if(operation==='edit') {
-        settleSetters=await setters.edit(current,acting,Object.keys(args.patch).length===1&&args.patch.active===false)
+        settleSetters=await setters.edit(current,acting,pauses(operation,args))
         if(!settleSetters)refuseEdit()
       }
       const record={signature:receipt.signature,ownerSessionId:a.ownerSessionId,workspaceId:a.workspaceId,kind:operation,createdAt:now(),status:'reserved',
@@ -130,6 +152,7 @@ export function createEngine(ctx,deps) {
       await put(operations,receipt.key,record)
       let result
       try {
+        rights?.renew();recheck()
         a.signal.throwIfAborted();authority.workspace(a.ownerSessionId,{workspaceId:a.workspaceId,workspaceCreatedAt:a.workspaceCreatedAt})
         if(operation==='create'||operation==='edit') {
           await put(jobs,prepared.id,schema.job.parse(prepared))

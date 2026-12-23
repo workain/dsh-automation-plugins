@@ -7,6 +7,7 @@ import {createWorkerHost} from './worker-host.js'
 import {createFacts,progressProjection} from './facts.js'
 import {createActions} from './actions.js'
 import {uiCatalog} from './ui-catalog.js'
+import {createRights} from './rights.js'
 import {openSetters} from './setters.js'
 
 export const name='extended-schedules'
@@ -52,15 +53,17 @@ function markMethod(native,Class,method) {
   native.Remote(method)(Class.prototype[method],{kind:'method',name:method,static:false,private:false,addInitializer(fn){initializers.push(fn)}})
   return instance=>{for(const initialize of initializers)initialize.call(instance)}
 }
-async function bootstrap(ctx,signal) {
+async function bootstrap(ctx,signal,rights) {
   signal.throwIfAborted()
+  const seesWorkspace=id=>rights?rights.seesWorkspace(id):ctx.remoteAccess.allows({kind:'workspace',id})
+  const sees=id=>rights?rights.sees(id):ctx.remoteAccess.allows({kind:'session',id})
   const archived=new Set(ctx.workspaceRegistry.archivedSessionIds)
-  const workspaces=ctx.workspaceRegistry.list().filter(w=>ctx.remoteAccess.allows({kind:'workspace',id:w.id}))
-  const ids=[...new Set(workspaces.flatMap(w=>w.sessionIds))].filter(id=>!archived.has(id)&&ctx.remoteAccess.allows({kind:'session',id})).slice(0,1000)
+  const workspaces=ctx.workspaceRegistry.list().filter(w=>seesWorkspace(w.id))
+  const ids=[...new Set(workspaces.flatMap(w=>w.sessionIds))].filter(id=>!archived.has(id)&&sees(id)).slice(0,1000)
   const records=ids.length?await ctx.sessionQuery.filterSessions([{kind:'id',values:ids}],signal):[]
-  signal.throwIfAborted()
+  signal.throwIfAborted();rights?.renew()
   const roots=new Map(records.filter(r=>r.header.origin!=='subagent'&&r.formatStatus!=='migration-required').map(r=>[r.header.id,r]))
-  return {workspaces:workspaces.map(w=>({id:w.id,title:w.name??w.path,sessions:w.sessionIds.filter(id=>roots.has(id)).map(sessionId=>{
+  return {workspaces:workspaces.map(w=>({id:w.id,title:w.name??w.path,sessions:w.sessionIds.filter(id=>roots.has(id)&&sees(id)).map(sessionId=>{
     const row=roots.get(sessionId),agent=ctx.agents.get(sessionId)
     return {sessionId,title:row.title??sessionId,status:agent?.status??'not-resident'}
   })})),nativeClock:{extended:typeof ctx.schedule.registerTimedSource==='function'},truncated:ids.length>=1000,
@@ -132,14 +135,17 @@ export async function apply(ctx) {
       }
       async invoke(payload) {
         const invocation=this.ctx.invocation
-        if(!invocation||invocation.peer.principal?.kind!=='owner')throw new native.RemoteError('extended-schedules/owner-required','Only the authenticated owner may manage extended schedules through the UI.')
+        const kind=invocation?.peer.principal?.kind
+        if(kind!=='owner'&&kind!=='tenant')throw new native.RemoteError('extended-schedules/owner-required','Only the authenticated owner or a person of the organization may manage extended schedules through the UI.')
+        // The Gateway has only decided that this person may call the page at all. The owner may do everything.
+        const rights=kind==='owner'?undefined:createRights(this.ctx,invocation)
         try {
           if(typeof payload!=='string'||Buffer.byteLength(payload)>65536)failure('invalid-request-size')
           const request=native.z.object({operation:native.z.string().max(32),ownerSessionId:schema.id.optional(),args:native.z.record(native.z.string(),native.z.unknown()).default({})}).strict().parse(JSON.parse(payload))
           const signal=invocation.signal
-          if(request.operation==='bootstrap')return JSON.stringify(await bootstrap(this.ctx,signal))
-          if(request.operation==='catalog')return JSON.stringify(uiCatalog({jobs,runs,authority},signal))
-          return JSON.stringify(await engine.invoke(request.operation,request.args,{kind:'human',ownerSessionId:request.ownerSessionId,invocation,signal}))
+          if(request.operation==='bootstrap')return JSON.stringify(await bootstrap(this.ctx,signal,rights))
+          if(request.operation==='catalog')return JSON.stringify(uiCatalog({jobs,runs,authority,rights},signal))
+          return JSON.stringify(await engine.invoke(request.operation,request.args,{kind:'human',ownerSessionId:request.ownerSessionId,invocation,signal,...(rights?{rights}:{})}))
         } catch(error) {
           throw new native.RemoteError('extended-schedules/request-failed',String(error.message).slice(0,2048),{code:error.code??'request-failed'})
         }
