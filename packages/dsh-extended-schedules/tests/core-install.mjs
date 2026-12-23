@@ -10,6 +10,9 @@ const fixture = name => fileURLToPath(new URL('./fixtures/' + name, import.meta.
 /** Compiled `@deepseek-ai/dsh-schedule` of core build 53, and its generated Remote face. */
 export const CORE_53 = { index: fixture('schedule-core-53.js'), face: fixture('schedule-face-core-53.js') };
 
+/** The same of core build 54. Its Remote face is that of build 53. */
+export const CORE_54 = { index: fixture('schedule-core-54.js'), face: CORE_53.face };
+
 /**
  * The real installation with other compiled schedule files; every other package is linked. Removed at process exit.
  */

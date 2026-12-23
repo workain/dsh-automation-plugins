@@ -6,9 +6,15 @@ export const NATIVE_VERSION = '0.2.2-rc.5';
 export const isNativeVersion = version => version === NATIVE_VERSION || /^0\.2\.2-rc\.5-workain\.(?:0|[1-9]\d*)$/.test(version);
 export const NATIVE_HASH = 'f06a57f6fd5d7b0d2666b4d1b1a27d96aa3035a66de40ad2fc9cef3eba580040';
 // The closed list of compiled schedule files this transform was tested with, never a pattern: the first for core
-// builds up to 52, the second for build 53, where a timer records who set it (harness-control#2878).
-export const NATIVE_HASHES = [NATIVE_HASH, 'c4a8ef73d5101b893fc2e7e2f48b8b92c310730313328a2fe8257ba75405e2fb'];
-// The generated Remote face of the same two builds. It changes with each of them, because it holds source line numbers.
+// builds up to 52, the second for build 53, where a timer records who set it (harness-control#2878), the third for build
+// 54, where a turn that only reminders started is recorded too.
+export const NATIVE_HASHES = [
+  NATIVE_HASH,
+  'c4a8ef73d5101b893fc2e7e2f48b8b92c310730313328a2fe8257ba75405e2fb',
+  '71079bfc843afd8bd7282784219df7f9f2914b57e9decf1b4c704de502b3a44c',
+];
+// The generated Remote face of the same builds; builds 53 and 54 share one. It holds source line numbers, so an edit of
+// the service's own source file changes it.
 export const NATIVE_FACE_HASHES = [
   '2ae54ae911cf1e454873f15c95c7e4162f21588703acdc6c7275847e5667f831',
   '64af0dbf9c8e3b86827431ba328f89caef0970f2a944db1b71db7e3d77331263',

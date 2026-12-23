@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { apply } from '../runtime-v030/clock-loader.js';
-import { CORE_53, installWithSchedule } from './core-53-install.mjs';
+import { CORE_53, installWithSchedule } from './core-install.mjs';
 
 for (const [name, changed, cause] of [
   ['compiled schedule file', 'index', 'Unsupported installed dependency artifact: @deepseek-ai/dsh-schedule'],
