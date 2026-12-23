@@ -2,7 +2,7 @@
 // Nothing here calls the messenger's tools. If one of these fails after an update of dsh, children are created or shown wrongly.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { cpSync, rmSync } from 'node:fs'
+import { rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { startRealHost, until } from './real-host.mjs'
 import { createUserMessage, load } from './workain-host.mjs'
@@ -21,10 +21,8 @@ const unit = { key: KEY, stateVersion: 1, stateSchema: z.object({ inherited: z.n
   wire: { viewSchema: z.object({ parent: z.string() }).nullable(), view: ({ parent }) => parent === null ? null : { parent } } }
 const start = (t, options = {}) => startRealHost(t, { tenancy: false, permissions: true, ...options, mount: async (ctx) => { await ctx.sessionProjections.register(unit); await options.mount?.(ctx) } })
 /** The files as a kill leaves them, for a new Host. */
-async function killed(t, h, change = () => {}) {
-  const home = `${h.root}-after`
-  cpSync(h.root, home, { recursive: true })
-  t.after(() => rmSync(home, { recursive: true, force: true }))
+async function killed(h, change = () => {}) {
+  const home = h.copy()
   await h.stop(); await change(home)
   return home
 }
@@ -44,7 +42,7 @@ test('contract: a plugin record is stored, and a cache row written right after i
   const h = await start(t), a = await h.session('a')
   const seq = appendPluginRecord(a.session, RECORD, { parent: 'p' })
   await h.ctx.sessionProjectionCache.write(a.session)
-  const next = await start(t, { home: await killed(t, h) })
+  const next = await start(t, { home: await killed(h) })
   assert.deepEqual(await row(next, 'a'), { parent: 'p' })
   const event = (await stored(next, 'a')).events[seq]
   assert.deepEqual([event.type, event.ignorable, event.data], [RECORD, true, { parent: 'p' }])
@@ -56,13 +54,13 @@ test('contract: a killed Host leaves a session without a row, and the stored log
   await h.ctx.sessionProjectionCache.write(a.session)
   appendPluginRecord(a.session, RECORD, { parent: 'p' })
   assert.equal(await h.ctx.sessions.flush(a.session), true)
-  const home = await killed(t, h), next = await start(t, { home })
+  const home = await killed(h), next = await start(t, { home })
   assert.equal(await row(next, 'a') ?? null, null, 'the row is older than the record')
   const { header, inherited, events } = await stored(next, 'a')
   next.ctx.sessionProjectionCache.coldSnapshot(header, inherited, events)
   await until(async () => (await row(next, 'a'))?.parent === 'p', 'the row')
   assert.equal(next.ctx.agents.get('a'), undefined, 'nothing was started')
-  const last = await start(t, { home: await killed(t, next, clearCache) })
+  const last = await start(t, { home: await killed(next, clearCache) })
   assert.equal(await row(last, 'a'), undefined, 'the cache was cleared')
   const again = await stored(last, 'a')
   last.ctx.sessionProjectionCache.coldSnapshot(again.header, again.inherited, again.events)
@@ -73,7 +71,7 @@ test('contract: after a kill in a turn observeSession adds events that are not s
   const h = await start(t), a = await h.session('a')
   a.session.append('turn/start', { turn: 1 })
   await h.ctx.sessions.flush(a.session)
-  const next = await start(t, { home: await killed(t, h) })
+  const next = await start(t, { home: await killed(h) })
   const { events } = await stored(next, 'a')
   assert.equal(events.at(-1).type, 'turn/start')
   const seen = await next.ctx.sessionQuery.observeSession('a')
@@ -127,7 +125,7 @@ test('contract: a message that waits in the queue when the Host is killed does n
   const h = await start(t), a = await h.session('a')
   a.send(createUserMessage({ content: [{ type: 'text', text: 'waits' }], source: { kind: 'user' } }), 'next-turn', false)
   await h.ctx.sessions.flush(a.session)
-  const next = await start(t, { home: await killed(t, h) }), again = await next.session('a', true)
+  const next = await start(t, { home: await killed(h) }), again = await next.session('a', true)
   await new Promise(resolve => setTimeout(resolve, 200))
   assert.deepEqual([again.status, again.inbox.nextTurn.length, next.events(again, 'turn/start').length], ['idle', 1, 0])
   next.play('a', 'done'); say(again, 'next'); await turns(next, again, 1)
