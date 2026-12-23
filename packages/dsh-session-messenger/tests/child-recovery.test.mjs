@@ -207,6 +207,23 @@ test('a child that lost its ledger row acts for nobody until a person writes the
   assert.equal(reason(await child(h, c, {}, byPerson(member))), 'depth-limit')
 })
 
+test('whoever a child without its ledger row still knows must be allowed to act, also where its turns lead', async (t) => {
+  const { h, c } = await withChild(t), d = await h.session('d')
+  for (const [key, row] of h.table('operations').entries()) if (row.sessionId === c.id) await h.table('operations').deleteMany([key])
+  // The only trace of the admin is a message that a plugin queued in the child in their name.
+  assert.equal((await use(h, c, SEND, { sessionId: 'a', message: 'x' }, { ...byPerson(admin), via: 'x', cause: { sessionId: 'a', turn: 1 } })).status, 'accepted')
+  assert.equal(reason(await use(h, c, SEND, { sessionId: 'a', message: 'x' }, OWNER)), 'no-identity', 'a turn that nobody signed')
+  const [{ data: { turn } }] = h.events(c, 'turn/start').slice(-1), from = { sessionId: c.id, turn }
+  assert.equal((await use(h, d, SEND, { sessionId: 'a', message: 'x' }, byPerson(member))).status, 'accepted')
+  const timer = tool => use(h, d, tool, tool === SEND ? { sessionId: 'a', message: 'x' } : { operationId: undefined }, { kind: 'schedule', setBy: [from] })
+  const queued = tool => use(h, d, tool, tool === SEND ? { sessionId: 'a', message: 'x' } : { operationId: undefined }, { ...byPerson(member), via: 'x', cause: from })
+  const LIST = 'list_workspace_sessions'
+  assert.deepEqual([reason(await timer(SEND)), reason(await queued(SEND))], ['timer-people-not-found', 'message-without-record'])
+  assert.deepEqual([(await timer(LIST)).refused, (await queued(LIST)).refused], [undefined, undefined])
+  h.policy({ workspaceId: ORG, owner: ADMIN, members: { [ADMIN]: 'admin', [MEMBER]: 'member' }, noPerson: { default: 'allow' }, stoppedPeople: [ADMIN] })
+  for (const act of [timer, queued]) for (const tool of [LIST, SEND]) assert.equal(reason(await act(tool)), 'person-stopped')
+})
+
 test('a child that is archived longer than receipts are kept and then restored has lost its row', async (t) => {
   let ahead = 0
   const system = Date.now, { h, a, c, id } = await withChild(t, { now: () => system() + ahead, limits: { receiptDays: 7 } })
