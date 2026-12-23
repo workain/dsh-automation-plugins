@@ -30,6 +30,13 @@ const { default: SandboxPolicy } = await load('@deepseek-ai/dsh-sandbox-policy')
 const { default: LocalSandbox } = await load('@deepseek-ai/dsh-sandbox-local')
 const { default: NodePtcRuntime } = await load('@deepseek-ai/dsh-ptc-runtime-node')
 const ptcExecutor = await load('@deepseek-ai/dsh-tool-executor-ptc')
+const { default: SandboxBash } = await load('@deepseek-ai/dsh-bash-sandbox')
+const { default: ApprovalService } = await load('@deepseek-ai/dsh-user-approval')
+const { default: PermissionPresets } = await load('@deepseek-ai/dsh-permission-presets')
+const { default: SessionProjectionCache } = await load('@deepseek-ai/dsh-session-projection-cache')
+/** The presets as dsh's base bundle configures them. */
+const PRESETS = { 'read-only': { sandbox: 'read-only', approval: 'ask' }, 'workspace-write': { sandbox: 'workspace-write', approval: 'ask' },
+  'danger-full-access': { sandbox: 'danger-full-access', approval: 'never' } }
 
 export const FOREVER = Symbol('forever')
 let calls = 0
@@ -88,6 +95,7 @@ class Played extends LlmAdapter {
   }
 }
 
+/** @param options.permissions mounts dsh's sandbox, approvals, permission presets and the stored projections of its session list. */
 export async function startRealHost(t, options = {}) {
   const model = new Played()
   const h = await startHost(t, { ...options, stack: async ({ ctx, root, own }) => {
@@ -105,7 +113,14 @@ export async function startRealHost(t, options = {}) {
     await ctx.plugin(LocalJobRegistry, {})
     await ctx.plugin(toolJobs, options.jobs ?? {})
     await ctx.plugin(LocalSubprocess, {})
-    await ctx.plugin(LocalBash, { cwd: root })
+    if (options.permissions) {
+      await ctx.plugin(SessionProjectionCache, { writeEveryEvents: 1000, writeIntervalMs: 60000 })
+      await ctx.plugin(SandboxPolicy, { mode: 'workspace-write', workspaceRoot: root })
+      await ctx.plugin(LocalSandbox, {})
+      await ctx.plugin(SandboxBash, { cwd: root })
+      await ctx.plugin(ApprovalService, { policy: 'ask' })
+      await ctx.plugin(PermissionPresets, { presets: PRESETS })
+    } else await ctx.plugin(LocalBash, { cwd: root })
     await ctx.plugin(ShellEnv, { dshHome: root })
     await ctx.plugin(toolBash, {})
     await ctx.plugin(SubagentRuntime, {})
