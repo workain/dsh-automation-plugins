@@ -25,6 +25,11 @@ const { default: LocalBash } = await load('@deepseek-ai/dsh-bash-local')
 const ShellEnv = await load('@deepseek-ai/dsh-shell-env')
 const toolBash = await load('@deepseek-ai/dsh-tool-bash')
 const toolSubagent = await load('@deepseek-ai/dsh-tool-subagent')
+const toolSubagentControl = await load('@deepseek-ai/dsh-tool-subagent-control')
+const { default: SandboxPolicy } = await load('@deepseek-ai/dsh-sandbox-policy')
+const { default: LocalSandbox } = await load('@deepseek-ai/dsh-sandbox-local')
+const { default: NodePtcRuntime } = await load('@deepseek-ai/dsh-ptc-runtime-node')
+const ptcExecutor = await load('@deepseek-ai/dsh-tool-executor-ptc')
 
 export const FOREVER = Symbol('forever')
 let calls = 0
@@ -43,10 +48,12 @@ export async function until(test, what = 'something') {
 /**
  * The model: every step of a session is the next entry of its list, or the text "done".
  * An entry is a text, a list of calls `[name, args, id?]`, or FOREVER.
- * A subagent has no list. It answers when the test releases it.
+ * A subagent has none. `child(sessionId, n)` may answer its step number `n`; otherwise it ends when the test releases it.
  */
 class Played extends LlmAdapter {
   steps = new Map()
+  child = () => undefined
+  asked = new Map()
   requests = []
   roots = new Set()
   released = Promise.withResolvers()
@@ -54,11 +61,17 @@ class Played extends LlmAdapter {
 
   async *stream({ sessionId, messages, signal }) {
     this.requests.push({ sessionId, messages })
-    const step = this.steps.get(sessionId)?.shift() ?? 'done'
     const stopped = new Promise((_, reject) => { signal?.addEventListener('abort', () => { reject(signal.reason) }, { once: true }) })
     stopped.catch(() => {})
-    if (step === FOREVER) await stopped
+    let played
     if (!this.roots.has(sessionId)) {
+      const count = (this.asked.get(sessionId) ?? 0) + 1
+      this.asked.set(sessionId, count)
+      played = await Promise.race([this.child(sessionId, count), stopped])
+    }
+    const step = played ?? this.steps.get(sessionId)?.shift() ?? 'done'
+    if (step === FOREVER) await stopped
+    if (!this.roots.has(sessionId) && played === undefined) {
       this.waiting++
       try { await Promise.race([this.released.promise, stopped]) } finally { this.waiting-- }
     }
@@ -82,7 +95,7 @@ export async function startRealHost(t, options = {}) {
     ctx.llm.registerAdapter(['played'], model)
     await ctx.plugin(SystemPrompt, {})
     await ctx.plugin(ToolsService, {})
-    await ctx.plugin(nativeExecutor)
+    if (!options.runCode) await ctx.plugin(nativeExecutor)
     await ctx.plugin(LocalFileSystem, {})
     await ctx.plugin(WorkingDirectory, { defaultDirectory: root })
     await ctx.plugin(persistence, { root: join(root, 'sessions') })
@@ -98,6 +111,14 @@ export async function startRealHost(t, options = {}) {
     await ctx.plugin(SubagentRuntime, {})
     await ctx.plugin(spawnInProcess, {})
     await ctx.plugin(toolSubagent, { provider: 'spawn' })
+    await ctx.plugin(toolSubagentControl, {})
+    if (options.runCode) {
+      await ctx.plugin(SandboxPolicy, { mode: 'danger-full-access', workspaceRoot: root })
+      await ctx.plugin(LocalSandbox, {})
+      await ctx.plugin(NodePtcRuntime, {})
+      await ctx.plugin(ptcExecutor, {})
+    }
+    await options.mount?.(ctx)
     const open = async (id, resume) => {
       model.roots.add(id)
       const { agent } = resume ? await ctx.agents.resume({ resumeSessionId: id, agentOptions: MODEL })

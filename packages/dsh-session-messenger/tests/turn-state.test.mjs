@@ -13,7 +13,7 @@ test('turn projection tracks only current-turn relays and preserves identity for
   assert.equal(p.apply(initial, { type: 'tool/result' }), initial)
   const started = start(initial)
   const got = say(started, relay, 'message1')
-  assert.deepEqual(got, { ...initial, active: true, turn: 1, relays: [{ id: 'message1', ledgered: false }] })
+  assert.deepEqual(got, { ...initial, active: true, turn: 1, relays: [{ id: 'message1', ledgered: false, known: true, origin: null }] })
   assert.deepEqual(started.relays, [])
   const mixed = say(got, { kind: 'user' })
   assert.deepEqual(mixed.authors, [{ from: 'local' }]); assert.deepEqual(mixed.relays, got.relays); assert.deepEqual(got.authors, [])
@@ -48,7 +48,7 @@ test('`via` with any value is not a person writing, context names nobody, a repl
   assert.equal(say(started, { kind: 'runtime-context' }), started)
   assert.equal(say(started, signed('1'), 'x', { surfaceOp: { replace: 1 } }), started)
   // A kind that is not on the list is like an agent's message that no row explains, whatever it says about a row.
-  for (const more of [{}, { ledgered: true }]) assert.deepEqual(say(started, { kind: 'something-new', ...more }).relays, [{ id: 'message', ledgered: false }])
+  for (const more of [{}, { ledgered: true }]) assert.deepEqual(say(started, { kind: 'something-new', ...more }).relays, [{ id: 'message', ledgered: false, known: false, origin: null }])
   assert.deepEqual(say(started, { kind: 'user-question-reply' }).authors, [{ from: 'reply' }])
 })
 
@@ -85,7 +85,13 @@ test('a schedule that fired is told from the note about a change by the queue it
 test('copied history starts no work of this session', () => {
   const events = [[3, 'job/registered', { jobId: 'bash-1', owner: 'a', toolCall: { rootCallId: 'c' } }], [4, 'subagent/catalog', { childId: 'child', mode: 'continuable' }]]
   for (const [inherited, expected] of [[5, 0], [3, 2]]) {
-    const open = p.apply(start(p.init({ id: 'a' }, inherited)), { type: 'tool/call', data: { callId: 'c', name: 'subagent' } })
+    const open = p.apply(start(p.init({ id: 'a' }, inherited)), { type: 'tool/call', seq: 2, data: { callId: 'c', name: 'subagent' } })
     assert.equal(events.reduce((state, [seq, type, data]) => p.apply(state, { seq, type, data }), open).work.length, expected)
   }
+})
+
+test('a shortened copy of an earlier result ends no call that is open', () => {
+  const open = p.apply(start(), { type: 'tool/call', seq: 2, data: { callId: 'c', name: 'subagent' } }), data = { message: { toolCallId: 'c', isError: false } }
+  assert.equal(p.apply(open, { type: 'tool/result', seq: 3, data, surfaceOp: { replace: 1 } }), open)
+  assert.deepEqual(p.apply(open, { type: 'tool/result', seq: 3, data, surfaceOp: 'append' }).calls, [])
 })

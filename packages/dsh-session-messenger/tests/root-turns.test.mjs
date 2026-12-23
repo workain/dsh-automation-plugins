@@ -257,3 +257,30 @@ test('counts of a request stay as long as the receipts', async (t) => {
   assert.equal(h.table('receipts').size, 1)
   assert.equal(await pass(h, h.b, h.a), 'no-identity', 'a turn that outlives its message acts for nobody')
 })
+
+test('a person who joins a request starts new counts for messages, but not for the sessions that the next session creates', async (t) => {
+  const h = await ready(t, { limits: { createsPerRootTurn: 2 } })
+  h.turn(h.a, byPerson(member)); const first = `a#${h.turns.get('a')}`
+  await pass(h, h.a, h.b); h.message(h.b, byPerson(member)); const joined = `b#${h.turns.get('b')}`
+  await pass(h, h.b, h.c)
+  const row = [...h.table('receipts').entries()].map(([, value]) => value).find(({ sender }) => sender === 'b')
+  assert.deepEqual([row.rootTurns, [...row.createRootTurns].sort(), row.counted], [[joined], [first, joined].sort(), undefined])
+  assert.equal(code(await h.call(h.a, 'create')), 'completed'); assert.equal(code(await h.call(h.c, 'create')), 'completed')
+  assert.equal(code(await h.call(h.c, 'create')), 'create-limit', 'the request in a has used up its two')
+  // Rows without the new field, from before it existed, still count what they say.
+  for (const [key, { createRootTurns, ...rest }] of h.table('receipts').entries()) await h.table('receipts').put(key, rest)
+  later(); assert.equal(code(await h.call(h.c, 'create')), 'completed')
+  // A message whose turn has the same counts for both does not repeat them.
+  h.turn(h.c, byPerson(member)); await pass(h, h.c, h.a)
+  assert.equal([...h.table('receipts').entries()].some(([, value]) => value.sender === 'c' && 'createRootTurns' in value), false)
+})
+
+test('a message or a session that was refused after its row was written does not count', async (t) => {
+  const h = await ready(t, { limits: { createsPerRootTurn: 1 } })
+  h.turn(h.a, byPerson(member)); await round(h, [h.a, h.b])
+  const refuse = async (name, more = () => true) => { for (const [key, row] of h.table(name).entries()) if (more(row)) await h.table(name).put(key, { ...row, status: 'rejected' }) }
+  later(); assert.notEqual(await pass(h, h.b, h.a), 'accepted')
+  await refuse('receipts', row => row.counted); assert.equal(await pass(h, h.b, h.a), 'accepted')
+  assert.equal(code(await h.call(h.a, 'create')), 'completed'); assert.equal(code(await h.call(h.a, 'create')), 'create-limit')
+  await refuse('operations'); assert.equal(code(await h.call(h.a, 'create')), 'completed')
+})

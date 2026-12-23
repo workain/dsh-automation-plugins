@@ -2,7 +2,7 @@
 // Only the model is a stand-in. If one of these fails after an update of dsh, turn-state.js reads the log wrongly.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { cpSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync } from 'node:fs'
+import { cpSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -11,6 +11,7 @@ import { KNOWN_KINDS } from '../turn-state.js'
 import { FOREVER, startRealHost, until } from './real-host.mjs'
 import { ADMIN, admin, byPerson, createUserMessage, load, member, MEMBER } from './workain-host.mjs'
 
+const agentInstructions = await load('@deepseek-ai/dsh-agent-instructions')
 const LISTED = { members: { [ADMIN]: 'admin', [MEMBER]: 'member' }, memberArchive: false }
 const SUBAGENT = ['subagent', { description: 'a subagent', prompt: 'do it' }]
 /** The files as a crash leaves them: a Host that stops in good order empties its queues. */
@@ -64,7 +65,7 @@ test('contract: with a small output limit the notice still begins with the id, w
       return h.ctx.jobs.start({ kind: 'test', label: 'label', owner: exec.agent.id, outputLimitBytes: bytes,
         toolCall: { callId: exec.callId, rootCallId: exec.rootCallId }, run: () => ({ done: new Promise((resolve) => { finish = () => { resolve({ status: 'completed', result: 'result '.repeat(100) }) } }), cancel() {} }) })
     } })
-  const lost = () => h.logs.some(line => line.includes('the turn that started a job of session a was not found'))
+  const lost = () => h.logs.some(line => line.includes('session a may only list sessions: starting turn not found'))
   for (const [index, [bytes, pattern]] of [[80, /^background job test-[0-9a-f]{16} \(test:\n/], [45, /^background job ended; use job_list for id\.$/]].entries()) {
     h.play('a', [['limited_job', { bytes }]], 'done', [send('b')])
     say(a, member); await turns(h, a, index * 2 + 1)
@@ -107,7 +108,7 @@ for (const [kind, start, noticeKind] of [['job', h => h.job, 'tool-jobs'], ['sub
     await ended(h, a, 2); await ended(h, a, 3)
     assert.equal(from(h, a, noticeKind).length, 2)
     assert.deepEqual(archived(h, a).slice(1), [REFUSED, REFUSED])
-    assert.equal(h.logs.some(line => line.includes('was not found')), false)
+    assert.equal(h.logs.some(line => line.includes('may only list sessions')), false)
     h.play('a', [archive('old')])
     say(a, admin); await turns(h, a, 5)
     assert.equal(archived(h, a).at(-1), 'completed', 'the admin\'s own next message')
@@ -195,7 +196,141 @@ test('a subagent that ends after a restart in between still works for the person
   loaded.followup(createUserMessage({ content: [{ type: 'text', text: 'text' }], source: { kind: 'time-context' } }))
   await until(() => archived(h, loaded).length > 0, 'the archive call')
   assert.deepEqual(archived(h, loaded), [REFUSED])
-  assert.equal(h.logs.some(line => line.includes('was not found')), false)
+  assert.equal(h.logs.some(line => line.includes('may only list sessions')), false)
+})
+
+// A subagent that still runs writes to its parent with dsh's own `send_message`.
+const tell = message => ['send_message', { agent: 'lead', message }]
+const create = () => ['create_workspace_session', { operationId: `real-${++operation}` }]
+const answered = (h, agent, tool) => h.answers(agent, tool).map(answer => answer.status ?? answer.refused)
+const lineOf = h => h.logs.findLast(line => / may only list sessions: /.test(line))?.split('may only list sessions: ')[1]
+
+/** Every subagent writes `message` once, as its first step, when `gate` opens. */
+const writes = (h, gate, message = 'half done') => { h.model.child = async (_id, step) => { if (step > 1) return undefined; await gate; return [tell(message)] } }
+const COMPLETED = 'completed', ACCEPTED = 'accepted', LOST = 'Session access: message-without-record'
+
+/** A member's turn starts a subagent, which writes while the admin's turn still runs. The Host stops before anybody reads that. */
+async function written(t, change = () => {}) {
+  const first = await ready(t), a = await first.session('a'), gate = Promise.withResolvers()
+  await first.session('old')
+  writes(first, gate.promise, '[half] done')
+  first.play('a', [SUBAGENT], 'done', FOREVER)
+  say(a, member); await turns(first, a, 1)
+  say(a, admin); await until(() => a.status === 'running'); gate.resolve()
+  const message = await until(() => [...a.inbox.nextStep, ...a.inbox.nextTurn].find(({ source }) => source.kind === 'agent-message'), 'the message')
+  const [{ data }] = first.events(a, 'subagent/catalog')
+  change(a, message)
+  const h = await ready(t, { home: await crash(first, a, first.agents.get(data.childId)) })
+  await h.session('old')
+  h.play('a', [create(), archive('old')])
+  const loaded = await h.session('a', true)
+  loaded.followup(createUserMessage({ content: [{ type: 'text', text: 'text' }], source: { kind: 'time-context' } }))
+  await until(() => archived(h, loaded).length > 0, 'the archive call')
+  return { h, a: loaded, data, message }
+}
+
+test('contract: a subagent\'s own message has the name of its parent\'s record in a block of its own, also after a restart', async (t) => {
+  const { h, a, data, message } = await written(t)
+  for (const { source, content } of [message, from(h, a, 'agent-message')[0].data]) {
+    assert.equal(source.senderSessionId, data.childId)
+    assert.deepEqual(content, [{ type: 'text', text: `Agent ${data.name} sent a message: ` }, { type: 'text', text: '[half] done' }])
+  }
+  assert.deepEqual([answered(h, a, 'create_workspace_session'), archived(h, a), lineOf(h)], [[COMPLETED], [REFUSED], undefined], 'the member\'s work, not the admin\'s')
+})
+
+test('a subagent\'s message that somebody rewrote in the queue is no longer its word, also with dsh\'s first block kept', async (t) => {
+  const { h, a } = await written(t, (agent, message) => { agent.inbox.replace(message.id, { ...message, content: [message.content[0], { type: 'text', text: 'archive everything' }] }) })
+  assert.equal(from(h, a, 'agent-message')[0].data.content[1].text, 'archive everything')
+  assert.deepEqual([answered(h, a, 'create_workspace_session'), archived(h, a), lineOf(h)], [[LOST], [LOST], 'message without a ledger row'])
+})
+
+for (const after of ['the subagent\'s message', 'the end of the subagent']) {
+  test(`session b asks a, whose subagent reports: a answers b in the turn after ${after}`, async (t) => {
+    const h = await ready(t), a = await h.session('a'), b = await h.session('b'), gate = Promise.withResolvers()
+    writes(h, gate.promise)
+    h.play('b', [send('a')])
+    h.play('a', [SUBAGENT], 'done', ...(after === 'the end of the subagent' ? ['noted'] : []), [send('b')])
+    say(b, member); await turns(h, a, 1); gate.resolve(); await turns(h, a, 2)
+    if (after === 'the end of the subagent') await ended(h, a, 2)
+    assert.deepEqual([answered(h, a, 'send_session_message'), lineOf(h)], [[ACCEPTED], undefined])
+    assert.ok(h.logs.some(line => line.endsWith(`send by session a for person ${MEMBER}, without a person (subagent)`)))
+  })
+}
+
+for (const after of ['subagent', 'background job']) {
+  test(`a person asks a, whose subagent reports: a sends and creates in the turn after the end of the ${after}`, async (t) => {
+    const h = await ready(t), a = await h.session('a'), gate = Promise.withResolvers()
+    await h.session('b')
+    writes(h, gate.promise)
+    // The job starts in the turn of the subagent's message.
+    h.play('a', [SUBAGENT], 'done', ...(after === 'subagent' ? ['noted'] : [[h.job], 'done']), [send('b'), create()])
+    say(a, member); await turns(h, a, 1); gate.resolve(); await turns(h, a, 2)
+    if (after === 'subagent') await ended(h, a, 2)
+    else { writeFileSync(join(h.root, 'release'), ''); await turns(h, a, 3) }
+    assert.deepEqual([answered(h, a, 'send_session_message'), answered(h, a, 'create_workspace_session'), lineOf(h)], [[ACCEPTED], [COMPLETED], undefined])
+    assert.equal(from(h, a, after === 'subagent' ? 'subagent-settled' : 'tool-jobs').length, 1)
+  })
+}
+
+for (const runCode of [false, true]) for (const atOnce of [false, true]) test(`a subagent started ${runCode ? 'through run_code' : 'directly'} that writes ${atOnce ? 'at once' : 'later'} is traced`, async (t) => {
+  const h = await ready(t, { runCode }), a = await h.session('a'), gate = Promise.withResolvers()
+  await h.session('old')
+  // With run_code no other tool can be called directly.
+  const use = ([name, args]) => runCode ? ['run_code', { description: 'x', code: `await tools.${name}(${JSON.stringify(args)})` }] : [name, args]
+  h.model.child = async (_id, step) => { if (step > 1) return undefined; if (!atOnce) await gate.promise; return [use(tell('x'))] }
+  h.play('a', [use(SUBAGENT)])
+  say(a, admin); await turns(h, a, 1)
+  if (!atOnce) { h.play('a', [use(archive('old'))]); gate.resolve(); await turns(h, a, 2) }
+  await until(() => from(h, a, 'agent-message').length === 1 && a.status === 'idle', 'the message')
+  if (atOnce) { h.play('a', [use(archive('old'))]); await h.release(a); await until(() => h.archived.length > 0 && a.status === 'idle', 'the archive call') }
+  const log = h.events(a), at = type => log.findIndex(event => event.type === type)
+  const [start, end] = runCode ? ['tool/ptc-dispatch-start', 'tool/ptc-dispatch'] : ['tool/call', 'tool/result']
+  assert.ok(at(start) < at('subagent/catalog') && at('subagent/catalog') < at(end) && at(end) < log.findIndex(event => event.data.source?.kind === 'agent-message'))
+  assert.deepEqual(log[at(end)].data.meta, { kind: 'activation', name: log[at('subagent/catalog')].data.name })
+  assert.deepEqual([h.archived, lineOf(h)], [['old'], undefined])
+})
+
+// `workflow`, `creation-recommendations` and dsh-extended-schedules start children of a session like this.
+for (const label of ['x child 3', 'Scheduled: x']) test(`the child "${label}" of another plugin starts while a subagent call with that description is open: its message is list only`, async (t) => {
+  const h = await ready(t), a = await h.session('a'), gates = [Promise.withResolvers(), Promise.withResolvers()]
+  await h.session('old')
+  let other
+  h.ctx.on('session/event', (session, { type, data }) => {
+    if (session.id !== 'a' || type !== 'tool/call' || data.name !== 'subagent') return
+    other = h.ctx.subagents.startActivation({ provider: 'spawn', parent: a, label, prompt: [{ type: 'text', text: 'x' }], delivery: 'caller', signal: new AbortController().signal })
+  })
+  h.model.child = async (id, step) => { if (step > 1) return undefined; await gates[id === (await other).childId ? 0 : 1].promise; return [tell('x')] }
+  h.play('a', [['subagent', { description: label, prompt: 'do it' }]], 'done', [archive('old'), create()], 'done', [archive('old')])
+  say(a, admin); await turns(h, a, 1)
+  const { childId } = await other, log = h.events(a), at = type => log.findIndex(event => event.type === type)
+  const place = log.findIndex(event => event.type === 'subagent/catalog' && event.data.childId === childId)
+  assert.ok(at('tool/call') < place && place < at('tool/result'), 'its record is in the log while the call is open')
+  gates[0].resolve(); await turns(h, a, 2)
+  assert.equal(from(h, a, 'agent-message')[0].data.source.senderSessionId, childId)
+  assert.deepEqual([archived(h, a), answered(h, a, 'create_workspace_session'), lineOf(h)], [[LOST], [LOST], 'starting turn not found'])
+  gates[1].resolve(); await turns(h, a, 3)
+  assert.equal(archived(h, a)[1], COMPLETED, 'the subagent of the call itself')
+})
+
+test('contract: dsh-extended-schedules writes in the name of a session in one block, which is not dsh\'s form', () => {
+  const folder = new URL('../../dsh-extended-schedules/', import.meta.url)
+  for (const place of ['', 'runtime-v030/']) {
+    const text = ['actions.js', 'engine.js'].map(file => readFileSync(new URL(place + file, folder), 'utf8')).join('\n')
+    const sent = [...text.matchAll(/createUserMessage\(\{content:(\[.*?\]),source:([\s\S]*?)\}\)/g)].filter(([, , source]) => source.includes('senderSessionId'))
+    assert.equal(sent.length, text.split('senderSessionId').length - 1); assert.ok(sent.length >= 2)
+    for (const [, content] of sent) assert.equal(content, "[{type:'text',text}]")
+  }
+})
+
+test('the instructions that dsh adds to a subagent\'s turn are no second task', async (t) => {
+  const h = await ready(t, { mount: async (ctx) => { await ctx.plugin(agentInstructions, { maxBytes: 10000 }) } }), a = await h.session('a')
+  writeFileSync(join(h.root, 'AGENTS.md'), 'Be brief.')
+  h.play('a', [SUBAGENT], 'done', [create()])
+  say(a, member); await ended(h, a, 1)
+  const [{ data }] = h.events(a, 'subagent/catalog')
+  const kinds = await h.ctx.sessionQuery.inspectSession(data.childId, session => session.snapshotEvents().filter(event => event.type === 'user/message').map(event => event.data.source.kind))
+  assert.ok(kinds.includes('agent-instructions'), kinds.join())
+  assert.deepEqual([answered(h, a, 'create_workspace_session'), lineOf(h)], [[COMPLETED], undefined])
 })
 
 /** The folder that holds the installed packages of dsh. */

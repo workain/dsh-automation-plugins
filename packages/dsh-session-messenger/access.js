@@ -1,6 +1,6 @@
 import { actorsOf, Refusal, vet } from './acting.js'
 import { noPersonPolicy } from './policy-file.js'
-import { hadOneTask, MAX_STEPS, turnAt } from './turn-state.js'
+import { hadOneTask, MAX_STEPS, origins, turnAt } from './turn-state.js'
 
 const session = id => ({ kind: 'session', id })
 /**
@@ -77,10 +77,10 @@ export function createAccess(ctx, { hostType, policies, readTurnState, receivedB
           })
           if (found) go(cause.sessionId, found, found)
         }
-        for (const { turn, child, at } of node.started) {
+        for (const { turn, child, at } of origins(node)) {
           if (turn === null) continue
           if (child !== null) await look(childKey(child, at), child, signal, session => ({
-            value: session.header.parentSession === id && hadOneTask(session, at), final: now() > at }))
+            value: session.header.parentSession === id ? hadOneTask(session, at) : null, final: now() > at }))
           const record = log.kept.find(other => other.turn === turn)
           if (record) go(id, log, record)
         }
@@ -99,8 +99,10 @@ export function createAccess(ctx, { hostType, policies, readTurnState, receivedB
     const state = readTurnState(agent.session)
     const turn = actorsOf(state, { sessionId: agent.id, host, policy, identity, now: now(),
       rowsOf: receivedBy, originOf, causeOf: cause => lookups.get(causeKey(cause))?.value,
-      oneTask: (child, at) => lookups.get(childKey(child, at))?.value ?? (lookups.has(childKey(child, at)) ? false : undefined) })
-    const people = turn.actors.map(actor => about(actor, () => vet(actor, { policy, identity, now: now() })))
+      oneTask: (child, at) => lookups.has(childKey(child, at)) ? lookups.get(childKey(child, at)).value ?? null : undefined })
+    const vetted = actor => about(actor, () => vet(actor, { policy, identity, now: now() }))
+    turn.behind.forEach(vetted)
+    const people = turn.actors.map(vetted)
     return { ...turn, host, policy, people }
   }
 
@@ -109,10 +111,10 @@ export function createAccess(ctx, { hostType, policies, readTurnState, receivedB
     const answers = acting.person ? [] : acting.sources.flatMap(source => acting.people.map(({ role }) =>
       noPersonPolicy(acting.policy, { source, operation: OPERATION[tool], role, workspaceId: target.workspaceId })))
     if (answers.includes('deny')) throw new Refusal(acting.policy.unknown ? 'policy-unavailable' : 'no-person-policy')
-    // A message that the ledger does not know, or a job, subagent or queued message whose turn is not found. Nobody
-    // knows whose work it is, so it lets the agent read, but not act in the owner's name.
-    if (acting.readOnly && !acting.person && tool !== 'list') {
-      for (const note of acting.notes) seldom('warn', note)
+    // Nobody knows whose work this turn is (acting.js says why), so the agent may see which sessions there are, but not
+    // act in the owner's name. The same holds for the turns that this one starts.
+    if (acting.why.length > 0 && !acting.person && tool !== 'list') {
+      for (const reason of acting.why) seldom('warn', `session ${agent.id} may only list sessions: ${reason}`)
       throw new Refusal('message-without-record')
     }
     for (const { principal, record } of acting.people) about(record, () => {
@@ -163,7 +165,6 @@ export function createAccess(ctx, { hostType, policies, readTurnState, receivedB
      */
     require(agent, tool, target, first = true) {
       const acting = logged(agent, tool, () => check(agent, tool, target))
-      if (first) for (const note of acting.notes) seldom('warn', note)
       if (first && !acting.person) {
         const line = `${tool} by session ${agent.id} for ${who(acting.people)}, without a person (${acting.shows.join(', ')})`
         // Only reads have no rate limit. Every other action is written each time.

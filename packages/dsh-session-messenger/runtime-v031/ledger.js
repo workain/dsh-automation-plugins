@@ -4,7 +4,8 @@ export function addedFields(z) {
   const text = z.string().min(1).max(256)
   const actor = z.union([z.object({ owner: z.literal(true) }).strict(),
     z.object({ tenantId: text, subjectId: text, roles: z.array(text).max(8) }).strict()])
-  return { actors: z.array(actor).min(1).max(64).optional(), rootTurns: z.array(text).min(1).max(128).optional(), counted: z.literal(true).optional(),
+  return { actors: z.array(actor).min(1).max(64).optional(), rootTurns: z.array(text).min(1).max(128).optional(),
+    createRootTurns: z.array(text).min(1).max(128).optional(), counted: z.literal(true).optional(),
     sources: z.array(z.enum(['schedule', 'goal', 'webhook', 'session-message', 'other'])).max(5).optional() }
 }
 
@@ -14,8 +15,12 @@ function record(acting, rootTurns) {
   return { actors: [...actors.values()], sources: acting.sources, rootTurns }
 }
 export const recordOfOperation = acting => record(acting, acting.rootTurns)
-/** `counted`: a session's message, or something that counts like one, started the turn that sent this message. */
-export const recordOfMessage = acting => ({ ...record(acting, acting.messageRoots), ...(acting.counted ? { counted: true } : {}) })
+/**
+ * `counted`: a session's message, or something that counts like one, started the turn that sent this message.
+ * `createRootTurns`: a person or a timer that joins a request starts new counts for messages, but not for creates.
+ */
+export const recordOfMessage = acting => ({ ...record(acting, acting.messageRoots), ...(acting.counted ? { counted: true } : {}),
+  ...(acting.rootTurns.some(root => !acting.messageRoots.includes(root)) ? { createRootTurns: acting.rootTurns } : {}) })
 
 /** How many counted messages one root turn allows between two sessions, both directions together (design 3.6). */
 export const MESSAGES_PER_PAIR = 4

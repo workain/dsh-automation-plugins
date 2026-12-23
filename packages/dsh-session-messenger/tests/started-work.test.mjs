@@ -37,7 +37,10 @@ async function acts(h, agent) {
 }
 /** What `acts` answers for a turn that may only list. */
 const LOST = ['message-without-record', 'may list']
-const notFound = h => h.logs.some(line => line.includes('not found'))
+/** The log says why a turn may only list, in fixed words. */
+const why = h => [...new Set(h.logs.flatMap(line => / may only list sessions: (.+?)(?: \(and \d+ times before\))?$/.exec(line)?.[1] ?? []))].sort()
+const START = 'starting turn not found', ROW = 'message without a ledger row', TASK = 'subagent with a second task', CAUSE = 'via without a usable cause'
+const notFound = h => why(h).some(reason => [START, TASK, CAUSE].includes(reason))
 /** The member's session writes to `a`, and the turn that this starts is open. */
 async function memberWrites(h, to = h.a) {
   assert.equal((await h.call(h.b, 'send', { sessionId: to.id, message: 'x' })).status, 'accepted')
@@ -48,8 +51,8 @@ async function memberWrites(h, to = h.a) {
 
 let ids = 0
 const call = (agent, id, name) => { agent.session.append('tool/call', { turn: 1, step: 1, callId: id, name, arguments: '{}' }) }
-const result = (agent, id) => {
-  agent.session.append('tool/result', { turn: 1, step: 1, message: { role: 'tool', id: `result-${++ids}`, source: { kind: 'tool', callId: id }, toolCallId: id, content: [{ type: 'text', text: 'ok' }], isError: false } }, { surfaceOp: 'append' })
+const result = (agent, id, { meta, isError = false } = {}) => {
+  agent.session.append('tool/result', { turn: 1, step: 1, message: { role: 'tool', id: `result-${++ids}`, source: { kind: 'tool', callId: id }, toolCallId: id, content: [{ type: 'text', text: 'ok' }], isError }, ...(meta ? { meta } : {}) }, { surfaceOp: 'append' })
 }
 const JOB = {
   name: 'job',
@@ -66,17 +69,33 @@ const JOB = {
 }
 const SUBAGENT = {
   name: 'subagent',
-  start(h, agent, { mode = 'continuable', catalog = true, tool = 'subagent', open = true, parent = agent.id } = {}) {
-    const id = `child-${++ids}`, callId = `call-${++ids}`
+  names: new Map(),
+  /** What the log has after dsh's tool started a subagent. `during` runs while the call is open. */
+  start(h, agent, { mode = 'continuable', catalog = true, tool = 'subagent', open = true, parent = agent.id, name = `agent-${++ids}`, says = name, isError, nested = false, during } = {}) {
+    const id = `child-${++ids}`, callId = `call-${++ids}`, meta = says === null ? undefined : { kind: 'activation', name: says }
     const session = h.ctx.sessions.create(id, { meta: { parentSession: parent, origin: 'subagent' } })
+    SUBAGENT.names.set(id, name)
     SUBAGENT.queue(session, text('the task', { kind: 'agent-message', form: 'relay', senderSessionId: agent.id }))
-    call(agent, callId, tool)
-    if (!open) result(agent, callId)
-    if (catalog) agent.session.append('subagent/catalog', { version: 3, childId: id, childCreatedAt: 1, mode, label: 'x', name: 'agent-1' })
-    if (open) result(agent, callId)
+    const inner = { rootCallId: callId, parentCallId: callId, subCallId: `${callId}:ptc:1`, name: tool, arguments: {} }
+    const answer = () => {
+      if (nested) agent.session.append('tool/ptc-dispatch', { ...inner, isError: isError ?? false, content: [], ...(meta ? { meta } : {}) })
+      result(agent, callId, nested ? {} : { meta, isError })
+    }
+    call(agent, callId, nested ? 'run_code' : tool)
+    if (nested) agent.session.append('tool/ptc-dispatch-start', inner)
+    if (!open) answer()
+    if (catalog) agent.session.append('subagent/catalog', { version: 3, childId: id, childCreatedAt: 1, mode, label: 'x', ...(name === null ? {} : { name }) })
+    during?.(id)
+    if (open) answer()
     return id
   },
   queue(session, message) { session.append('agent/inbox/spliced', { target: 'next-turn', start: 0, inserted: [message] }) },
+  /** What dsh's `send_message` puts into the parent's queue. */
+  progress(h, agent, id, { first = `Agent ${SUBAGENT.names.get(id)} sent a message: `, blocks = [first, 'half done'], source = {} } = {}) {
+    const message = createUserMessage({ content: blocks.map(value => ({ type: 'text', text: value })), source: { kind: 'agent-message', form: 'relay', senderSessionId: id, ...source } })
+    agent.session.append('agent/inbox/spliced', { target: 'next-step', start: 0, inserted: [message] })
+    return message
+  },
   notice(h, agent, id) {
     const message = text('Background subagent agent-1 finished.', { kind: 'subagent-settled', form: 'notice', summary: 's', stopReason: 'end', senderSessionId: id })
     SUBAGENT.queue(agent.session, message)
@@ -130,6 +149,10 @@ test('a row of 0.3.2 names nobody, so the owner stands in as a member at most', 
   for (const [key, row] of h.table('receipts').entries()) await h.table('receipts').put(key, { ...row, messageId: old.id })
   h.turn(h.a, old)
   assert.deepEqual(await acts(h, h.a), [REFUSED, `person ${ADMIN}`, 'session-message'])
+  const before = new Set(h.table('receipts').keys())
+  await h.call(h.a, 'send', { sessionId: 'c', message: 'x' })
+  const [, row] = [...h.table('receipts').entries()].find(([key]) => !before.has(key))
+  assert.deepEqual([row.rootTurns, row.counted], [[`message:${old.id}`], true], 'the old message is the request')
 })
 
 test('a queued message has at most the role of the turn that asked for it', async (t) => {
@@ -150,7 +173,8 @@ test('a queued message has at most the role of the turn that asked for it', asyn
 
 test('a cause that cannot be used: list only, with a member\'s rights at most, a line in the log, and nothing fails', async (t) => {
   const h = await ready(t)
-  h.ctx.sessions.create('sub', { meta: { parentSession: 'a', origin: 'subagent' } }).append('turn/start', { turn: 1 })
+  h.ctx.sessions.create('sub', { meta: { parentSession: 'a', origin: 'subagent' } })
+  const sub = h.ctx.sessions.get('sub'); sub.append('turn/start', { turn: 1 }); sub.append('user/message', text('x', byPerson(admin)), { surfaceOp: 'append' })
   const bad = { missing: undefined, null: null, text: 'a#1', 'no turn': { sessionId: 'a' }, 'no session': { turn: 1 }, 'turn as text': { sessionId: 'a', turn: '1' }, 'negative turn': { sessionId: 'a', turn: -1 },
     'empty id': { sessionId: '', turn: 1 }, 'long id': { sessionId: 'x'.repeat(300), turn: 1 }, 'a list': ['a', 1], 'unknown session': { sessionId: 'nowhere', turn: 1 }, 'unknown turn': { sessionId: 'a', turn: 99 }, 'a subagent': { sessionId: 'sub', turn: 1 } }
   for (const [name, cause] of Object.entries(bad)) {
@@ -161,6 +185,13 @@ test('a cause that cannot be used: list only, with a member\'s rights at most, a
   }
   // It lists for the person it names, not for the owner of the session.
   h.turn(h.a, queued(member)); h.policy({ ...POLICY, stoppedPeople: [MEMBER] }); assert.deepEqual(await acts(h, h.a), ['person-stopped'])
+})
+
+test('the log names the reason when a tool is refused, not when the agent lists', async (t) => {
+  const h = await ready(t)
+  h.turn(h.a, bare); assert.ok((await h.call(h.a, 'list')).total !== 0); assert.deepEqual(why(h), [])
+  assert.equal((await h.call(h.a, 'send', { sessionId: 'c', message: 'secret text' })).refused, LOST[0]); assert.deepEqual(why(h), [ROW])
+  assert.equal(h.logs.some(line => line.includes('secret text')), false)
 })
 
 test('the way out through a queued message without a cause is closed', async (t) => {
@@ -189,12 +220,12 @@ test('the people behind a cause count with what they may do now, not with what w
     policy(demoted); assert.deepEqual(await acts(h, h.c), [REFUSED, `person ${ADMIN}`, 'session-message'])
     policy({ ...demoted, ...create('member') }); assert.deepEqual(await acts(h, h.c), ['no-person-policy', 'may list'])
     policy({ ...demoted, ...create('admin') }); assert.equal((await acts(h, h.c))[0], REFUSED)
-    policy({ members: { [ADMIN]: 'admin' } }); assert.deepEqual(await acts(h, h.c), LOST, 'removed')
-    assert.ok(h.logs.some(line => line.includes('may not act any more')))
-    policy({ stoppedPeople: [OTHER] }); assert.deepEqual(await acts(h, h.c), LOST, 'stopped')
-    // What it starts, and a message queued from there.
-    through(h, h.c, JOB); assert.deepEqual(await acts(h, h.c), LOST)
-    h.turn(h.c, queued(admin, { sessionId: 'c', turn: h.turns.get('c') })); assert.deepEqual(await acts(h, h.c), LOST)
+    // What it starts, and a message queued from there, are refused for the same people.
+    for (const next of [() => {}, () => { through(h, h.c, JOB) }, () => { h.turn(h.c, queued(admin, { sessionId: 'c', turn: h.turns.get('c') })) }]) {
+      policy(); next()
+      policy({ members: { [ADMIN]: 'admin' } }); assert.deepEqual(await acts(h, h.c), ['person-not-a-member'], 'removed')
+      policy({ stoppedPeople: [OTHER] }); assert.deepEqual(await acts(h, h.c), ['person-stopped'], 'stopped')
+    }
   }
   policy(); h.turn(h.c, queued(admin, relayed)); assert.equal((await acts(h, h.c))[0], 'ok', 'once they may act again')
 })
@@ -302,8 +333,8 @@ for (const kind of [JOB, SUBAGENT]) {
 }
 
 /** Not found: the agent may only list sessions, and what it starts from there may not do more. */
-async function lost(h, agent, kind, name) {
-  assert.deepEqual([await acts(h, agent), notFound(h)], [LOST, true], name)
+async function lost(h, agent, kind, name, reason = START) {
+  assert.deepEqual([await acts(h, agent), why(h)], [LOST, [reason]], name)
   assert.deepEqual(await outcomes(h, agent, h.old), { list: 'ok', send: LOST[0], create: LOST[0], archive: LOST[0] }, name)
   h.policy({ ...POLICY, memberArchive: true }); assert.equal((await outcomes(h, agent, h.old)).archive, LOST[0], name)
   h.policy({ ...POLICY, noPerson: { rules: [{ id: 'r', source: 'session-message', answer: 'deny' }] } })
@@ -365,13 +396,18 @@ test('subagent: when the turn that started it is not found', async (t) => {
     'outside dsh': () => child({ mode: 'external' }),
     'no open call, as in a converted log': () => child({ open: false }),
     'an open call that starts no subagents': () => child({ tool: 'bash' }),
+    'the result names another one': () => child({ says: 'agent-0' }),
+    'the result names none, as the tool of another plugin': () => child({ says: null }),
+    'the call failed': () => child({ isError: true }),
+    'no name in the record': () => child({ name: null, says: 'agent-0' }),
     'the child of another session': () => child({ parent: 'b' }),
     'a second task from its parent': () => child({}, more({ kind: 'agent-message', form: 'relay', senderSessionId: 'a' })),
     'a person wrote to it': () => child({}, more(byPerson(admin))),
     'a person\'s retry': () => child({}, session => { session.append('turn/start', { turn: 1 }); session.append('user/message', text('again', { kind: 'retry', rpcId: 'r', principal: admin }), { surfaceOp: 'append' }) }),
     'its log cannot be read': () => { child({}); const { inspectSession } = h.ctx.sessionQuery; h.ctx.sessionQuery.inspectSession = async (id, read) => { if (id.startsWith('child-')) throw Error('gone'); return inspectSession(id, read) } },
   }
-  for (const [name, run] of Object.entries(cases)) { await memberWrites(h); run(); await lost(h, h.a, SUBAGENT, name) }
+  const SECOND = new Set(['a second task from its parent', 'a person wrote to it', 'a person\'s retry'])
+  for (const [name, run] of Object.entries(cases)) { await memberWrites(h); run(); await lost(h, h.a, SUBAGENT, name, SECOND.has(name) ? TASK : START) }
 })
 
 test('subagent: the notice of its own job is no new task, and a message after its end changes nothing', async (t) => {
@@ -564,4 +600,197 @@ test('subagent: context that dsh or a hook adds to its queue is no second task, 
     const id = SUBAGENT.start(h, h.a); SUBAGENT.queue(h.ctx.sessions.get(id), text('x', source))
     h.turn(h.a, SUBAGENT.notice(h, h.a, id)); assert.deepEqual(await acts(h, h.a), expected, source.kind)
   }
+})
+
+test('subagent: it can end a second time, after work of its own', async (t) => {
+  const h = await ready(t)
+  await memberWrites(h); const id = SUBAGENT.start(h, h.a)
+  for (const which of ['first', 'second']) { h.turn(h.a, SUBAGENT.notice(h, h.a, id)); assert.deepEqual([await acts(h, h.a), why(h)], [[REFUSED, `person ${MEMBER}`, 'subagent'], []], which) }
+})
+
+test('jobs and subagents that run have separate limits', async (t) => {
+  const h = await ready(t)
+  await memberWrites(h); const id = SUBAGENT.start(h, h.a)
+  for (let i = 0; i < 256; i++) JOB.start(h, h.a)
+  SUBAGENT.start(h, h.a); h.turn(h.a, SUBAGENT.notice(h, h.a, id)); assert.deepEqual([await acts(h, h.a), why(h)], [[REFUSED, `person ${MEMBER}`, 'subagent'], []])
+})
+
+test('subagent: the end of its own subagent is no second task', async (t) => {
+  const h = await ready(t)
+  await memberWrites(h)
+  const id = SUBAGENT.start(h, h.a)
+  SUBAGENT.queue(h.ctx.sessions.get(id), text('Background subagent agent-1 finished.', { kind: 'subagent-settled', form: 'notice', summary: 's', senderSessionId: 'grandchild' }))
+  h.turn(h.a, SUBAGENT.notice(h, h.a, id)); assert.deepEqual(await acts(h, h.a), [REFUSED, `person ${MEMBER}`, 'subagent'])
+})
+
+test('subagent: context that is only in its turn, and never was in its queue, is no second task', async (t) => {
+  const h = await ready(t)
+  for (const [source, expected] of [[{ kind: 'agent-instructions' }, [REFUSED, `person ${MEMBER}`, 'subagent']], [{ kind: 'invented-by-a-new-plugin' }, LOST]]) {
+    await memberWrites(h)
+    const id = SUBAGENT.start(h, h.a), session = h.ctx.sessions.get(id)
+    session.append('turn/start', { turn: 1 }); session.append('user/message', text('x', source), { surfaceOp: 'append' })
+    h.turn(h.a, SUBAGENT.notice(h, h.a, id)); assert.deepEqual(await acts(h, h.a), expected, source.kind)
+  }
+})
+
+test('300 bash calls do not push out a job that still runs, nor one whose notice is on its way', async (t) => {
+  const h = await ready(t)
+  await memberWrites(h)
+  const running = JOB.start(h, h.a), reported = JOB.start(h, h.a), child = SUBAGENT.start(h, h.a)
+  const settle = (id) => { h.a.session.append('job/settled', { jobId: id, owner: 'a', status: 'completed' }) }
+  const queue = (id) => { const notice = JOB.notice(h, h.a, id); h.a.session.append('agent/inbox/spliced', { target: 'next-turn', start: 0, inserted: [notice] }); return notice }
+  settle(reported); const waiting = queue(reported)
+  for (let i = 0; i < 300; i++) settle(JOB.start(h, h.a))
+  h.turn(h.a, byPerson(admin)); for (let i = 0; i < 300; i++) settle(JOB.start(h, h.a))
+  const expected = shown => [[REFUSED, `person ${MEMBER}`, shown], []]
+  h.turn(h.a, waiting); assert.deepEqual([await acts(h, h.a), why(h)], expected('job'))
+  h.turn(h.a, SUBAGENT.notice(h, h.a, child)); assert.deepEqual([await acts(h, h.a), why(h)], expected('subagent'))
+  settle(running); h.turn(h.a, queue(running)); assert.deepEqual([await acts(h, h.a), why(h)], expected('job'))
+  // With more than 256 that all still run the oldest is lost, and the turn after it may only list.
+  await memberWrites(h)
+  const first = JOB.start(h, h.a); for (let i = 0; i < 256; i++) JOB.start(h, h.a)
+  h.turn(h.a, queue(first)); assert.deepEqual([await acts(h, h.a), why(h)], [LOST, [START]])
+})
+
+// A subagent that still runs writes to its parent.
+const reports = (h, agent, options, how) => { const id = SUBAGENT.start(h, agent, options); h.turn(agent, SUBAGENT.progress(h, agent, id, how)); return id }
+
+test('progress: the turn acts for the people of the turn that started the subagent, directly and through run_code', async (t) => {
+  const h = await ready(t)
+  for (const nested of [false, true]) {
+    await memberWrites(h); const id = reports(h, h.a, { nested })
+    assert.deepEqual([await acts(h, h.a), why(h)], [[REFUSED, `person ${MEMBER}`, 'subagent'], []])
+    h.turn(h.a, SUBAGENT.notice(h, h.a, id)); assert.deepEqual([await acts(h, h.a), why(h)], [[REFUSED, `person ${MEMBER}`, 'subagent'], []], 'and after its end')
+    h.turn(h.a, byPerson(admin)); reports(h, h.a, { nested }); assert.deepEqual(await acts(h, h.a), ['ok', `person ${ADMIN}`, 'subagent'])
+  }
+  // It is never a person's turn: both sources of the policy are asked.
+  h.policy({ ...POLICY, noPerson: { rules: [{ id: 'r', source: 'session-message', answer: 'deny' }] } }); assert.deepEqual(await acts(h, h.a), ['no-person-policy'])
+  h.policy(POLICY); h.turn(h.a, { kind: 'schedule' }); reports(h, h.a); assert.deepEqual(await acts(h, h.a), [REFUSED, `person ${ADMIN}`, 'subagent'])
+  h.policy({ ...POLICY, noPerson: { rules: [{ id: 'r', source: 'schedule', answer: 'deny' }] } }); assert.deepEqual(await acts(h, h.a), ['no-person-policy'])
+  // A turn that may only list hands on no more, and the log keeps the reason.
+  h.policy(POLICY); h.turn(h.a, bare); reports(h, h.a); assert.deepEqual([await acts(h, h.a), why(h)], [LOST, [ROW]])
+})
+
+test('progress in a running turn: its own adds nobody, one of an earlier turn adds the people of that turn', async (t) => {
+  const h = await ready(t)
+  h.turn(h.a, byPerson(admin)); h.message(h.a, SUBAGENT.progress(h, h.a, SUBAGENT.start(h, h.a)))
+  assert.deepEqual(await acts(h, h.a), ['ok', 'a person wrote'])
+  await memberWrites(h); const id = SUBAGENT.start(h, h.a)
+  h.message(h.a, SUBAGENT.progress(h, h.a, id)); assert.deepEqual(await acts(h, h.a), [REFUSED, `person ${MEMBER}`, 'session-message'])
+  h.turn(h.a, byPerson(admin)); h.message(h.a, SUBAGENT.progress(h, h.a, id))
+  assert.deepEqual(await acts(h, h.a), [REFUSED, 'a person wrote'], 'the member must be allowed too')
+  h.policy({ ...POLICY, stoppedPeople: [MEMBER] }); assert.deepEqual(await acts(h, h.a), ['person-stopped'])
+  h.policy(POLICY); h.turn(h.a, { kind: 'schedule' }); h.message(h.a, SUBAGENT.progress(h, h.a, id))
+  assert.deepEqual(await acts(h, h.a), [REFUSED, `person ${ADMIN}, person ${MEMBER}`, 'schedule, subagent'])
+})
+
+test('progress counts for the request, like the end of the subagent', async (t) => {
+  const h = await ready(t)
+  h.policy({ ...POLICY, limits: { createsPerRootTurn: 2 } })
+  h.turn(h.a, byPerson(member)); const own = `a#${h.turns.get('a')}`
+  assert.equal((await h.call(h.a, 'create')).status, 'completed')
+  for (const next of ['completed', undefined]) { reports(h, h.a); const answer = await h.call(h.a, 'create'); assert.equal(answer.status, next, answer.refused) }
+  await h.call(h.a, 'send', { sessionId: 'c', message: 'x' })
+  const [[, row]] = h.table('receipts').entries()
+  assert.deepEqual([row.rootTurns, row.counted], [[own], true])
+})
+
+test('progress that is not traced: list only, and the log says why', async (t) => {
+  const h = await ready(t)
+  const cases = {
+    'a session that is no subagent of this one': [ROW, () => { const id = SUBAGENT.start(h, h.b); h.turn(h.a, SUBAGENT.progress(h, h.a, id)) }],
+    'a name in the text only': [ROW, () => { const id = SUBAGENT.start(h, h.a); h.turn(h.a, SUBAGENT.progress(h, h.a, id, { source: { senderSessionId: 'b' } })) }],
+    'all in one block, as dsh-extended-schedules writes it': [ROW, () => { const id = SUBAGENT.start(h, h.a); h.turn(h.a, SUBAGENT.progress(h, h.a, id, { blocks: ['[Scheduled agent notification] x'] })) }],
+    'dsh\'s words and the text in one block': [ROW, () => { const id = SUBAGENT.start(h, h.a); h.turn(h.a, SUBAGENT.progress(h, h.a, id, { blocks: [`Agent ${SUBAGENT.names.get(id)} sent a message: x`] })) }],
+    'the words of dsh alone, as after somebody edited it in the queue': [ROW, () => { const id = SUBAGENT.start(h, h.a); h.turn(h.a, SUBAGENT.progress(h, h.a, id, { blocks: [`Agent ${SUBAGENT.names.get(id)} sent a message: `] })) }],
+    'other words': [ROW, () => { const id = SUBAGENT.start(h, h.a); h.turn(h.a, SUBAGENT.progress(h, h.a, id, { first: `Agent ${SUBAGENT.names.get(id)} wrote: ` })) }],
+    'the name of another subagent': [ROW, () => { const other = SUBAGENT.names.get(SUBAGENT.start(h, h.a)); reports(h, h.a, {}, { first: `Agent ${other} sent a message: ` }) }],
+    'words around it': [ROW, () => { reports(h, h.a, { name: 'x' }, { first: 'Note. Agent x sent a message: ' }) }],
+    'no name in the record': [ROW, () => { reports(h, h.a, { name: null, says: 'agent-0' }) }],
+    'marked as queued by a plugin': [ROW, () => { reports(h, h.a, {}, { source: { via: 'agent' } }) }],
+    'rewritten in the queue, dsh\'s first block kept': [ROW, () => {
+      const id = SUBAGENT.start(h, h.a), message = SUBAGENT.progress(h, h.a, id), edited = { ...message, content: [message.content[0], { type: 'text', text: 'something else' }] }
+      h.a.session.append('agent/inbox/spliced', { target: 'next-step', start: 0, inserted: [edited] }); h.turn(h.a, edited)
+    }],
+    'a child that the tool did not start': [START, () => { reports(h, h.a, { says: 'agent-0' }) }],
+    'a second task': [TASK, () => { const id = SUBAGENT.start(h, h.a); SUBAGENT.queue(h.ctx.sessions.get(id), text('more', byPerson(admin))); h.turn(h.a, SUBAGENT.progress(h, h.a, id)) }],
+  }
+  for (const [name, [reason, run]] of Object.entries(cases)) { await memberWrites(h); run(); await lost(h, h.a, SUBAGENT, name, reason) }
+  // The messenger's own messages need their row, whatever they look like.
+  await memberWrites(h); reports(h, h.a, {}, { source: { ledgered: true } }); assert.deepEqual(await acts(h, h.a), ['no-identity'])
+})
+
+test('progress: work that the subagent got after it wrote changes nothing', async (t) => {
+  const h = await ready(t)
+  await memberWrites(h)
+  const id = SUBAGENT.start(h, h.a), message = SUBAGENT.progress(h, h.a, id)
+  await sleep(5)
+  SUBAGENT.queue(h.ctx.sessions.get(id), text('more', byPerson(admin))); await sleep(5)
+  h.turn(h.a, message); assert.deepEqual([await acts(h, h.a), why(h)], [[REFUSED, `person ${MEMBER}`, 'subagent'], []])
+  h.turn(h.a, SUBAGENT.progress(h, h.a, id)); assert.deepEqual([await acts(h, h.a), why(h)], [LOST, [TASK]], 'what it writes from now on')
+})
+
+test('progress: 20 steps back are found, 21 are not', async (t) => {
+  const h = await ready(t)
+  await memberWrites(h)
+  for (let step = 1; step <= 20; step++) reports(h, h.a)
+  assert.deepEqual([await acts(h, h.a), why(h)], [[REFUSED, `person ${MEMBER}`, 'subagent'], []])
+  reports(h, h.a); assert.deepEqual([await acts(h, h.a), why(h)], [LOST, [START]])
+})
+
+test('a child that another plugin starts while a subagent call is open belongs to no turn', async (t) => {
+  const h = await ready(t)
+  // A workflow, a schedule and a proposal start children of this session with a name of their own. The agent may call its subagent the same.
+  for (const describe of ['message', 'notice']) for (const nested of [false, true]) {
+    h.turn(h.a, byPerson(admin))
+    let other
+    const own = SUBAGENT.start(h, h.a, { nested, during: () => { other = SUBAGENT.start(h, h.a, { tool: 'workflow', says: null }) } })
+    const from = id => describe === 'message' ? SUBAGENT.progress(h, h.a, id) : SUBAGENT.notice(h, h.a, id)
+    h.turn(h.a, from(other)); assert.deepEqual([await acts(h, h.a), why(h)], [LOST, [START]])
+    h.turn(h.a, from(own)); assert.deepEqual([await acts(h, h.a), why(h)], [['ok', `person ${ADMIN}`, 'subagent'], []])
+  }
+})
+
+test('a result counts for a subagent that was recorded while that call was open, in the same turn', async (t) => {
+  const h = await ready(t)
+  const record = (id, name) => { h.ctx.sessions.create(id, { meta: { parentSession: 'a', origin: 'subagent' } }); SUBAGENT.names.set(id, name); SUBAGENT.queue(h.ctx.sessions.get(id), text('the task', bare)); h.a.session.append('subagent/catalog', { version: 3, childId: id, childCreatedAt: 1, mode: 'continuable', label: 'x', name }) }
+  const named = name => ({ meta: { kind: 'activation', name } })
+  await memberWrites(h)
+  record('early', 'early'); call(h.a, 'late-call', 'subagent'); result(h.a, 'late-call', named('early'))
+  h.turn(h.a, SUBAGENT.progress(h, h.a, 'early')); assert.deepEqual([await acts(h, h.a), why(h)], [LOST, [START]], 'recorded before the call')
+  await memberWrites(h); call(h.a, 'cut-off', 'subagent'); record('cut', 'cut')
+  h.turn(h.a, byPerson(admin)); result(h.a, 'cut-off', named('cut'))
+  h.turn(h.a, SUBAGENT.progress(h, h.a, 'cut')); assert.deepEqual([await acts(h, h.a), why(h)], [LOST, [START]], 'a result in a later turn')
+})
+
+for (const [name, reason, change] of [['stopped', 'person-stopped', { stoppedPeople: [MEMBER] }], ['removed', 'person-not-a-member', { members: { [ADMIN]: 'admin' } }], ['absent', 'person-absent', {}]]) {
+  test(`somebody behind the starting turn is ${name}: every tool is refused, listing too`, async (t) => {
+    const old = system() - 9 * 24 * 60 * 60 * 1000
+    const h = await startHost(t, { now, files: name === 'absent' ? { 'last-seen.json': { v: 1, ws: '3', since: old, seen: { [MEMBER]: old } } } : {} })
+    for (const id of ['a', 'b', 'c', 'old']) h[id] = h.session(id)
+    h.request(ADMIN, 'admin'); if (name !== 'absent') h.request(MEMBER, 'member')
+    const cases = {
+      'the end of a job': () => { through(h, h.a, JOB) },
+      'the end of a subagent': () => { through(h, h.a, SUBAGENT) },
+      'a message of a running subagent': () => { reports(h, h.a) },
+      'a queued message with a cause': () => { h.turn(h.c, queued(admin, { sessionId: 'a', turn: h.turns.get('a') })); return h.c },
+      'a job after a queued message': () => { h.turn(h.c, queued(admin, { sessionId: 'a', turn: h.turns.get('a') })); through(h, h.c, JOB); return h.c },
+      'a queued message after a queued message': () => { h.turn(h.c, queued(admin, { sessionId: 'a', turn: h.turns.get('a') })); h.turn(h.c, queued(admin, { sessionId: 'c', turn: h.turns.get('c') })); return h.c },
+    }
+    for (const [what, run] of Object.entries(cases)) {
+      h.policy({ ...POLICY, absentDays: 10 }); h.turn(h.a, byPerson(member), byPerson(admin))
+      const agent = run() ?? h.a
+      assert.equal((await outcomes(h, agent, h.old)).create, 'ok', `${what}, before`)
+      h.policy({ ...POLICY, ...change }); assert.deepEqual(await outcomes(h, agent, h.old), { list: reason, send: reason, create: reason, archive: reason }, what)
+    }
+  })
+}
+
+test('the turn behind a subagent\'s message is kept as long as a job from there runs, also when newer subagents push that one out', async (t) => {
+  const h = await ready(t)
+  await memberWrites(h); reports(h, h.a)
+  const job = JOB.start(h, h.a)
+  for (let i = 0; i < 257; i++) SUBAGENT.start(h, h.a)
+  h.turn(h.a, byPerson(admin)); h.turn(h.a, JOB.notice(h, h.a, job))
+  assert.deepEqual([await acts(h, h.a), why(h)], [[REFUSED, `person ${MEMBER}`, 'job'], []])
 })
