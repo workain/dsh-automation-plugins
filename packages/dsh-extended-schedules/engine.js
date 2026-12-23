@@ -258,7 +258,8 @@ export function createEngine(ctx,deps) {
         const entry=live.get(id)
         await enqueue(async()=>{const run=runs.get(id),job=jobs.get(run.jobId)
           // The stop itself broke off the start: a cut run like any other, and no reason to switch the job off.
-          if(closed){if(!terminal.has(run.status))await put(runs,id,{...run,status:'unknown',deadlineHandled:true,reason:CUT.unknown});return}
+          // If a person or the deadline had broken it off before, the job goes off as it does without a stop.
+          if(closed&&!terminal.has(run.status)){await put(runs,id,{...run,status:'unknown',deadlineHandled:true,reason:CUT.unknown});return}
           await put(runs,id,{...run,status:'unknown',reason:trim(error.message,2048)})
           await put(jobs,job.id,{...job,active:false,lastIssue:'Execution admission outcome unknown; no automatic retry. Review this run before resuming.',updatedAt:now()});changed()
         })
@@ -289,8 +290,9 @@ export function createEngine(ctx,deps) {
       await put(runs,id,done)
       if(job?.activeRunId===id) {
         const next={...afterFinished(job),updatedAt:now()}
-        // Cut off by the stop: the job keeps its run id, as after a kill. The next start then knows that it did not only wait.
-        if(!cut)delete next.activeRunId
+        // Cut off by the stop, here or while it was starting: the job keeps its run id, as after a kill. The next start then
+        // knows that it did not only wait. Without the id, a due time that has passed starts the job.
+        if(!isCut(done))delete next.activeRunId
         if(entry?.context?.cursorBySession&&successful)next.cursorBySession=copy(entry.context.cursorBySession)
         if(job.executor.kind==='new_once'&&done.executorSessionId)next.reusedSessionId=done.executorSessionId
         await put(jobs,job.id,next)

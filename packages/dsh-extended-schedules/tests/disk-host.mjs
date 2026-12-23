@@ -22,7 +22,7 @@ const MINUTE = 60_000;
  */
 export async function diskHost(root, { time = START, cancel = 'cannot-cancel-safely', missing = [], stuck = false, onNotice, engine: file = '../engine.js' } = {}) {
   const { createEngine } = await import(file);
-  const ctx = new Context(), sent = [], logs = [], starts = [], opened = [];
+  const ctx = new Context(), sent = [], logs = [], starts = [], opened = [], givingUp = [];
   new Storage(ctx);
   const backend = new JsonStorageBackend(root);
   ctx.storage.backend.register('json', backend);
@@ -54,7 +54,9 @@ export async function diskHost(root, { time = START, cancel = 'cannot-cancel-saf
       if (missing.includes(job.executor.sessionId)) throw new Error(`session ${job.executor.sessionId} is archived`);
       if (stuck) {
         starts.push({ id: run.id });
-        await new Promise(resolve => signal.addEventListener('abort', resolve));
+        // `stuck` may be a promise too: then the start gives up only after that. Like the real one, the stop waits for it.
+        const { promise, resolve } = Promise.withResolvers(); givingUp.push(promise);
+        await new Promise(resolve => signal.addEventListener('abort', resolve)); await stuck; resolve();
         throw Object.assign(new Error('aborted'), { executionUnknown: true });
       }
       const { promise, resolve } = Promise.withResolvers();
@@ -64,7 +66,7 @@ export async function diskHost(root, { time = START, cancel = 'cannot-cancel-saf
         if (disposition === 'cancelled-owned') resolve({ reason: 'cancelled', output: '' });
         return { disposition };
       } };
-    }, async close() {} } });
+    }, async close() { await Promise.all(givingUp); } } });
   await engine.initialize();
   const until = async check => { for (let i = 0; i < 400 && !check(); i++) await new Promise(resolve => setTimeout(resolve, 5)); if (!check()) throw new Error('nothing happened'); };
   const person = { kind: 'human', ownerSessionId: 'owner', signal: new AbortController().signal };

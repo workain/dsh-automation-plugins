@@ -87,17 +87,18 @@ test('a one-time job started by hand before its time does not lose it, unless th
 });
 
 // `cancelled-owned`: a session of its own, or a prompt that still waited. `cannot-cancel-safely`: a turn of an existing session. A kill cancels nothing.
-for (const stop of ['cannot-cancel-safely', 'cancelled-owned', 'kill']) for (const byHand of [true, false]) for (const passes of ['during the run', 'while the Host is off', 'not']) {
+// `starting`: dsh may or may not have the prompt yet, and only the stop ends the start.
+for (const stop of ['cannot-cancel-safely', 'cancelled-owned', 'kill', 'starting', 'starting, kill']) for (const byHand of [true, false]) for (const passes of ['during the run', 'while the Host is off', 'not']) {
   test(`a cut run counts for a due time that passed ${passes} (${stop}, ${byHand ? 'by hand' : 'on time'})`, async t => {
     for (const rrule of ['ONCE', 'EVERY MINUTE']) {
-      const d = await disk(t), first = await d.start({ cancel: stop }), id = await first.create({ rrule });
-      if (byHand) { await first.change('run', id); await first.until(() => first.starts.length === 1); } else await first.begin(id);
+      const stuck = stop.startsWith('starting'), d = await disk(t), first = await d.start({ cancel: stop, stuck }), id = await first.create({ rrule });
+      if (byHand) { await first.change('run', id); await first.until(() => first.starts.length === 1); } else { first.setTime(first.jobs.get(id).nextAt); await first.due(); }
       // `null` once the only due time is taken.
       const dueAt = first.jobs.get(id).nextAt, runId = first.jobs.get(id).activeRunId;
-      await first.until(() => first.runs.get(runId).status === 'running');
+      await first.until(() => first.starts.length === 1 && first.runs.get(runId).status === (stuck ? 'starting' : 'running'));
       if (passes === 'during the run') { first.setTime((dueAt ?? first.now()) + 1000); await first.due(); }
       let root = d.root;
-      if (stop === 'kill') { root = await mkdtemp(join(tmpdir(), 'extended-cut-')); await cp(d.root, root, { recursive: true }); t.after(() => rm(root, { recursive: true, force: true })); }
+      if (stop.endsWith('kill')) { root = await mkdtemp(join(tmpdir(), 'extended-cut-')); await cp(d.root, root, { recursive: true }); t.after(() => rm(root, { recursive: true, force: true })); }
       const time = passes === 'while the Host is off' ? (dueAt ?? first.now()) + 1000 : first.now() + 1000;
       await first.close();
       const next = await diskHost(root, { time, cancel: stop });
@@ -114,6 +115,30 @@ for (const stop of ['cannot-cancel-safely', 'cancelled-owned', 'kill']) for (con
     }
   });
 }
+
+// The other side: a run that was over, or that somebody had ended, does not use up a later due time. `off`: nobody knows whether it is over.
+for (const [name, options, act, starts] of [
+  ['it was completed', {}, (host, id) => host.finish(id), true],
+  ['it was completed while the Host stopped', {}, host => { host.starts.at(-1).end(); }, true],
+  ['it had failed', {}, (host, id) => host.finish(id, 'error'), true],
+  ['a person cancelled it, and it ended', {}, async (host, id) => { await host.change('cancel', id); await host.finish(id, 'cancelled'); }, true],
+  ['a person cancelled it, and the stop ended it', { cancel: ['cannot-cancel-safely', 'cancelled-owned'] }, (host, id) => host.change('cancel', id), true],
+  ['a person cancelled it, and nobody saw its end', {}, (host, id) => host.change('cancel', id), false],
+  ['its deadline ended it, and the stop too', { cancel: ['cannot-cancel-safely', 'cancelled-owned'] }, async host => { host.setTime(host.now() + 3_600_000); await host.due(); }, true],
+  ['a person took over its session, and the stop ended it', { cancel: 'cancelled-owned' }, (host, id) => host.engine.supersede(host.jobs.get(id).activeRunId), true],
+  ['a person cancelled its start, and it gave up only at the stop', { stuck: Promise.withResolvers() }, (host, id) => host.change('cancel', id), false],
+  ['a person cancelled its start before the stop', { stuck: true }, async (host, id) => { await host.change('cancel', id); await host.until(() => !host.jobs.get(id).activeRunId); }, false],
+]) test(`a one-time job started by hand, its due time passed: ${starts ? 'it starts' : 'it is off'}, because ${name}`, async t => {
+  const { stuck } = options, d = await disk(t), first = await d.start({ ...options, stuck: stuck?.promise ?? stuck }), id = await first.create({ rrule: 'ONCE' }), dueAt = first.jobs.get(id).nextAt;
+  await first.change('run', id); await first.until(() => first.starts.length === 1);
+  if (!stuck) await first.until(() => first.runs.get(first.starts[0].id).status === 'running');
+  await act(first, id); const closing = first.close(); stuck?.resolve?.(); await closing;
+  const next = await d.start({ time: Math.max(first.now(), dueAt) + 60_000 }); await next.engine.announce();
+  assert.equal(next.jobs.get(id).activeRunId, undefined); assert.equal(next.jobs.get(id).active, starts);
+  await next.due(); if (starts) await next.until(() => next.starts.length === 1); else await new Promise(resolve => setTimeout(resolve, 30));
+  assert.equal(next.starts.length, starts ? 1 : 0);
+  if (starts) { await next.finish(id); next.setTime(next.now() + 9_000_000); await next.due(); assert.equal(next.starts.length, 1); assert.equal(next.runs.size, 2); }
+});
 
 test('three cut runs in a row pause the job; a finished run or Resume starts a new count', async t => {
   const d = await disk(t); let host = await d.start(); const id = await host.create();
