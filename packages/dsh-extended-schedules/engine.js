@@ -14,6 +14,7 @@ const trim = (value,max=24000) => String(value ?? '').slice(0,max)
 const pauses = (operation,args) => operation==='edit'&&args.patch?.active===false&&Object.keys(args.patch).length===1
 /** A due job whose session is busy; the tools show this text, the page has its own. */
 const WAITING='Due. It starts as soon as the run of another task in its session is over.'
+const NOT_RUN='Not run: the message of this run was moved, changed or removed while it waited in the queue of its session.'
 const SKIPPED='Earlier due times were skipped; this run is for the latest one.'
 const CHANGES=['create','edit','run','cancel','delete']
 /** For an agent whose people may not do what it asks for. It names no session. */
@@ -312,7 +313,7 @@ export function createEngine(ctx,deps) {
       const refusal=entry?.superseded||cut||terminal.has(run.status)?undefined:entry?.guard.refused
       const status=refusal?'failed':entry?.superseded||cut?'cancelled':terminal.has(run.status)?run.status:(successful?'completed':cancelled?'cancelled':'failed')
       const reason=refusal?new Refused(refusal).message:cut?CUT.cancelled:isCut(run)?run.reason:entry?.superseded?'Human input superseded this scheduled run.':
-        status==='cancelled'&&outcome.reason===START_FAILED?START_CANCELLED:typeof outcome.reason==='string'?outcome.reason:JSON.stringify(outcome.reason??{kind:'unknown'})
+        status==='cancelled'&&outcome.reason===START_FAILED?START_CANCELLED:reasonKind==='discarded'&&!terminal.has(run.status)?NOT_RUN:typeof outcome.reason==='string'?outcome.reason:JSON.stringify(outcome.reason??{kind:'unknown'})
       const output=refusal?'':entry?.superseded?'Scheduled result suppressed after human steering.':run.reportDraft??outcome.output
       const done=schema.run.parse({...run,status,finishedAt:now(),output:trim(output),reason:entry?.skipped&&!isCut({reason})?`${trim(reason,1900)} (${SKIPPED})`:trim(reason,2048),...(refusal?{reportState:'suppressed'}:{}),...(outcome.usage?{usage:outcome.usage}:{})})
       await put(runs,id,done)
@@ -363,7 +364,8 @@ export function createEngine(ctx,deps) {
         source:{kind:'extended-schedule-notice',form:'notice',summary:'Scheduled run refused / Запуск по расписанию отклонён'}})
       const delivered=deps.freezeMessage?deps.freezeMessage(message):message
       leftovers.clear(agent)
-      if(job.report.wake)agent.followup(delivered);else agent.inject(delivered)
+      // Never wakes the session: the order of the refused run may stand there, and nobody has to act before a person comes.
+      agent.inject(delivered)
       await ctx.sessions.flush(agent.session)
     } catch(error) {if(!closed&&!poisoned)ctx.logger.warn(`extended schedules: the notice about refused run ${run.id} was not sent: ${trim(error.message,512)}`)}
   }
@@ -570,7 +572,7 @@ export function createEngine(ctx,deps) {
       ctx.logger.warn(`extended schedules: session ${runs.get(runId).executorSessionId} started the prompt of interrupted run ${runId} again before the plugin was loaded`)
       return
     }
-    // The owner session is asked if the report session is gone. If both are, nobody is told, now or later.
+    // The owner session is asked if the report session is gone or may not get it. If both are gone, nobody is told, now or later.
     await notify(jobId,runId,{lost,targets:[...new Set([reported,first.ownerSessionId].filter(Boolean))],free:['none'],summary:'Scheduled run interrupted / Запуск по расписанию прерван',
       text:(job,target)=>{const kind=interruptionOf(runs,job)?.kind;return kind&&noticeText(job,runs.get(runId),kind,target===job.ownerSessionId)}})
   }
@@ -578,11 +580,19 @@ export function createEngine(ctx,deps) {
   const claim=(runId,free,lost,more)=>enqueue(async()=>{const run=runs.get(runId)
     if(closed||sealed||!run||!(lost?run.reportMessageId===lost:free.includes(run.reportState)))return false
     await put(runs,runId,{...run,...more});return true})
-  /** Send a notice to the first of the `targets` that can be reached. `text` gives nothing if it is not true any more. */
+  /**
+   * Send a notice to the first of the `targets` that can be reached. `text` gives nothing if it is not true any more. If the
+   * setters may not get a report now, only the job's own session hears it, and it starts no turn.
+   */
   async function notify(jobId,runId,{lost,targets,free,summary,text}) {
-    const first=jobs.get(jobId)
+    // Right after a start the Host may not be able to check yet.
+    while(readers.starting()&&!closed)await new Promise(resolve=>{setTimeout(resolve,1000).unref()})
+    if(closed)return
+    const first=jobs.get(jobId),guard=readers.of(first,setters.attribution(first),{past:pastSources(first),lost:setters.lost===true})
+    try{await guard.verify()}catch(error){if(!guard.refused)throw error}
     for(const target of targets) {
       let sent
+      if(target!==first.ownerSessionId&&guard.refused)continue
       try {
         await authority.scope(first,target)
         const {agent,error}=await ctx.sessionController.resolveAgent(target)
@@ -596,10 +606,16 @@ export function createEngine(ctx,deps) {
         if(!words){await claim(runId,free,lost,{reportState:'suppressed'});return}
         const message=deps.createUserMessage({content:[{type:'text',text:words}],source:{kind:'extended-schedule-notice',form:'notice',summary}})
         if(!await claim(runId,free,lost,{reportState:'reserved',reportMessageId:message.id}))return
+        try{guard.assert()}catch(error){if(!guard.refused)throw error}
+        // A right ended just now: the notice is free again, for the job's own session.
+        if(target!==job.ownerSessionId&&guard.refused) {
+          if(!await claim(runId,[],message.id,{reportState:'none'}))return
+          lost=undefined;continue
+        }
         sent=message.id
         if(ctx.agents.get(target)!==agent||!authority.workspace(job.ownerSessionId,job).sessionIds.includes(target)||ctx.workspaceRegistry.archivedSessionIds.includes(target))failure('report-admission-changed')
         const delivered=deps.freezeMessage?deps.freezeMessage(message):message
-        if(job.report.wake)agent.followup(delivered);else agent.inject(delivered)
+        if(job.report.wake&&!guard.refused)agent.followup(delivered);else agent.inject(delivered)
         await claim(runId,[],sent,{reportState:await ctx.sessions.flush(agent.session)?'delivered':'unknown'})
         return
       } catch(error) {

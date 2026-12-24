@@ -5,52 +5,71 @@ import { markIn, textOf } from './prompts.js'
 const START=/^Scheduled instruction \(schedule=([^,\s]+), run=([^)\s]+)\)\./
 
 /**
- * Prompts of runs that no longer exist. dsh keeps a session's queue on disk, so after a kill the prompt of a cut run may
- * still wait there. Whoever wakes the session next would start it, without the limits of a scheduled run.
+ * A job's prompt runs only with the limits of its job: its run has bound it to its agent. Any other one leaves the queue, for
+ * example that of a run that was cut off, since dsh keeps a session's queue on disk. If one still gets into a step, it is
+ * taken out before the model sees it.
  *
  * To be created before the plugin waits for anything: dsh waits for the listeners of `agent/created` before a message can
  * start a turn, so from here on nobody is faster. Sessions that were open already are cleaned in `open`.
  */
 export function createLeftovers(ctx) {
   const early=new WeakSet(ctx.agents.list()),ready=Promise.withResolvers()
-  let runs,isLive
+  let runs,bindingOf
+  const named=message=>START.exec(message.content?.[0]?.text??'')
   /**
-   * Only the plugin's own prompt, of a stored run, under the id that this run has recorded, and only if the run is over.
-   * @param found runs of which the queue has already given a prompt.
+   * The run of a subagent's prompt, which is a plain user message, and somebody else's may quote it. Until dsh has told its
+   * id, the run has the mark of its secret. An older version recorded nothing then, so there the first line has to do.
    */
-  function isLeftover(agent,message,found) {
-    const source=message.source
-    let run,own=false
-    if(source?.kind==='extended-schedule') {
-      run=runs.get(source.runId)
-      own=run?.messageId===message.id&&run.jobId===source.scheduleId
-    } else if(source?.kind==='user') {
-      // A subagent's prompt is a plain user message, and somebody else's may quote it. Until dsh has told its id, the run has
-      // the mark of its secret. An older version recorded nothing then, so there only the first in the queue counts.
-      const text=textOf(message)??'',named=START.exec(text)
-      run=named?runs.get(named[2]):undefined
-      own=run?.initialSource==='user'&&run.executorSessionId===agent.id&&run.jobId===named[1]&&!found.has(run.id)
-        &&(run.messageId===undefined||[message.id,markIn(text)].includes(run.messageId))
-      if(own)found.add(run.id)
-    }
-    return own&&!isLive(run.id)
+  function childRun(agent,message) {
+    const found=message.source?.kind==='user'?named(message):null,run=found?runs?.get(found[2]):undefined
+    return run?.initialSource==='user'&&run.executorSessionId===agent.id&&run.jobId===found[1]
+      &&(run.messageId===undefined||[message.id,markIn(textOf(message)??'')].includes(run.messageId))?run:undefined
   }
-  /** Take them out of the queue. Throws if one stays, and then the caller must not wake the session. */
+  const isPrompt=(agent,message)=>message.source?.kind==='extended-schedule'||childRun(agent,message)!==undefined
+  /** The binding of exactly this prompt in this agent. */
+  function bindingFor(agent,message) {
+    const binding=bindingOf?.(agent.id)
+    if(binding?.agent!==agent)return
+    return (binding.policy.messageId===undefined?childRun(agent,message)?.id===binding.runId:binding.policy.messageId===message.id)?binding:undefined
+  }
+  const isLoose=(agent,message)=>{const binding=bindingFor(agent,message);return isPrompt(agent,message)&&(!binding||binding.turn!==undefined)}
+  /** Take the loose ones out of the queue. Throws if one stays, and then the caller must not wake the session. */
   function clear(agent) {
     if(!runs)failure('plugin-unloaded')
-    const found=new Set()
     for(const message of [...agent.inbox.nextTurn,...agent.inbox.nextStep])
-      if(isLeftover(agent,message,found)&&!agent.inbox.remove(message.id))failure('leftover-prompt-not-removed')
+      if(isLoose(agent,message)&&!agent.inbox.remove(message.id))failure('leftover-prompt-not-removed')
   }
   function tidy(agent) {
     try{clear(agent)}
-    catch(error){ctx.logger.warn(`extended schedules: the waiting prompt of an interrupted run may still start in session ${agent.id}: ${String(error.message).slice(0,512)}`)}
+    catch(error){ctx.logger.warn(`extended schedules: a prompt without its run could not be taken out of the queue of session ${agent.id}; it is held back when its turn comes: ${String(error.message).slice(0,512)}`)}
   }
-  const off=ctx.on('agent/created',async({agent})=>{await ready.promise;if(runs)tidy(agent)})
+  const offs=[
+    ctx.on('agent/created',async({agent})=>{await ready.promise;if(runs)tidy(agent)}),
+    // Somebody has moved, changed or put back a message of the queue.
+    ctx.on('agent/inbox/inserted',({agent,message})=>{if(runs&&isLoose(agent,message))tidy(agent)}),
+    // The last check, around the listeners of everybody else.
+    ctx.on('agent/pre-step',async({agent,turn,step,messages},next)=>{
+      const mayBe=message=>message.source?.kind==='extended-schedule'||message.source?.kind==='user'&&named(message)
+      if(messages.some(mayBe))await ready.promise
+      const others=messages.filter(message=>!isPrompt(agent,message))
+      if(step===1&&messages.length>0&&others.length===0&&!messages.some(message=>bindingFor(agent,message)))return {kind:'reject'}
+      const decision=await next()
+      // Also what another listener has added.
+      if(decision.kind!=='enter'||!decision.messages.some(mayBe))return decision
+      await ready.promise
+      const bound=message=>{const binding=bindingFor(agent,message);return binding?.active===true&&binding.turn===turn}
+      const kept=decision.messages.filter(message=>!isPrompt(agent,message)||bound(message))
+      if(kept.length===decision.messages.length)return decision
+      ctx.logger.warn(`extended schedules: a prompt without its run was held back in session ${agent.id}`)
+      // A later step of a turn goes on without it.
+      return step===1&&others.length===0?{kind:'reject'}:{...decision,messages:kept}
+    },{prepend:true}),
+  ]
   return {
     clear,
-    open(table,live) {
-      runs=table;isLive=live
+    /** @param binding answers the binding of a session's agent, if it has one. */
+    open(table,binding) {
+      runs=table;bindingOf=binding
       for(const agent of ctx.agents.list())tidy(agent)
       ready.resolve()
     },
@@ -61,6 +80,6 @@ export function createLeftovers(ctx) {
       const events=agent.session.snapshotEvents()
       return whereIs(events,run.messageId)==='taken'||events.some(event=>event.type==='user/message'&&event.data.id===run.messageId&&event.time>=performance.timeOrigin)
     },
-    close(){off();runs=undefined;ready.resolve()},
+    close(){for(const off of offs)off();runs=undefined;ready.resolve()},
   }
 }

@@ -9,6 +9,7 @@ import { createLeftovers } from '../leftovers.js';
 import { Refused, refusalOf } from '../readers.js';
 import { isLost, LOOK_BACK_MS, LOST_NOTE, whereIs } from '../messages.js';
 import { diskHost } from './disk-host.mjs';
+import { switchable } from './one-person.mjs';
 
 const MINUTE = 60_000, textOf = ({ message }) => message.content[0].text;
 // As dsh writes them: only what a turn takes has no `outcome`.
@@ -118,6 +119,17 @@ test('a lost notice about a cut run is sent again, wherever it had gone', async 
   }
 });
 
+test('a right that ends just before a notice is sent: only the job\'s own session hears it, and it starts no turn', async t => {
+  for (const repeated of [false, true]) {
+    const start = await disk(t), { on, readers } = switchable(), host = await start(), id = await host.create({ report: { sessionId: 'manager', wake: true } }), run = await host.begin(id); await host.close(); let from = host, lost;
+    if (repeated) { from = await start({ time: host.now() + 1000 }); await from.engine.announce(); assert.deepEqual(from.sent.map(one => [one.to, one.wake]), [['manager', true]]); lost = from.runs.get(run.id).reportMessageId; }
+    let asked = 0; on.assert = () => ++asked === 1;
+    const next = await restart({ start, host: from }, { manager: [], owner: [] }, { readers });
+    assert.deepEqual(next.sent.map(one => [one.to, one.wake]), [['owner', false]]); const { reportState, reportMessageId } = next.runs.get(run.id);
+    assert.equal(reportState, 'delivered'); assert.equal(reportMessageId, next.sent[0].message.id); assert.notEqual(reportMessageId, lost);
+  }
+});
+
 test('a lost ping or correction is not sent again; the history says "unknown"', async t => {
   const f = await reported(t), run = last(f.host, f.id), item = (key, messageId, status = 'delivered') => ({ key, type: 'ping', targetSessionId: 'owner', at: 1, status, messageId });
   await f.host.runs.put(run.id, { ...run, actions: [item('a', 'gone'), item('b', 'read'), item('c', 'waits'), item('d', 'refused', 'rejected')] });
@@ -156,6 +168,15 @@ test('failed starts of a job with a report session: each is reported there, so n
 test('failed starts, and the report session is gone too: the job\'s own session is told', async t => {
   const { host, id, fail, told } = await failing(t, {}, ['manager']); await fail(); await fail(); await fail();
   await told(['owner']); await host.until(() => last(host, id).reportState === 'delivered'); assert.equal(host.jobs.get(id).lastIssue, FAILING);
+});
+
+test('a notice about failed starts starts no turn if the rights are gone', async t => {
+  for (const gone of [false, true]) {
+    const { on, readers } = switchable(), start = await disk(t), missing = [], host = await start({ missing, readers }), id = await host.create({ actions: ['report'], report: { wake: true } });
+    await host.jobs.put(id, { ...host.jobs.get(id), executor: { kind: 'existing', sessionId: 'nowhere' } }); missing.push('nowhere');
+    for (let i = 0; i < 3; i++) { if (i === 2 && gone) on.verify = () => host.jobs.get(id).lastIssue === FAILING; const before = host.runs.size; host.setTime(host.jobs.get(id).nextAt); await host.due(); await host.until(() => host.runs.size > before && !host.jobs.get(id).activeRunId); }
+    await host.until(() => host.sent.length === 1); assert.deepEqual([host.sent[0].to, host.sent[0].wake], ['owner', !gone]); assert.equal(textOf(host.sent[0]), failingText(host.jobs.get(id)));
+  }
 });
 
 test('a run that fails after its start, and an edit, are no failed starts in a row', async t => {

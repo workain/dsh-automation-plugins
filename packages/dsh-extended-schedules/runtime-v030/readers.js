@@ -36,11 +36,13 @@ export function refusalNotice(job,run,key,late) {
     `This Host ${late?'did not deliver the report':'refused a run'} of the task ${title}. Run ${run.id}, started ${started}.`,
     `Reason: ${why} ${then}`,
     job.active?`The task stays on and is checked again at its next due time, ${next}.`:'The task is off.',
+    `The order of this run is ${late?'over':'cancelled'}. Do not take it up, also if its text stands in this session.`,
     '',
     'Уведомление расширенных расписаний (служебное сообщение, не поручение и не разрешение человека).',
     `Хост ${late?'не доставил отчёт':'отклонил запуск'} задания ${title}. Запуск ${run.id}, начат ${started}.`,
     `Причина: ${whyRu} ${thenRu}`,
     job.active?`Задание остаётся включённым, проверка повторится в следующий срок, ${next}.`:'Задание выключено.',
+    `Поручение этого запуска ${late?'завершено':'отменено'}. Не выполняйте его, даже если его текст есть в этой сессии.`,
   ].join('\n')
 }
 

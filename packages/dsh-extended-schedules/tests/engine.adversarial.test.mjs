@@ -1,4 +1,4 @@
-import { readers } from './one-person.mjs'
+import { readers as onePerson, switchable } from './one-person.mjs'
 import { dshInstallAnchor } from './dsh-install.mjs'
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -22,10 +22,10 @@ class Table {
 const spec = extra => normalizeSpec({ title: 'Adversarial', instruction: 'Summarize', rrule: 'FREQ=MINUTELY', executor: { kind: 'existing', sessionId: 'owner' }, ...extra });
 const tick = () => new Promise(resolve => setImmediate(resolve));
 async function until(predicate) { for (let i = 0; i < 200; i++) { if (predicate()) return; await new Promise(resolve => setTimeout(resolve, 5)); } assert.ok(predicate(), 'bounded async settlement'); }
-function fixture(t, tables = {}) {
+function fixture(t, tables = {}, readers = onePerson) {
   let time = 120000, serial = 0;
   const jobs = tables.jobs ?? new Table(schema.job), runs = tables.runs ?? new Table(schema.run), operations = tables.operations ?? new Table(schema.operation);
-  const events = new EventEmitter(), starts = [], cancellations = [], reports = [];
+  const events = new EventEmitter(), starts = [], cancellations = [], reports = [], opened = [];
   const actor = { kind: 'human', ownerSessionId: 'owner', workspaceId: 'workspace', workspaceCreatedAt: 'incarnation-1', signal: new AbortController().signal };
   const authority = { actor: async input => ({ ...actor, ...input }), workspace() {}, visible() {}, scope: async () => ({ descendant: false }) };
   const executors = {
@@ -41,13 +41,13 @@ function fixture(t, tables = {}) {
     timing: { prepare: rrule => ({ rrule, nextAt: time + 60000 }), advance: () => ({ occurrenceAt: time, nextAt: time + 60000 }) },
     createUserMessage: input => ({ ...input, id: `report-${++serial}` }),
   };
-  const ctx = { logger: { warn() {} }, sessionController: { async resolveAgent() { return { agent: { session: {}, inject: message => reports.push(message), followup: message => reports.push(message) } }; } }, sessions: { async flush() { return true; } } };
+  const ctx = { logger: { warn() {} }, sessionController: { async resolveAgent(id) { opened.push(id); return { agent: { session: {}, inject: message => reports.push(message), followup: message => reports.push(message) } }; } }, sessions: { async flush() { return true; } } };
   const engine = createEngine(ctx, deps); engine.configure({ executors, clockRegistration: { changed() {} } });
   t.after(async () => { await engine.close(); for (const start of starts) events.emit(start.run.id, { reason: { kind: 'aborted' }, output: '' }); await tick(); });
   const invoke = (method, args, input = actor) => engine.invoke(method, args, input);
   const create = async extra => invoke('create', { operationId: `create-${++serial}`, spec: spec(extra) });
   const run = id => invoke('run', { id, expectedRevision: jobs.get(id).revision, operationId: `run-${++serial}` });
-  return { engine, deps, jobs, runs, operations, authority, executors, starts, cancellations, reports, actor, invoke, create, run,
+  return { engine, deps, jobs, runs, operations, authority, executors, starts, cancellations, reports, opened, actor, invoke, create, run,
     setTime: value => { time = value; }, complete: (id, reason = { kind: 'completed' }) => events.emit(id, { reason, output: 'result' }),
     due: (now = time) => engine.source.runDue({ now, signal: new AbortController().signal }) };
 }
@@ -204,4 +204,15 @@ test('human supersession fences scheduled run authority without cancelling share
   assert.equal(f.cancellations.length, 0);
   f.complete(admitted.runId, 'completed'); await until(() => !!f.runs.get(admitted.runId).finishedAt); await tick();
   assert.equal(f.reports.length, 0); assert.deepEqual(f.jobs.get(created.id).cursorBySession, {});
+});
+
+test('a run that was refused although its turn ended well: what it read counts as unread, and nothing is reported', async t => {
+  const { guard, readers } = switchable(), f = fixture(t, {}, readers), { id } = await f.create({ report: { sessionId: 'report-target', wake: true } });
+  const { runId } = await f.run(id); await until(() => f.starts.length === 1); guard.refuse('no-right'); f.complete(runId); await until(() => f.reports.length === 1);
+  assert.equal(f.runs.get(runId).status, 'failed'); assert.deepEqual(f.jobs.get(id).cursorBySession, {}); assert.deepEqual(f.opened, ['owner'], 'only the notice to its own session');
+});
+test('a right that ends with the run: the session of the report is not even opened', async t => {
+  const { on, readers } = switchable(), f = fixture(t, {}, readers), { id } = await f.create({ report: { sessionId: 'report-target', wake: true } });
+  const { runId } = await f.run(id); await until(() => f.starts.length === 1); on.verify = () => true; f.complete(runId); await until(() => f.reports.length === 1);
+  assert.equal(f.runs.get(runId).reportState, 'suppressed'); assert.deepEqual(f.opened, ['owner']); assert.deepEqual(f.jobs.get(id).cursorBySession, {});
 });

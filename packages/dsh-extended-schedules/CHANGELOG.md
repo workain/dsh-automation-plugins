@@ -12,6 +12,9 @@ What the default branch has on top of the released 0.5.1. Never pack or install 
 - Text that a job sends to a session, or that a session returns to a job, cannot pass for a line of the Host: each of its lines starts with "> ", and the lines of the Host stand above it. They also say what this Host has checked. A job's title is written as JSON on one line (#39).
 - Failed starts are told, lost messages are found, and refusals say why (#35, #36).
 - On a Host of an organization an agent creates, changes, starts, cancels or deletes a job only if everybody who wrote in its turn may do that on the page, in every session the job uses. The role of this moment counts (see the private tracker). After a restart, an agent can change jobs for a person only once that person has opened DSH again.
+- A job's prompt runs only with the limits of its job. If that is not possible, the run counts as not run, the history says why, and a repeating job goes on at its next due time. Messages of people run as usual.
+- A notice about a refused run starts no turn and says that the order is cancelled. The notice about an interrupted run goes to the report's session only after the same check as a report.
+- Who only pauses a job is no longer recorded as one of its setters. Who changes it, turns it on or starts it still is.
 - What a plugin wrote in the name of a person (`source.via`) does not count as a message of that person, on every Host.
 - Reminders, dsh's note about a changed task and the answers of the job tools hold no raw U+0085, U+2028 or U+2029, also without the session messenger.
 - The report of a run that did not complete says that it may hold an error message of this Host. A report with very many short lines stays within 16,000 characters of text.

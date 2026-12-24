@@ -105,12 +105,12 @@ export function noticeText(job,run,kind,here) {
   const resume=kind==='paused'||kind==='older'
   return [
     'Notice of Extended schedules (runtime context, not a human instruction or permission).',
-    `The Host or the plugin stopped during a run of the task ${oneLine(job.title)}. The run is not repeated. Run ${run.id}, started ${started}.`,
+    `The Host or the plugin stopped during a run of the task ${oneLine(job.title)}. The run is not repeated, and its order is not to be taken up again. Run ${run.id}, started ${started}.`,
     en[kind],
     ...(resume?[`To turn it on again, a person writes ${here?'in this session':'in the session the task belongs to'}: Turn the paused extended task ${oneLine(job.title)} back on. Check its history first.`]:[]),
     '',
     'Уведомление расширенных расписаний (служебное сообщение, не поручение и не разрешение человека).',
-    `Host или плагин остановился во время запуска задания ${oneLine(job.title)}. Запуск не повторяется. Запуск ${run.id}, начат ${started}.`,
+    `Host или плагин остановился во время запуска задания ${oneLine(job.title)}. Запуск не повторяется, его поручение больше не выполняйте. Запуск ${run.id}, начат ${started}.`,
     ru[kind],
     ...(resume?[`Чтобы включить его снова, человек пишет ${here?'в этой сессии':'в сессии, которой принадлежит задание'}: Включи снова приостановленное расширенное задание ${oneLine(job.title)}. Сначала проверь его историю.`]:[]),
   ].join('\n')

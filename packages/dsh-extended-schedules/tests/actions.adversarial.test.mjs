@@ -1,4 +1,4 @@
-import { readers } from './one-person.mjs'
+import { readers as onePerson, switchable } from './one-person.mjs'
 import { dshInstallAnchor } from './dsh-install.mjs'
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -23,7 +23,7 @@ class Table {
 }
 const tick = () => new Promise(resolve => setImmediate(resolve));
 async function settle(predicate) { for (let i = 0; i < 80 && !predicate(); i++) await tick(); assert.ok(predicate(), 'bounded settlement'); }
-async function fixture(t, { descendant = false, actions = ['ping', 'correct', 'report'] } = {}) {
+async function fixture(t, { descendant = false, actions = ['ping', 'correct', 'report'], readers = onePerson } = {}) {
   let time = 8_000_000, serial = 0, complete;
   const stuck = new Set(), clear = agent => { if (stuck.has(agent.id)) throw new Error('leftover-prompt-not-removed'); };
   const calls = [], cancellations = [], reports = [], jobs = new Table(), runs = new Table(), operations = new Table();
@@ -294,4 +294,13 @@ test('the report of a failed run does not say that its error message is not from
   const text = f.reports[0].content[0].text; assert.match(text, /\nOutcome: failed\n/); assert.doesNotMatch(text, /comes from this Host/); assert.ok(text.endsWith('\n\n> session-unavailable'));
   g.complete({ reason: { kind: 'completed' }, output: '\n'.repeat(16000) }); await settle(() => g.reports.length === 1);
   const long = g.reports[0].content[0].text; assert.match(long, /comes from this Host/); assert.ok(long.length < 17000);
+});
+
+test('a right that is gone: the captured text is not read again', async t => {
+  const { on, readers } = switchable(), f = await fixture(t, { readers }); assert.match((await f.read({}, f.exec)).text, /Quoted/);
+  on.verify = () => true; await assert.rejects(f.read({}, f.exec), { code: 'run-refused' });
+});
+for (const type of ['ping', 'correct']) test(`a right that ends right before a ${type}: the other session gets nothing`, async t => {
+  const { on, readers } = switchable(), f = await fixture(t, { readers }); if (type === 'correct') { f.target.status = 'running'; f.state.turnOpen = true; }
+  on.assert = () => true; assert.equal((await f.action({ ...f.args, type }, f.exec)).status, 'rejected'); assert.equal(f.calls.length, 0);
 });

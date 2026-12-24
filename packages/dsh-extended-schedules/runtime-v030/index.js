@@ -92,7 +92,7 @@ export async function apply(ctx) {
     native=await loadNative(ctx);schema=schemas(native.z)
     domain=await ctx.storageDomain.open(schema.domain)
     // No run is live before the engine exists.
-    leftovers.open(domain.table('runs'),id=>engine?.isLive(id)??false)
+    leftovers.open(domain.table('runs'),id=>engine?.workerBindings.get(id))
     setters=await openSetters(ctx,native)
     turnPolicy=await ctx.sessionProjections.register(controlProjection(native.z))
     modelPolicy=await ctx.sessionProjections.register(modelPolicyProjection(native.z))
