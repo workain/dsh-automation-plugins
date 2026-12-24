@@ -1,4 +1,4 @@
-import { guard } from './one-person.mjs'
+import { guard, switchable } from './one-person.mjs'
 import { dshInstallAnchor } from './dsh-install.mjs'
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -499,4 +499,16 @@ test('the label of a subagent has the title as JSON on one line', async () => {
     if (typeof label === 'string') assert.equal(said, label); else assert.match(said, label);
     await child.cancel(); await child.completion; await f.api.close();
   }
+});
+
+const NEW = { kind: 'new', provider: 'allowed', model: 'small', agentPreset: 'extended-schedule-worker' }, CHILD = { kind: 'subagent', parentSessionId: 'root', provider: 'allowed', model: 'small' };
+const sent = f => f.calls.filter(([name]) => ['followup', 'activation', 'child-input'].includes(name)).length, opened = f => f.calls.filter(([name]) => ['create', 'resume', 'bind', 'activation'].includes(name)).length;
+for (const [kind, executor] of [['existing', undefined], ['new', NEW], ['subagent', CHILD]]) test(`a right that is gone at any check before the prompt: nothing is sent (${kind})`, async () => {
+  const start = async (name, call) => {
+    const f = fixture(), { on, guard: check } = switchable(); let count = 0; f.deps.guardOf = () => check; on[name] = () => ++count === call;
+    await assert.rejects(f.api.start(job(executor), { id: 'run' }, captured), { code: 'run-refused' }); assert.equal(sent(f), 0); await f.api.close(); return f;
+  };
+  assert.equal(opened(await start('verify', 1)), 0, 'after the admission of its sessions: no session is opened for the run');
+  if (kind !== 'subagent') assert.ok(opened(await start('verify', 2)) > 0, 'after its session is ready');
+  await start('assert', 1);
 });

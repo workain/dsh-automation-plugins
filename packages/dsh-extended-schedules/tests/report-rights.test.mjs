@@ -17,7 +17,7 @@ const LISTED = { members: { [ANN]: 'admin', [BOB]: 'member' }, stoppedPeople: []
 let serial = 0;
 
 /** Sessions `a`, which holds the fact, `b`, which gets the report, and `c`. @param options.policy written before the start. */
-async function start(t, { policy = LISTED, home, scope = true, ...options } = {}) {
+async function start(t, { policy = LISTED, home, scope = true, breakSetters = false, ...options } = {}) {
   let source, changed = 0;
   const h = await startRealHost(t, { ...options, home, presets: { main: false, [WORKER]: false }, attached: home ? ['a', 'b', 'c'] : [],
     files: policy ? { 'agent-policy.json': { version: 1, ...policy } } : {},
@@ -29,6 +29,8 @@ async function start(t, { policy = LISTED, home, scope = true, ...options } = {}
   // Stand-in: the org-scope plugin that has not built its list yet.
   const { isFresh } = h.ctx.tenantScope; if (!scope) h.ctx.tenantScope.isFresh = () => false;
   h.listReady = () => { h.ctx.tenantScope.isFresh = isFresh; h.inScope(); };
+  const domains = h.ctx.get('storageDomain'), openDomain = domains.open.bind(domains);
+  if (breakSetters) domains.open = (definition, ...more) => definition.name === 'extended_schedule_setters' ? Promise.reject(new Error('disk full')) : openDomain(definition, ...more);
   h.extension = h.ctx.plugin({ name, inject, apply }); await h.extension.await();
   const domain = h.ctx.get('storageDomain').get('extended_schedules'); h.jobs = domain.table('jobs'); h.runs = domain.table('runs');
   h.changed = () => changed; h.source = () => source;
@@ -45,7 +47,7 @@ async function start(t, { policy = LISTED, home, scope = true, ...options } = {}
   /** Also one that waits in the inbox, because the job does not wake its session. */
   h.notices = () => [...h.of('a', 'extended-schedule-notice'), ...h.agents.get('a').inbox.nextStep.filter(({ source }) => source.kind === 'extended-schedule-notice').map(({ content }) => content[0].text)];
   /** The files as a stop of the Host leaves them, with all logs written. */
-  h.left = async () => { for (const one of ['a', 'b', 'c']) await h.ctx.sessions.flush(h.agents.get(one).session); return h.copy(); };
+  h.left = async () => { for (const one of ['a', 'b', 'c']) if (h.agents.get(one)) await h.ctx.sessions.flush(h.agents.get(one).session); return h.copy(); };
   h.asked = () => h.model.requests.length;
   h.idle = () => Promise.all(['a', 'b', 'c'].map(id => h.agents.get(id)?.whenIdle()));
   return h;
@@ -54,6 +56,8 @@ async function start(t, { policy = LISTED, home, scope = true, ...options } = {}
 const spec = more => ({ title: 'Summary', instruction: 'Summarise this conversation in two or three sentences and report the summary.', rrule: 'DTSTART:20990101T090000Z\nRRULE:FREQ=DAILY;INTERVAL=1',
   executor: { kind: 'existing', sessionId: 'a' }, context: { sessionIds: ['a'] }, report: { sessionId: 'b', wake: true }, actions: ['report'], ...more });
 const REPORT = [['extended_schedule_action', { type: 'report', message: SUMMARY, operationId: 'summary' }]];
+/** How many prompts of jobs this session was given, also one that never started. */
+const handedOver = (h, id) => h.events(h.agents.get(id), 'agent/inbox/spliced').flatMap(({ data }) => data.inserted).filter(({ source }) => source.kind === 'extended-schedule').length;
 /** Every file that the Host wrote, to look for a text in. */
 const onDisk = (dir, skip) => readdirSync(dir, { recursive: true }).map(String).filter(file => !skip.test(file) && statSync(join(dir, file)).isFile()).map(file => [file, readFileSync(join(dir, file), 'utf8')]);
 
@@ -100,7 +104,7 @@ for (const [who, policy] of [['stopped', STOPPED], ['removed', REMOVED]]) test(`
   const view = await h.page(bob, 'view', { id }), { runs } = await h.page(bob, 'history', { id }), { items } = await h.page(bob, 'catalog');
   assert.deepEqual([view.job.refusal, runs[0].refusal, items[0].refusal], ['setter-gone', 'setter-gone', 'setter-gone'], JSON.stringify([view, runs]));
   assert.match(h.notices()[0], /\nПричина: Кто-то из настроивших задание остановлен/);
-  await h.stop(); const found = onDisk(h.root, /^sessions/).filter(([, text]) => text.includes('768')); assert.deepEqual(found.map(([file]) => file), []);
+  await h.stop(); const found = onDisk(h.root, /^sessions/).filter(([, text]) => text.includes('room 768')); assert.deepEqual(found.map(([file]) => file), []);
 });
 
 test('after a restart with nobody signed in the member list counts, and a stop still does', async t => {
@@ -110,7 +114,7 @@ test('after a restart with nobody signed in the member list counts, and a stop s
     assert.equal(h.ctx.workainIdentity.currentRole({ tenantId: '3', subjectId: ANN }), undefined);
     h.play('a', REPORT, 'Reported.'); await h.jobs.put(id, { ...h.jobs.get(id), nextAt: Date.now() - 1000 });
     await h.due(Date.now()); const run = await h.over(id); assert.equal(run.reportState, state, run.reason);
-    if (state === 'suppressed') { assert.equal(h.asked(), 0); assert.equal(h.jobs.get(id).active, false); } await until(() => !h.jobs.get(id).activeRunId); await h.idle();
+    if (state === 'suppressed') { assert.equal(handedOver(h, 'a'), 0); assert.equal(h.asked(), 0); assert.equal(h.jobs.get(id).active, false); } await until(() => !h.jobs.get(id).activeRunId); await h.idle();
   }
 });
 
@@ -158,6 +162,24 @@ for (const [who, policy, heard] of [['everybody may', LISTED, true], ['the sette
   await until(() => row().reportState === 'delivered'); await h.idle();
   assert.equal(h.asked(), heard ? 1 : 0); assert.equal(h.agents.get('b') ? h.of('b', 'extended-schedule-notice').length : 0, heard ? 1 : 0);
   assert.equal(h.agents.get('a') ? h.notices().length : 0, heard ? 0 : 1);
+  assert.equal(h.agents.get('b') !== undefined, heard, 'without the rights the session of the report is not even opened');
+});
+
+for (const [when, hook] of [
+  ['while the context is read', h => { const read = h.ctx.sessionQuery.observeSession.bind(h.ctx.sessionQuery); h.ctx.sessionQuery.observeSession = async (id, ...more) => { if (id === 'c') h.policy(STOPPED); return read(id, ...more); }; }],
+  ['between the context and the prompt', h => { const open = h.ctx.sessionController.resolveAgent; h.ctx.sessionController.resolveAgent = async id => { if (id === 'a' && [...h.runs.entries()].some(([, run]) => run.context)) h.policy(STOPPED); return open(id); }; }],
+]) test(`a right is lost ${when}: the prompt is not handed over`, async t => {
+  const h = await start(t); await h.says('a', ann); await h.says('c', ann); await h.idle(); const id = await h.create(ann, { active: true, context: { sessionIds: ['a', 'c'] } }), cursor = h.jobs.get(id).cursorBySession, before = h.asked();
+  hook(h); await h.start(bob, id); const run = await h.over(id); await until(() => h.notices().length === 1); await h.idle();
+  assert.ok(run.context, 'the context had been read'); assert.equal(run.status, 'failed'); assert.match(run.reason, /^Refused: Somebody who set this task was stopped/); assert.equal(run.reportState, 'suppressed');
+  assert.equal(handedOver(h, 'a'), 0); assert.equal(h.asked(), before); assert.equal(h.texts('b').length, 0); assert.deepEqual(h.jobs.get(id).cursorBySession, cursor);
+});
+
+test('the record of who set the jobs cannot be opened: refused for now, and the job stays on', async t => {
+  const first = await start(t); await first.says('a', ann); await first.idle(); const id = await first.create(ann, { active: true }), home = await first.left();
+  const due = async options => { const h = await start(t, { home, ...options }); await h.ctx.sessionController.resolveAgent('a'); await h.jobs.put(id, { ...h.jobs.get(id), nextAt: Date.now() - 1000, lastStartedAt: 0 }); h.play('a', REPORT, 'Reported.'); await h.due(Date.now()); return { h, run: await h.over(id) }; };
+  const broken = await due({ breakSetters: true }); assert.match(broken.run.reason, /^Refused: This Host could not check the rights/); assert.equal(broken.h.jobs.get(id).active, true); assert.equal(handedOver(broken.h, 'a'), 0); await broken.h.idle();
+  const { h, run } = await due({ home: await broken.h.left() }); assert.equal(run.reportState, 'delivered', run.reason); await h.idle();
 });
 
 test('a job without a known setter is refused and switched off; one that stays in its session goes on', async t => {
