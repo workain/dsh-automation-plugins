@@ -142,6 +142,15 @@ test('cancel and delete add nobody, and the record goes with its job', async t =
   });
 });
 
+test('who only pauses a job does not set it; who changes something with the pause, or turns it on, does', async t => {
+  const h = await host(t), id = await h.create(member('alice'));
+  await h.edit(id, member('carol'), { active: false });
+  assert.deepEqual(await h.manual(id, member('bob')), { setBy: by('alice', 'bob') }); assert.doesNotMatch(JSON.stringify([...h.table().entries()]), /carol/);
+  const after = await h.restart(); assert.deepEqual(after.setters.attribution(after.jobs.get(id)), { setBy: by('alice') }, 'the record still fits the job');
+  await after.edit(id, member('dora'), { active: false, title: 'x' }); await after.edit(id, member('erin'), { active: true });
+  assert.deepEqual(after.setters.attribution(after.jobs.get(id)), { setBy: by('alice', 'dora', 'erin') });
+});
+
 test('survives a restart, and no tool result or stored job contains it', async t => {
   const h = await host(t);
   const id = await h.create(member('alice'));

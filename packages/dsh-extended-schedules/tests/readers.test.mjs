@@ -208,9 +208,10 @@ test('every refusal says why and what helps, in both languages, and names nobody
     assert.equal(next.active, !['setter-unknown', 'setter-gone'].includes(key));
     for (const late of [false, true]) {
       const lines = refusalNotice(next, run, key, late).split('\n');
-      assert.equal(lines.length, 9); assert.match(lines[2], /^Reason: \S.*\.$/); assert.match(lines[7], /^Причина: [А-ЯЁ].*\.$/);
-      assert.match(lines[1], late ? /did not deliver the report/ : /refused a run/); assert.match(lines[6], late ? /не доставил отчёт/ : /отклонил запуск/);
-      assert.match(lines[3], next.active ? /stays on.*1970-01-02/ : /^The task is off\.$/); assert.match(lines[8], next.active ? /остаётся включённым/ : /^Задание выключено\.$/);
+      assert.equal(lines.length, 11); assert.match(lines[2], /^Reason: \S.*\.$/); assert.match(lines[8], /^Причина: [А-ЯЁ].*\.$/);
+      assert.match(lines[1], late ? /did not deliver the report/ : /refused a run/); assert.match(lines[7], late ? /не доставил отчёт/ : /отклонил запуск/);
+      assert.match(lines[3], next.active ? /stays on.*1970-01-02/ : /^The task is off\.$/); assert.match(lines[9], next.active ? /остаётся включённым/ : /^Задание выключено\.$/);
+      assert.match(lines[4], late ? /^The order of this run is over\. Do not take it up/ : /^The order of this run is cancelled\. Do not take it up/); assert.match(lines[10], late ? /^Поручение этого запуска завершено\. Не выполняйте/ : /^Поручение этого запуска отменено\. Не выполняйте/);
     }
   }
   assert.equal(refusalOf(undefined), undefined); assert.equal(refusalOf('Not refused'), undefined); assert.equal(refusalOf('constructor'), undefined);

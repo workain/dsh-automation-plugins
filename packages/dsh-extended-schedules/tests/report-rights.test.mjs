@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
-import { startRealHost, until } from '../../dsh-session-messenger/tests/real-host.mjs';
+import { FOREVER, startRealHost, until } from '../../dsh-session-messenger/tests/real-host.mjs';
 import { byPerson, createUserMessage, tenant } from '../../dsh-session-messenger/tests/workain-host.mjs';
 import { apply, inject, name } from '../index.js';
 
@@ -81,7 +81,7 @@ test('set by an agent for the person who asked: the same', async t => {
   await until(() => !h.jobs.get(id).activeRunId); const again = h.jobs.get(id); await h.jobs.put(id, { ...again, lastStartedAt: 0 });
   await h.start(ann, id); const refused = await until(() => [...h.runs.entries()].map(([, row]) => row).find(row => row.id !== run.id && row.finishedAt)); await until(() => h.notices().length === 1); await h.idle();
   assert.equal(refused.status, 'failed'); assert.match(refused.reason, /^Refused: Somebody who set this task was stopped/); assert.equal(h.of('b', 'agent-message').length, 1);
-  assert.equal(h.asked() - before, 1, 'only the notice in the job\'s own session');
+  assert.equal(h.asked() - before, 0, 'the notice does not wake the session');
 });
 
 const STOPPED = { ...LISTED, stoppedPeople: [ANN] }, REMOVED = { members: { [BOB]: 'member' }, stoppedPeople: [] };
@@ -139,6 +139,25 @@ test('stopped after the last step and before the report: the run took place, its
   const resolve = h.ctx.sessionController.resolveAgent; h.ctx.sessionController.resolveAgent = async target => { if (target === 'b') h.policy(STOPPED); return resolve(target); };
   h.play('a', REPORT, 'Reported.'); await h.start(bob, id); const run = await until(async () => { const row = await h.over(id); return row.reportState === 'suppressed' && row; }); await until(() => h.notices().length === 1); await h.idle();
   assert.equal(run.status, 'failed'); assert.equal(h.texts('b').length, 0); assert.match(h.notices()[0], /did not deliver the report[\s\S]*не доставил отчёт/); assert.deepEqual(h.jobs.get(id).cursorBySession, cursor);
+});
+
+test('a right ends during a run in an existing session: the notice cancels the order and starts no turn', async t => {
+  const h = await start(t); await h.says('a', ann); await h.idle(); const id = await h.create(ann, { active: true }), before = h.asked(), stream = h.model.stream.bind(h.model);
+  h.model.stream = async function* (options) { if (options.sessionId === 'a') h.policy(STOPPED); yield* stream(options); };
+  h.play('a', REPORT, 'Reported.'); await h.start(bob, id); await h.over(id); await until(() => h.notices().length === 1); await h.idle();
+  assert.equal(h.asked() - before, 1, 'only the first step of the run'); assert.equal(h.agents.get('a').inbox.nextStep.length, 1, 'a person sees it with the next message');
+  assert.match(h.notices()[0], /\nThe order of this run is cancelled\. Do not take it up[\s\S]*\nПоручение этого запуска отменено\./);
+  h.model.stream = stream; await h.says('a', bob, 'What happened?'); assert.equal(h.of('a', 'extended-schedule-notice').length, 1);
+});
+
+for (const [who, policy, heard] of [['everybody may', LISTED, true], ['the setter was stopped', STOPPED, false], ['the setter was removed', REMOVED, false]]) test(`the notice about a run that was cut off needs the same rights as a report: ${who}`, async t => {
+  const first = await start(t); await first.says('a', ann); await first.idle(); const id = await first.create(ann, { active: true }), before = first.asked();
+  first.play('a', FOREVER); await first.start(ann, id); await until(() => first.asked() > before && [...first.runs.entries()][0][1].status === 'running');
+  const h = await start(t, { home: await first.left(), policy, scope: false }); await new Promise(resolve => setTimeout(resolve, 100)); const row = () => [...h.runs.entries()][0][1];
+  assert.equal(row().reportState, 'none', 'it waits until the Host can check'); h.listReady();
+  await until(() => row().reportState === 'delivered'); await h.idle();
+  assert.equal(h.asked(), heard ? 1 : 0); assert.equal(h.agents.get('b') ? h.of('b', 'extended-schedule-notice').length : 0, heard ? 1 : 0);
+  assert.equal(h.agents.get('a') ? h.notices().length : 0, heard ? 0 : 1);
 });
 
 test('a job without a known setter is refused and switched off; one that stays in its session goes on', async t => {

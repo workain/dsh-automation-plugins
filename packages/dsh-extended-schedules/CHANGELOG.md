@@ -8,6 +8,9 @@
 - **Jobs without a known setter must be created again**, for example those created before 0.4.0, unless they use one existing session only. `node list-jobs-without-setter.mjs FOLDER` lists them before the update; FOLDER holds `extended_schedules.json` (#49).
 - After a restart of the Host, the member list of harness-control counts until a person has opened DSH again (#49).
 - The text of a job is marked like all other text that is not from the Host (#49).
+- A job's prompt runs only with the limits of its job. If that is not possible, the run counts as not run, the history says why, and a repeating job goes on at its next due time. Messages of people run as usual.
+- A notice about a refused run starts no turn and says that the order is cancelled. The notice about an interrupted run goes to the report's session only after the same check as a report.
+- Who only pauses a job is no longer recorded as one of its setters. Who changes it, turns it on or starts it still is.
 - What a plugin wrote in the name of a person (`source.via`) does not count as a message of that person, on every Host.
 - Reminders, dsh's note about a changed task and the answers of the job tools hold no raw U+0085, U+2028 or U+2029, also without the session messenger.
 - The report of a run that did not complete says that it may hold an error message of this Host. A report with very many short lines stays within 16,000 characters of text.

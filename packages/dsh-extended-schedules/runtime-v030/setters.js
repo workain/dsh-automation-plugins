@@ -38,7 +38,7 @@ function withActing(known,{turn,caller}) {
 }
 
 /**
- * Who set each job: the agent turns and authenticated callers that created or edited it. Only the job's own message
+ * Who set each job: the agent turns and authenticated callers that created or changed it. Only the job's own message
  * names them; no tool result and no UI answer does. A recorded role is the one of that moment and must never be used.
  */
 export async function openSetters(ctx,{z,principalOf}) {
@@ -75,11 +75,12 @@ export async function openSetters(ctx,{z,principalOf}) {
     /**
      * Record an editor before the edit is stored, still under the stored revision. A crash before the edit then names one
      * editor too many. A crash after it leaves a record that fits no job, and so does an edit by an older version.
+     * Who only pauses the job is not recorded: that gives the job nothing.
      * @returns settles the record under the new revision once the edit is stored; undefined refuses the edit.
      */
     async edit(job,acting,pauseOnly) {
       if(!recorded(job))return async()=>{}
-      const known=fitting(job),setBy=withActing(known?.setBy??[],acting),incomplete=!known||known.incomplete===true
+      const known=fitting(job),setBy=pauseOnly?known?.setBy??[]:withActing(known?.setBy??[],acting),incomplete=!known||known.incomplete===true
       try{await put(job.id,setBy,incomplete,job.revision)}
       catch(error){
         warn(`who edits job ${job.id} was not recorded`,error)
