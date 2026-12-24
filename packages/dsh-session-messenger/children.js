@@ -1,6 +1,7 @@
 import { createRequire } from 'node:module'
 import { isAbsolute } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { inUse } from './ledger.js'
 import { hasMessage } from './tasks.js'
 
 /**
@@ -206,6 +207,37 @@ export function createChildren(ctx, { operations, rowOf, recordOf, readTurnState
     }
   }
 
+  /**
+   * Every session that was created with `child` below this one, on all levels, the nearest first, from the ledger. `live` says that it
+   * is in its workspace and not archived, `elsewhere` that it is not archived but in another workspace by now. An archived one is in the
+   * list too, because there may be a live one below it.
+   */
+  function below(id) {
+    const made = new Map(), found = [], seen = new Set([id])
+    for (const [, row] of operations.entries()) if (row.kind === 'create' && row.origin?.child && row.status !== 'rejected') made.set(row.sender, [...made.get(row.sender) ?? [], row])
+    for (let level = [id]; level.length > 0;) {
+      const next = []
+      for (const parent of level) for (const row of made.get(parent) ?? []) {
+        if (seen.has(row.sessionId)) continue
+        seen.add(row.sessionId); next.push(row.sessionId)
+        const live = inUse(ctx.workspaceRegistry, row)
+        found.push({ id: row.sessionId, parent, live, elsewhere: !live && !ctx.workspaceRegistry.archivedSessionIds.includes(row.sessionId) && attached(row.sessionId) })
+      }
+      level = next
+    }
+    return found
+  }
+
+  /**
+   * The ids of the sessions above this one, the nearest first: the one that created it and, as long as each of them is a child, the one
+   * that created that. These are the sessions that have it below them, and the creator of an ordinary one.
+   */
+  function above(id) {
+    const found = []
+    for (let row = rowOf(id); row && !found.includes(row.sender); row = row.origin?.child ? rowOf(row.sender) : undefined) found.push(row.sender)
+    return found
+  }
+
   /** The headers of these sessions by id. One search for all, because each one goes through every stored session. */
   async function headersOf(ids) {
     const found = ids.length === 0 ? [] : await ctx.sessionQuery.filterSessions([{ kind: 'id', values: ids }], stopping.signal)
@@ -335,7 +367,7 @@ export function createChildren(ctx, { operations, rowOf, recordOf, readTurnState
   let settled = Promise.resolve(), repaired = Promise.resolve()
   return {
     recorded: session => recordOf(session) !== null,
-    permissionsFor, finish, finishOpened, unfinished, depthOf, childless, madeByAgent, requireUnchanged, confirmPermissions, places,
+    permissionsFor, finish, finishOpened, unfinished, depthOf, childless, madeByAgent, below, above, requireUnchanged, confirmPermissions, places,
     /** Create or finish a session. `changed` is called if its creator does not have the reserved permissions any more, or nobody can tell. */
     async during(sessionId, changed, run) {
       creating.set(sessionId, changed)

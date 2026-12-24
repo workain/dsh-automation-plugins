@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { frame } from './frame.js'
 import { createPruning, messageLimit, recordOfMessage } from './ledger.js'
+import { stoppedBy, wakes } from './stopped.js'
 
 const ID = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/
 const MAX_RECORDS = 10000
@@ -52,15 +53,22 @@ const saidMayOpen = (session, id) => session.snapshotEvents().some(({ type, data
 export const validText = text => typeof text === 'string' && text.trim() !== '' && text.length <= 8000 && Buffer.byteLength(text) <= 24000
 
 /**
+ * @param aboveOf reads the ids of the sessions above another one (children.js).
  * @param reserve runs one reservation at a time, also those of created sessions with a task, which count in the same ledger.
  * Live runtime dependencies are injected so tests use the exact service without a second implementation.
  */
-export function createMessagingService(ctx, { table, createUserMessage, freezeMessage, access, unfinished = () => false, places, reserve = run => run(), now = Date.now }) {
+export function createMessagingService(ctx, { table, createUserMessage, freezeMessage, access, unfinished = () => false, aboveOf = () => [], places, reserve = run => run(), now = Date.now }) {
   if (typeof access?.require !== 'function') fail('access-check-required')
   const prune = createPruning(table)
   /** Refuse a message that would start one more session than may work on this Host. Nothing is written, so the same call works later. */
   function requirePlace({ policy: { limits } }, from, to) {
     if (places?.refuses(limits.runningPerHost, from, to)) fail(`running-limit: sessions that agents created work in all ${limits.runningPerHost} places on this Host, and this message would start one more. Nothing was sent and nothing is lost: this session still has the text, and when one of them is done, the same call works. That also holds for a result for the session that created this one. Do not retry now. Say so and wait.`)
+  }
+  const wakesNow = (target, acting, sender) => wakes(target, { id: sender.id, person: acting.person, above: aboveOf(target.id) })
+  /** Whether this message lies unread in a session that somebody stopped. Asked anew for every receipt. */
+  function waitsStopped(row) {
+    const target = ctx.agents.get(row.target)
+    return target?.status === 'idle' && target.inbox.nextTurn.some(({ id }) => id === row.messageId) && stoppedBy(target.session) !== undefined
   }
   let closed = false, poisoned = false, waiting = 0
   let tail = Promise.resolve()
@@ -95,11 +103,12 @@ export function createMessagingService(ctx, { table, createUserMessage, freezeMe
   }
 
   function receipt(row, duplicate = false) {
+    const waits = row.status === 'accepted' && waitsStopped(row)
     return { messageId: row.messageId, senderSessionId: row.sender, targetSessionId: row.target,
       workspaceId: row.workspaceId, status: row.status === 'reserved' ? 'unknown' : row.status,
       duplicate, depth: row.depth, ...(row.replyTo ? { replyTo: row.replyTo } : {}),
-      ...(row.reason ? { reason: row.reason } : {}),
-      note: row.status === 'accepted' ? 'Durably accepted by the target inbox; not proof of reading or an answer. An answer would arrive as a new message.' : row.status === 'rejected' ? 'Nothing was sent, because something changed at the last moment. If it still makes sense, send it once more with a new operationId.' : 'Do not resend with a new operationId. The outcome may be unknown; reuse this operationId only to read its receipt.' }
+      ...(row.reason ? { reason: row.reason } : {}), ...(waits ? { waiting: true } : {}),
+      note: waits ? 'Durably accepted, but somebody stopped the recipient, so this did not start it. The message waits there, normally until a person writes in that session. Do not send it again and do not wait for an answer; if you need one, say so to a person.' : row.status === 'accepted' ? 'Durably accepted by the target inbox; not proof of reading or an answer. An answer would arrive as a new message.' : row.status === 'rejected' ? 'Nothing was sent, because something changed at the last moment. If it still makes sense, send it once more with a new operationId.' : 'Do not resend with a new operationId. The outcome may be unknown; reuse this operationId only to read its receipt.' }
   }
 
   async function save(key, row) {
@@ -179,7 +188,9 @@ export function createMessagingService(ctx, { table, createUserMessage, freezeMe
     }
     requireRoom(acting)
     // An early answer, before a session that is not loaded is opened for nothing.
-    requirePlace(acting, sender.id, a.sessionId)
+    // An open one that works, or that somebody stopped, is not started by this, so it needs no place.
+    const open = ctx.agents.get(a.sessionId)
+    if (!open || wakesNow(open, acting, sender)) requirePlace(acting, sender.id, a.sessionId)
     const time = now()
     const recent = records.filter(row => time - row.createdAt < 60000)
     if (recent.filter(row => row.sender === sender.id).length >= MAX_PER_MINUTE) fail('sender-rate-limit')
@@ -204,20 +215,24 @@ export function createMessagingService(ctx, { table, createUserMessage, freezeMe
       const reserving = requireOpen(access.require(sender, 'send', subject, false))
       requireRoom(reserving)
       if (unfinished(target.session)) fail('child-unfinished: the creation of this session did not finish, so it may have wider permissions than its creator. Do not retry; a person can write in it.')
-      requirePlace(reserving, sender.id, target.id)
+      if (wakesNow(target, reserving, sender)) requirePlace(reserving, sender.id, target.id)
       const reserved = { signature, sender: sender.id, target: target.id, workspaceId: workspace.id,
         incarnation: workspace.createdAt, messageId: delivered.id, status: 'reserved', createdAt: time, depth,
         ...(a.replyTo ? { replyTo: a.replyTo } : {}), ...recordOfMessage(reserving) }
       await save(key, reserved)
-      let message
+      let message, wake
       try {
         scope(exec, workspace, a.sessionId)
-        message = delivered.finish(access.confirms(requireOpen(access.require(sender, 'send', subject, false)), a.sessionId))
+        const sending = requireOpen(access.require(sender, 'send', subject, false))
+        message = delivered.finish(access.confirms(sending, a.sessionId))
+        wake = wakesNow(target, sending, sender)
+        // It may have ended its turn meanwhile and given its place back.
+        if (wake) requirePlace(sending, sender.id, target.id)
         if (ctx.agents.get(target.id) !== target || target.inbox.nextTurn.length + target.inbox.nextStep.length >= 16) fail('target-admission-changed')
       }
       catch { return { ...reserved, status: 'rejected', reason: 'admission-changed-before-enqueue' } }
       // Still in the lock: the next check of the places must see that this session starts.
-      try { target.followup(message); places?.woke(target, delivered.id) } catch { return { ...reserved, status: 'unknown', reason: 'delivery-or-persistence-not-confirmed' } }
+      try { if (wake) { target.followup(message); places?.woke(target, delivered.id) } else target.send(message, 'next-turn', false) } catch { return { ...reserved, status: 'unknown', reason: 'delivery-or-persistence-not-confirmed' } }
       return reserved
     })
     if (row.status !== 'reserved') { await save(key, row); return receipt(row) }

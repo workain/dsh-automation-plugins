@@ -13,6 +13,7 @@ export const REQUESTS = {
   send: ({ sessionId }) => ({ action: 'session/prompt', resources: [session(sessionId)], args: { request: { sessionId } } }),
   // What the browser asks for before it shows a session.
   open: ({ sessionId }) => ({ action: 'session/follow', resources: [session(sessionId)], args: { request: { address: { kind: 'session', sessionId } } } }),
+  stop: ({ sessionId }) => ({ action: 'session/cancel', resources: [session(sessionId)], args: { request: { sessionId } } }),
   create: ({ workspaceId }) => ({ action: 'session/create', resources: [{ kind: 'workspace', id: workspaceId }], args: { request: { workspaceId } } }),
   // Members archive through agents although the browser refuses them (operator, Q2). `memberArchive: false` ends that.
   archive: ({ sessionId }, policy) => policy.memberArchive ? REQUESTS.send({ sessionId })
@@ -27,7 +28,8 @@ const LIMITS = { waiting: 'more than 1000 messages waited in one queue', removed
 /** What helps if a person writes into a turn that also works for somebody who may not act any more. */
 const NEW_TURN = 'This turn also works for somebody who may not act any more. Once it has ended, a new message from a person starts a turn without them.'
 const GONE = new Set(['person-stopped', 'person-not-a-member', 'person-absent', 'person-without-role', 'no-identity'])
-const OPERATION = { list: 'read', send: 'send', create: 'create', archive: 'archive' }
+// The policy has no operation of its own for a stop. Who may write in a session may stop it, as in the browser.
+const OPERATION = { list: 'read', send: 'send', stop: 'send', create: 'create', archive: 'archive' }
 
 /**
  * The rights check in front of every tool. It can only refuse; every other check of the messenger stays.
