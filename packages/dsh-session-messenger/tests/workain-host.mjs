@@ -130,7 +130,8 @@ export async function startHost(t, { tenancy = true, settle = true, maxDepth, en
   })
   if (!stack) ctx.provide('systemPrompt', { getSectionOrder: () => 1, section: () => () => {} })
   let tools = new Map()
-  if (!stack) ctx.provide('tools', { register: (tool) => { tools.set(tool.name, tool); return () => tools.delete(tool.name) } })
+  const guards = new Set()
+  if (!stack) ctx.provide('tools', { register: (tool) => { tools.set(tool.name, tool); return () => tools.delete(tool.name) }, guard: (check) => { guards.add(check); return () => guards.delete(check) } })
   ctx.provide('profileContext', { home: root, installAnchor: dshInstallAnchor() })
   if (stack) ({ agents, session, tools } = await stack({ ctx, root, own, calls }))
   else if (more) await more({ ctx, agents, session, own })
@@ -164,7 +165,7 @@ export async function startHost(t, { tenancy = true, settle = true, maxDepth, en
 
   const policyFile = join(dir, 'agent-policy.json')
   const host = {
-    ctx, root, logs, calls, agents, own, workspace, archived, mount, plugin, stop, policyFile, tools, session,
+    ctx, root, logs, calls, agents, own, workspace, archived, mount, plugin, stop, policyFile, tools, guards, session,
     settle: async () => { settleLoader(); await new Promise(resolve => setImmediate(resolve)) },
     /** Write the policy the way harness-control does: a new file that replaces the old one. */
     policy(value) {

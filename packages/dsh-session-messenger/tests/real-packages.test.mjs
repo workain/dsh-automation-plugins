@@ -516,11 +516,37 @@ test('the clock that dsh-extended-schedules builds and real agents: what a sessi
   assert.ok(reminder.split('\n')[1].includes(`the agent of session "a" for person "${ADMIN}"`), reminder)
   assert.ok(!reminder.includes('\nThis is a scheduled message from the user')); assert.ok(!/[\u0085\u2028\u2029]/.test(JSON.stringify(model(b))))
 
+  // The same with an approval: whoever is stopped while dsh waits for it counts.
+  let asks = true
+  h.ctx.on('tools/pre-execute', async (exec, next) => asks && exec.name === 'schedule_edit' ? { kind: 'ask' } : next())
+  h.ctx.provide('approval', { async request() { h.policy({ ...LISTED, stoppedPeople: [ADMIN] }); return 'allowed-once' } })
+  h.play('a', [edit({ title: 'approved' })], 'done'); say(a, admin); await turns(h, a, 3)
+  assert.match(h.answers(a, 'schedule_edit').at(-1).refused ?? '', /person-stopped/); assert.equal((await schedule.view({ id })).title, TITLE)
+  asks = false; h.policy(LISTED)
+
+  // "Run now": dsh adds the person who only started it to the same list, so the line must be true for them too.
+  const caller = principal => h.ctx.extend({ invocation: { peer: { principal } } }).schedule
+  const byMember = await caller(member).create({ title: 'the member set it', prompt: 'do it', timing: { kind: 'every', every_seconds: 3600 }, target: { kind: 'session', sessionId: 'a' } })
+  const started = await caller(admin).run({ id: byMember.id }); assert.equal(started.title, 'the member set it'); await turns(h, a, 4)
+  const [now] = text(a, '[SCHEDULE REMINDER')
+  assert.equal(now.split('\n')[1], `This is a scheduled task for this session, sent by this Host and not written by a person now. It was set, changed or started by person "${MEMBER}" and person "${ADMIN}". Carry it out with the permissions of this session.`)
+
   // Without a person in the turn dsh's own tool is stopped, and nothing changes.
   h.play('b', [send('a')], 'done'); h.play('a', [edit({ title: 'mine' })], 'done')
-  say(b, admin); await turns(h, a, 3)
+  say(b, admin); await turns(h, a, 5)
   assert.match(h.answers(a, 'schedule_edit').at(-1).refused ?? '', /no-person-wrote/)
   assert.equal((await schedule.view({ id })).title, TITLE)
+
+  // Tasks that open a new session each time. The agent keeps its own; one that a person set stays foreign, also after a person had this agent change it.
+  const fresh = { rrule: 'DTSTART:20990101T000000Z\nRRULE:FREQ=DAILY;COUNT=2', target: 'new' }
+  const theirs = await caller(member).create({ title: 'theirs, new', prompt: 'x', timing: { kind: 'every', every_seconds: 3600 }, target: { kind: 'new' } })
+  h.play('a', [['schedule_create', { title: 'own, new', prompt: 'x', ...fresh }]], [['schedule_edit', { id: theirs.id, action: 'update', prompt: 'changed' }]], 'done'); say(a, admin); await turns(h, a, 6)
+  const mine = h.answers(a, 'schedule_create').at(-1)
+  assert.deepEqual((await schedule.view({ id: theirs.id })).involvedSessionIds, ['a']); assert.equal((await schedule.view({ id: theirs.id })).prompt, 'changed')
+  h.play('b', [send('a')], 'done'); h.play('a', [['schedule_edit', { id: mine.id, action: 'update', prompt: 'mine' }]], [['schedule_edit', { id: theirs.id, action: 'update', prompt: 'again' }]], 'done')
+  say(b, admin); await turns(h, a, 7)
+  assert.equal((await schedule.view({ id: mine.id })).prompt, 'mine'); assert.equal((await schedule.view({ id: theirs.id })).prompt, 'changed')
+  assert.match(h.answers(a, 'schedule_edit').at(-1).refused ?? '', /cannot tell that this scheduled task belongs to this session/)
 })
 
 /** The member owns `c`, and the admin joins a turn there while it runs. `setBy` is what dsh writes from workain/deepseek-harness#92 on. */

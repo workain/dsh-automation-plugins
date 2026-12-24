@@ -243,11 +243,10 @@ export function createAccess(ctx, { hostType, policies, readTurnState, receivedB
       return writers?.every(({ from }) => from === 'person') ? [...new Set(writers.map(({ person }) => person.subjectId))] : undefined
     },
     /**
-     * Refuse a turn that may not change a scheduled task of another session.
+     * Refuse a turn that may not change a scheduled task of another session. `prepare` comes first.
      * @param sessionId the session the task belongs to; `null` if there is none, so that only the first rule can be asked.
      */
-    async mayEdit(agent, sessionId, signal) {
-      await prepare(agent, signal)
+    mayEdit(agent, sessionId) {
       logged(agent, 'edit of a scheduled task', () => {
         const acting = resolve(agent)
         if (!acting.person) throw new Refusal('no-person-wrote')
