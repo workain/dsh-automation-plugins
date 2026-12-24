@@ -27,6 +27,8 @@ const LIMITS = { waiting: 'more than 1000 messages waited in one queue', removed
   taken: 'one turn took more than 1000 messages and end notices of subagents without reading them' }
 /** What helps if a person writes into a turn that also works for somebody who may not act any more. */
 const NEW_TURN = 'This turn also works for somebody who may not act any more. Once it has ended, a new message from a person starts a turn without them.'
+/** The refusals that are about the person's rights. Any other one can mean that the Host does not have its list of sessions yet: after a start that list grows for some seconds. */
+const NO_RIGHT = new Set(['tenant-action-not-granted', 'tenant-read-only'])
 const GONE = new Set(['person-stopped', 'person-not-a-member', 'person-absent', 'person-without-role', 'no-identity'])
 // The policy has no operation of its own for a stop. Who may write in a session may stop it, as in the browser.
 const OPERATION = { list: 'read', send: 'send', stop: 'send', create: 'create', archive: 'archive' }
@@ -243,6 +245,37 @@ export function createAccess(ctx, { hostType, policies, readTurnState, receivedB
       const turn = ref.turn === undefined ? null : await lookTurn(ref, signal)
       const writers = turn?.authors.map(author => author.from === 'via' ? author.by ?? { from: 'stranger' } : author).filter(({ from }) => ['person', 'telegram', 'stranger', 'local'].includes(from))
       return writers?.every(({ from }) => from === 'person') ? [...new Set(writers.map(({ person }) => person.subjectId))] : undefined
+    },
+    /**
+     * Whether a message that this session received could still be sent to it now, for the people in its ledger row: the test of `send`.
+     * Somebody who was only not here for long counts as before.
+     * @returns `state` is `ok`, `gone` or `unknown`; `final` says that waiting does not change it, `starting` that the Host itself is not ready to answer.
+     */
+    standing(sessionId, messageId) {
+      const host = hostType()
+      if (host === undefined) return { state: 'unknown', starting: true }
+      const row = receivedBy(sessionId).get(messageId)
+      // A Host of one owner has no members, so nobody can have left. Elsewhere a message without its people is nobody's.
+      if (!row?.actors) return host === 'single-owner' ? { state: 'ok' } : { state: 'unknown', final: true }
+      const policy = policies[host](), known = ctx.get('workainIdentity')
+      // Neither the policy nor its last good copy can be read, so nobody knows who was stopped.
+      if (policy.unknown) return { state: 'unknown' }
+      const identity = known?.lastSeenAtMs && { organizationId: known.organizationId, currentRole: person => known.currentRole?.(person), lastSeenAtMs: () => now() }
+      const test = actor => vet(actor, { policy, identity, now: now() })
+      try {
+        for (const actor of row.behind ?? []) test(actor)
+        for (const actor of row.actors) {
+          const refused = decide(test(actor).principal, REQUESTS.send({ sessionId }))
+          if (refused !== undefined) return NO_RIGHT.has(refused) ? { state: 'gone', final: true } : { state: 'unknown', starting: true }
+        }
+        return { state: 'ok' }
+      } catch (error) {
+        if (!(error instanceof Refusal)) throw error
+        // Where there is a member list, whoever is not on it has left, also if the Host has not seen them since its start.
+        return error.code !== 'no-identity' && error.code !== 'identity-plugin-too-old' ? { state: 'gone', final: true }
+          : identity?.organizationId === undefined ? { state: 'unknown', starting: true }
+            : policy.members ? { state: 'gone', final: true } : { state: 'unknown' }
+      }
     },
     /**
      * Refuse a turn that may not change a scheduled task of another session. `prepare` comes first.

@@ -222,7 +222,7 @@ test('the right is lost while the answer is being written to the ledger', async 
   const access = h.ctx.remoteAccess, { decide } = access, answer = { sessionId: 'a', message: 'x', replyTo: message.id }
   table.put = async (key, row) => { await put(key, row); if (row.status === 'reserved') deny(h, MEMBER, 'b', 'session/follow') }
   const receipt = await h.call(h.b, 'send', answer)
-  assert.equal(receipt.status, 'rejected'); assert.match(receipt.note, /^Nothing was sent.*once more with a new operationId/); assert.deepEqual(h.a.inbox.nextTurn, [])
+  assert.equal(receipt.status, 'rejected'); assert.match(receipt.note, /^The recipient did not get this message.*once more with a new operationId/); assert.deepEqual(h.a.inbox.nextTurn, [])
   // Nothing went out, so the message is still open for one answer.
   table.put = put; access.decide = decide
   assert.equal((await h.call(h.b, 'send', answer)).status, 'accepted')

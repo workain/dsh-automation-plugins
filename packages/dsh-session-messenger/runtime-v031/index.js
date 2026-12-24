@@ -9,10 +9,12 @@ import { POLICY_FILE, policyFileReader, policyFromSettings } from './policy-file
 import { createTasks } from './tasks.js'
 import { createMessagingService } from './service.js'
 import { turnStateDefinition, turnStateSchema } from './turn-state.js'
+import { keepWaiting } from './keep.js'
 import { createLifecycleService } from './lifecycle.js'
 import { noticeOldTimers } from './notice.js'
 import { guardEdits, nameSetters } from './schedules.js'
 import { noteStop } from './stopped.js'
+import { withholdMessages } from './withhold.js'
 
 export const name = 'workspace-session-messenger'
 export const inject = ['profileContext', 'tools', 'agents', 'sessions', 'sessionQuery', 'sessionController', 'workspaceRegistry', 'remoteAccess', 'storageDomain', 'systemPrompt', 'sessionProjections']
@@ -83,6 +85,11 @@ export async function apply(ctx, config) {
     const disposers = []
     try {
       disposers.push(ctx.on('workspace/session-activity', lifecycle.guardArchive))
+      disposers.push(keepWaiting(ctx))
+      disposers.push(withholdMessages(ctx, { access, freezeMessage, refused: async (messageId) => {
+        // The state of a message that did not go out: the sender may send it again, and it does not count for the limits.
+        for (const [key, row] of receipts.entries()) if (row.messageId === messageId) await receipts.put(key, { ...row, status: 'rejected', reason: 'admission-changed-before-enqueue' })
+      } }))
       disposers.push(noteStop(ctx, { createUserMessage, aboveOf: children.above }))
       disposers.push(noticeOldTimers(ctx, { hostType, readTurnState, recordsSetters, createUserMessage }))
       disposers.push(nameSetters(ctx, { access, hostType, freezeMessage }))
