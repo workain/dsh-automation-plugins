@@ -332,6 +332,12 @@ for (const what of ['a child', 'a session created without a person']) test(`${wh
 
 /** An ordinary session that a person asked `agent` for. */
 const ordinary = async (h, agent) => h.agents.get((await use(h, agent, CREATE, {}, byPerson(member))).sessionId)
+/** A child of a session that has none any more. 0.5.1 could create one, and its ledger row stays. */
+const childOf051 = async (h, agent) => {
+  const made = await ordinary(h, agent), [key, row] = [...h.table('operations').entries()].find(([, { sessionId }]) => sessionId === made.id)
+  await h.table('operations').put(key, { ...row, origin: { ...row.origin, child: true, counted: true, depth: 1 } })
+  return made
+}
 /** Let these sessions call the tool `gate`, which waits until the returned function is called. */
 const gated = (h) => {
   const gate = Promise.withResolvers()
@@ -341,7 +347,7 @@ const gated = (h) => {
 }
 
 test('a child may wake its creator while the Host is full, an ordinary session may not wake the one it came from', async (t) => {
-  const h = await organization(t, full(2)), s0 = await ordinary(h, await h.session('a')), s1 = await ordinary(h, s0), c = await blank(h, s1), open = gated(h)
+  const h = await organization(t, full(2)), s0 = await ordinary(h, await h.session('a')), s1 = await ordinary(h, s0), c = await childOf051(h, s1), open = gated(h)
   const report = { operationId: 'report', sessionId: s0.id, message: 'the report' }
   h.play(c.id, [['gate', {}]], [[SEND, { operationId: 'result', sessionId: s1.id, message: 'the result' }]], 'done')
   h.play(s1.id, [[SEND, report]], 'done')
@@ -364,7 +370,7 @@ test('20 chains of ordinary sessions with a child at the end: at most twice the 
   while (chains.length < 20) chains.push(...await Promise.all([0, 1, 2, 3].map(async (index) => {
     const chain = [await ordinary(h, await h.session(`root-${chains.length + index}`))]
     while (chain.length < 4) chain.push(await ordinary(h, chain.at(-1)))
-    return [...chain, await blank(h, chain.at(-1))]
+    return [...chain, await childOf051(h, chain.at(-1))]
   })))
   // Everybody passes the message on to the one above, and goes on working.
   for (const [index, chain] of chains.entries()) for (const [at, agent] of chain.entries()) {
@@ -490,7 +496,8 @@ test('a creation that hangs does not hold up the messages of other sessions', as
 })
 
 test('a task that asks for more sessions gets none, in its own turn, by a timer or by archiving', async (t) => {
-  const h = await organization(t, { limits: { createsPerRootTurn: 2, createsPerMinute: 100 } }), a = await h.session('a')
+  const h = await organization(t, { limits: { createsPerRootTurn: 2, createsPerMinute: 100 } }), top = await h.session('top')
+  const a = h.agents.get((await child(h, top, {}, byPerson(member))).sessionId), before = h.answers(a, CREATE).length
   const { create } = h.ctx.sessionController
   h.ctx.sessionController.create = (request) => {
     h.play(request.sessionId, [{}, { task: TASK }, { child: true, title: 'x' }, { child: true, title: 'x', task: TASK }].map(args => [CREATE, { operationId: `op-${++operations}`, ...args }]), 'done')
@@ -503,10 +510,10 @@ test('a task that asks for more sessions gets none, in its own turn, by a timer 
   // Create and archive in a loop: archiving gives nothing back.
   const loop = [1, 2, 3].map(index => [[CREATE, { operationId: `loop-${index}`, child: true, title: 'x' }]])
   h.ctx.sessionController.create = create
-  h.play('a', ...loop, 'done'); a.followup(message(byPerson(member)))
-  await until(() => h.answers(a, CREATE).length === 4 && a.status === 'idle')
+  h.play(a.id, ...loop, 'done'); a.followup(message(byPerson(member)))
+  await until(() => h.answers(a, CREATE).length === before + 4 && a.status === 'idle')
   assert.deepEqual(h.answers(a, CREATE).slice(-3).map(reason), ['completed', 'completed', 'create-limit'])
-  assert.equal((await use(h, a, ARCHIVE, { sessionId: h.answers(a, CREATE)[1].sessionId }, byPerson(member))).status, 'completed')
+  assert.equal((await use(h, a, ARCHIVE, { sessionId: h.answers(a, CREATE)[before + 1].sessionId }, byPerson(member))).status, 'completed')
 })
 
 test('the turn of the task and every later one check the person at that moment', async (t) => {

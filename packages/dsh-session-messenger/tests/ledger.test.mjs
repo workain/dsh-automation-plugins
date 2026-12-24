@@ -92,9 +92,12 @@ test('settled rows are pruned after receiptDays; unsettled ones and creators of 
   h.policy({ limits: { receiptDays: 10 } })
   const receipts = h.table('receipts'), operations = h.table('operations'), late = Date.now() - 11 * DAY
   for (const [key, change] of Object.entries({ young: {}, old: { createdAt: late }, rejected: { createdAt: late, status: 'rejected' }, unknown: { createdAt: late, status: 'unknown' } })) await receipts.put(key, { ...receipt, ...change })
-  await operations.put('in-use', { ...operation, createdAt: late }); await operations.put('gone', { ...operation, sessionId: 'gone', createdAt: late })
+  await operations.put('in-use', { ...operation, sender: 'maker', createdAt: late })
+  // The creator of a session in use, which is not in use itself, and the creator of that one.
+  await operations.put('creator', { ...operation, sessionId: 'maker', sender: 'above', createdAt: late }); await operations.put('above', { ...operation, sessionId: 'above', createdAt: late })
+  await operations.put('gone', { ...operation, sessionId: 'gone', createdAt: late })
   h.turn(a, byPerson(member))
   await h.call(a, 'send', { sessionId: 'b', message: 'x' }); await h.call(a, 'create')
   assert.deepEqual([...receipts.keys()].filter(key => key.length < 20).sort(), ['unknown', 'young'])
-  assert.deepEqual([...operations.keys()].filter(key => key.length < 20), ['in-use'])
+  assert.deepEqual([...operations.keys()].filter(key => key.length < 20).sort(), ['creator', 'in-use'])
 })

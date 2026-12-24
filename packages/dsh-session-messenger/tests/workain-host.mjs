@@ -67,10 +67,9 @@ export const byPerson = principal => ({ kind: 'user', rpcId: 'request-1', princi
  * @param options.files files for `DSH_HOME/.workain`, written before anything starts.
  * @param options.stack mounts the real agent loop, tools and storage instead of the stand-ins (real-host.mjs).
  * @param options.now the messenger's own clock, so that a test can move it without making the other plugins' data stale.
- * @param options.maxDepth lets sessions that agents created create their own, which the plugin does not allow yet.
  * @param options.home an existing home: the same Host after a restart.
  */
-export async function startHost(t, { tenancy = true, settle = true, maxDepth, entries, config, home, more, stack, now, files = {} } = {}) {
+export async function startHost(t, { tenancy = true, settle = true, entries, config, home, more, stack, now, files = {} } = {}) {
   const root = home ?? mkdtempSync(join(tmpdir(), 'messenger-host-'))
   const dir = join(root, '.workain')
   mkdirSync(dir, { recursive: true })
@@ -110,7 +109,14 @@ export async function startHost(t, { tenancy = true, settle = true, maxDepth, en
     place.sessionIds.push(id)
     return agent
   }
-  if (!stack) ctx.provide('agents', { get: id => agents.get(id) })
+  if (!stack) {
+    ctx.provide('agents', { get: id => agents.get(id) })
+    // Stand-ins: one permission preset, which every session has. real-host.mjs can mount dsh's own.
+    const overrideOf = session => session.snapshotEvents().findLast(({ type }) => type === 'approval/policy')?.data.policy, preset = { sandbox: 'danger-full-access', approval: 'ask' }
+    ctx.provide('approval', { overrideOf })
+    ctx.provide('sandboxPolicy', { resolve: () => ({ mode: preset.sandbox, workspaceRoot: own.path }) })
+    ctx.provide('permissionPresets', { resolve: () => preset, set() {}, current: session => overrideOf(session) === undefined ? 'full' : 'custom' })
+  }
   ctx.provide('workspaceRegistry', { list: () => workspaces, get: id => workspaces.find(item => item.id === id), archivedSessionIds: archived, pinnedSessionIds: [],
     async archiveSession(sessionId) {
       await ctx.waterfall('workspace/session-activity', { sessionId }, async () => undefined)
@@ -152,7 +158,7 @@ export async function startHost(t, { tenancy = true, settle = true, maxDepth, en
   // The messenger takes its clock while it starts.
   if (now) Date.now = now
   let plugin
-  try { plugin = await ctx.plugin(maxDepth === undefined ? messenger : { ...messenger, apply: (ctx, config) => messenger.apply(ctx, config, { maxDepth }) }, config ?? {}) } finally { Date.now = systemClock }
+  try { plugin = await ctx.plugin(messenger, config ?? {}) } finally { Date.now = systemClock }
   let stopped = false
   const stop = async () => {
     if (stopped) return

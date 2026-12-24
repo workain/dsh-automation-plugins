@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-session-messenger",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "private": true,
   "description": "Workspace-scoped tools to message independent DSH sessions, create blank sessions and archive idle sessions without HTTP or deleting history.",
   "type": "module",

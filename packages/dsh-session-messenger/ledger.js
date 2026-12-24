@@ -86,7 +86,8 @@ const SETTLED = new Set(['accepted', 'completed', 'rejected'])
 const EVERY = 60 * 60 * 1000
 /**
  * Remove settled receipts that are older than the policy keeps them, at most once an hour.
- * An unsettled one stays, because its operation may have happened.
+ * An unsettled one stays, because its operation may have happened. The row of a created session also stays as long as the row of one
+ * that it created: it says that an agent created the creator. That is one row more at most for each row that stays for itself.
  * @param keep says that an old row is still needed.
  */
 export function createPruning(table, keep = () => false) {
@@ -94,7 +95,12 @@ export function createPruning(table, keep = () => false) {
   return async (days, now) => {
     if (now >= last && now - last < EVERY) return
     const before = now - days * 24 * EVERY
-    const old = [...table.entries()].filter(([, row]) => SETTLED.has(row.status) && row.createdAt < before && !keep(row)).map(([key]) => key)
+    const creators = new Set(), rest = []
+    for (const [key, row] of table.entries()) {
+      if (SETTLED.has(row.status) && row.createdAt < before && !keep(row)) rest.push([key, row])
+      else if (row.kind === 'create') creators.add(row.sender)
+    }
+    const old = rest.filter(([, row]) => row.kind !== 'create' || !creators.has(row.sessionId)).map(([key]) => key)
     if (old.length > 0) await table.deleteMany(old)
     last = now
   }

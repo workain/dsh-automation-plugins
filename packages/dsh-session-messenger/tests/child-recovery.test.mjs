@@ -204,7 +204,7 @@ test('a child that lost its ledger row acts for nobody until a person writes the
   const [{ data: { turn } }] = h.events(c, 'turn/start').slice(-1)
   assert.equal(reason(await timer()), 'timer-people-not-found', 'a timer that was set while the child acted for nobody')
   assert.equal((await use(h, c, SEND, { sessionId: 'a', message: 'x' }, { kind: 'schedule', setBy: [{ sessionId: c.id, turn }] })).status, 'accepted', 'for the person who wrote')
-  assert.equal(reason(await child(h, c, {}, byPerson(member))), 'depth-limit')
+  assert.equal(reason(await child(h, c, {}, byPerson(member))), 'origin-unclear')
 })
 
 test('whoever a child without its ledger row still knows must be allowed to act, also where its turns lead', async (t) => {
@@ -348,12 +348,12 @@ test('a creation that could not be settled counts as a live child', async (t) =>
   assert.deepEqual(rows(h).map(row => [row.origin.operationId, row.status]), [[args.operationId, 'reserved']])
 })
 
-test('a child without a record has the depth of its row', async (t) => {
+test('a child without a record cannot create children', async (t) => {
   const { h, id } = await cutOff(t, 'before the child has its permissions')
   h.ctx.profileContext.installAnchor = '/nowhere/package.json'
   const c = await h.session(id, true)
   assert.equal(records(h, c), 0)
-  assert.equal(reason(await child(h, c)), 'depth-limit')
+  assert.equal(reason(await child(h, c)), 'origin-unclear')
 })
 
 test('a damaged log does not stop the repair of the others, or the start', async (t) => {

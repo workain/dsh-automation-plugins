@@ -129,8 +129,8 @@ test('permission settings that match no preset cannot be passed on', async (t) =
   assert.equal(h.calls.create.length, 1)
 })
 
-test('a child has settings of its own that match no preset, and its children get the same (from slice B7 on)', async (t) => {
-  const h = await organization(t, { maxDepth: 3 }), a = await h.session('a')
+test('a child has settings of its own that match no preset, and its children get the same', async (t) => {
+  const h = await organization(t), a = await h.session('a')
   h.ctx.permissionPresets.set(a.session, 'read-only')
   const first = h.agents.get((await child(h, a, {}, byPerson(member))).sessionId)
   const second = h.agents.get((await child(h, first, {}, byPerson(member))).sessionId)
@@ -212,10 +212,9 @@ test('a child has its creator’s agent preset; one that is gone or broken is ne
   assert.equal(h.calls.create.length, 1)
 })
 
-test('a child cannot have children yet, whoever asks for them and however', async (t) => {
-  const h = await organization(t), a = await h.session('a')
-  const c = h.agents.get((await child(h, a, {}, byPerson(member))).sessionId)
-  // The policy allows 3; the plugin does not until slice B7.
+test('a grandchild cannot have children, whoever asks for them and however', async (t) => {
+  const h = await organization(t), top = await h.session('top')
+  const a = h.agents.get((await child(h, top, {}, byPerson(member))).sessionId), c = h.agents.get((await child(h, a, {}, byPerson(member))).sessionId)
   assert.equal(reason(await child(h, c, {}, byPerson(member))), 'depth-limit', 'also for a person')
   assert.equal((await use(h, c, CREATE, {}, byPerson(member))).status, 'completed', 'a person can have it create an ordinary one')
   for (const args of [{}, { child: true, title: 'x' }]) {
@@ -234,7 +233,7 @@ test('without a person an ordinary session counts like a child: for the depth an
   assert.equal((await use(h, a, CREATE, {}, byPerson(member))).status, 'completed')
   const { sessionId } = await timer(h, a, CREATE), made = h.agents.get(sessionId)
   assert.deepEqual([view(h, made), records(h, made)[0].depth], [null, 1], 'the tree does not show it as a child')
-  assert.equal(reason(await timer(h, made, CREATE)), 'depth-limit')
+  assert.equal((await timer(h, made, CREATE)).status, 'completed', 'the session of a person created it')
   assert.equal((await timer(h, a, CREATE)).status, 'completed')
   assert.equal(reason(await timer(h, a, CREATE)), 'child-limit')
   assert.equal((await use(h, a, CREATE, {}, byPerson(member))).status, 'completed', 'what a person asks for is not limited here')
@@ -390,7 +389,7 @@ for (const [setter, byWhom] of [['a turn that this person caused', h => h.timer(
     await until(() => [a, b].every(one => h.events(one, 'turn/end').length === 1 && one.status === 'idle'))
     const c = h.agents.get((await child(h, a, {}, byWhom(h))).sessionId), own = h.timer(c, 'a'), can = () => outcomes(h, c, b, own)
     assert.deepEqual(row(h, c.id).actors.map(({ subjectId }) => subjectId), [MEMBER])
-    const works = { list: 'ok', send: 'accepted', create: 'depth-limit', archive: 'completed' }
+    const works = { list: 'ok', send: 'accepted', create: 'completed', archive: 'completed' }
     assert.deepEqual(await can(), works)
     for (const who of [OTHER, MEMBER]) { h.rules({ members, stoppedPeople: [who] }); assert.deepEqual(await can(), all('person-stopped'), who) }
     const { [OTHER]: _, ...left } = members
@@ -401,7 +400,7 @@ for (const [setter, byWhom] of [['a turn that this person caused', h => h.timer(
 
 test('a timer in a child, with and without a record of who set it', async (t) => {
   const h = await organization(t), a = await h.session('a'), b = await h.session('b')
-  const c = h.agents.get((await child(h, a, {}, byPerson(member))).sessionId), works = { list: 'ok', send: 'accepted', create: 'depth-limit', archive: 'completed' }
+  const c = h.agents.get((await child(h, a, {}, byPerson(member))).sessionId), works = { list: 'ok', send: 'accepted', create: 'completed', archive: 'completed' }
   assert.deepEqual(await outcomes(h, c, b, h.timer(c, 'a')), works, 'the creator set it')
   assert.deepEqual(await outcomes(h, c, b, h.timer(c)), works, 'the child set it')
   assert.deepEqual(await outcomes(h, c, b, { kind: 'schedule' }), listOnly('timer-host-too-old'))
@@ -414,7 +413,7 @@ test('a timer in a child that names all its earlier turns goes on after 20 deliv
   h.request(OTHER, 'admin'); h.rules({ members })
   // The colleague asked for the first timer. The member is the one for whom the children act.
   h.play('b', 'done'); b.followup(message(byPerson(tenant(OTHER, 'tenant-admin')))); await until(() => h.events(b, 'turn/end').length === 1 && b.status === 'idle')
-  const works = { list: 'ok', send: 'accepted', create: 'depth-limit', archive: 'completed' }, first = h.timer(b).setBy
+  const works = { list: 'ok', send: 'accepted', create: 'completed', archive: 'completed' }, first = h.timer(b).setBy
   for (const [every, expected] of [[true, works], [false, listOnly('timer-people-not-found')]]) {
     h.rules({ members })
     const c = h.agents.get((await child(h, a, {}, byPerson(member))).sessionId)
@@ -442,7 +441,7 @@ for (const joins of [false, true]) test(`a child ends with the owner who only st
   const c = h.agents.get(h.answers(a, CREATE).at(-1).sessionId), people = list => list.map(({ subjectId }) => subjectId)
   assert.deepEqual([...new Set(people(row(h, c.id).actors))], [joins ? ADMIN : MEMBER])
   assert.ok(people([...row(h, c.id).actors, ...row(h, c.id).behind]).includes(MEMBER), 'the row names who stood in')
-  const works = { list: 'ok', send: 'accepted', create: 'depth-limit', archive: 'completed' }, can = () => outcomes(h, c, b, h.timer(c, 'b'))
+  const works = { list: 'ok', send: 'accepted', create: 'completed', archive: 'completed' }, can = () => outcomes(h, c, b, h.timer(c, 'b'))
   assert.deepEqual(await can(), works)
   h.rules({ stoppedPeople: [MEMBER] }); assert.deepEqual(await can(), all('person-stopped'))
   h.rules(); assert.deepEqual(await can(), works)

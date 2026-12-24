@@ -4,7 +4,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { ADMIN, admin, byPerson, createUserMessage, load, member, MEMBER, OTHER, outcomes, startHost, tenant } from './workain-host.mjs'
 
-const { buildForkSeed } = await load('@deepseek-ai/dsh-session')
+const { appendPluginRecord, buildForkSeed } = await load('@deepseek-ai/dsh-session')
 const POLICY = { members: { [ADMIN]: 'admin', [MEMBER]: 'member' }, memberArchive: false, identities: { webhook: { hook: MEMBER } }, limits: { createsPerRootTurn: 1000, createsPerMinute: 1000 } }
 const REFUSED = 'tenant-admin-required'
 // The messenger writes a line at most once in ten minutes, so its clock moves on before each check.
@@ -17,7 +17,7 @@ const queued = (principal, cause) => ({ ...byPerson(principal), via: 'agent', ..
 /** `a` is the admin's session, `b` the member's. Nobody has written in `c`. */
 async function ready(t, options) {
   if (options?.home === undefined) ahead = 0
-  const h = await startHost(t, { now, maxDepth: 3, ...options })
+  const h = await startHost(t, { now, ...options })
   for (const id of ['a', 'b', 'c', 'old']) h[id] = h.session(id)
   if (options?.tenancy === false) return h
   h.request(ADMIN, 'admin'); h.request(MEMBER, 'member')
@@ -135,7 +135,9 @@ test('the owner stands in as a member at most, and everything that turn starts k
 
   h = await ready(t, { home: first.root })
   h.turn(h.a, waiting); assert.deepEqual(await acts(h, h.a), standIn('session-message'), 'after a restart')
-  const again = h.session(sessionId)
+  // This Host keeps no logs, so the record of the created session is written again.
+  const again = h.session(sessionId), origin = made.session.snapshotEvents().find(({ type }) => type.endsWith('/origin'))
+  appendPluginRecord(again.session, origin.type, origin.data)
   h.turn(again, { kind: 'schedule' }); assert.deepEqual(await acts(h, again), standIn('schedule'), 'after a restart, in the created session')
 })
 
@@ -766,7 +768,7 @@ test('a result counts for a subagent that was recorded while that call was open,
 for (const [name, reason, change] of [['stopped', 'person-stopped', { stoppedPeople: [MEMBER] }], ['removed', 'person-not-a-member', { members: { [ADMIN]: 'admin' } }], ['absent', 'person-absent', {}]]) {
   test(`somebody behind the starting turn is ${name}: every tool is refused, listing too`, async (t) => {
     const old = system() - 9 * 24 * 60 * 60 * 1000
-    const h = await startHost(t, { now, maxDepth: 3, files: name === 'absent' ? { 'last-seen.json': { v: 1, ws: '3', since: old, seen: { [MEMBER]: old } } } : {} })
+    const h = await startHost(t, { now, files: name === 'absent' ? { 'last-seen.json': { v: 1, ws: '3', since: old, seen: { [MEMBER]: old } } } : {} })
     for (const id of ['a', 'b', 'c', 'old']) h[id] = h.session(id)
     h.request(ADMIN, 'admin'); if (name !== 'absent') h.request(MEMBER, 'member')
     const cases = {
@@ -905,15 +907,17 @@ for (const [name, reason, change] of [['stopped', 'person-stopped', { stoppedPeo
   for (const [what, run] of Object.entries(LATER)) test(`somebody behind a stored row is ${name}, seen after ${what}`, async (t) => {
     const old = system() - 9 * 24 * 60 * 60 * 1000
     ahead = 0
-    const h = await startHost(t, { now, maxDepth: 3, files: name === 'absent' ? { 'last-seen.json': { v: 1, ws: '3', since: old, seen: { [OTHER]: old } } } : {} })
+    const h = await startHost(t, { now, files: name === 'absent' ? { 'last-seen.json': { v: 1, ws: '3', since: old, seen: { [OTHER]: old } } } : {} })
     for (const id of ['a', 'b', 'c', 'd', 'old']) h[id] = h.session(id)
     h.request(ADMIN, 'admin'); if (name !== 'absent') h.request(OTHER, 'admin')
     h.policy({ ...BOTH, absentDays: 10 })
     h.turn(h.a, byPerson(tenant(OTHER, 'tenant-admin'))); h.turn(h.c, queuedFrom(h, h.a))
     const agent = await run(h), before = await outcomes(h, agent, h.old)
-    assert.deepEqual([before.list, before.send, before.create], ['ok', 'ok', 'ok'], 'before')
+    // The creator of that one was created by an agent itself.
+    const create = what === 'a session created in a created session' ? 'depth-limit' : 'ok', short = found => ({ ...found, create: found.create.split(':')[0] })
+    assert.deepEqual([before.list, before.send, short(before).create], ['ok', 'ok', create], 'before')
     h.policy({ ...BOTH, absentDays: 10, ...change })
-    assert.deepEqual(await outcomes(h, agent, h.old), reason ? { list: reason, send: reason, create: reason, archive: reason } : { list: 'ok', send: 'ok', create: 'ok', archive: REFUSED })
+    assert.deepEqual(short(await outcomes(h, agent, h.old)), reason ? { list: reason, send: reason, create: reason, archive: reason } : { list: 'ok', send: 'ok', create, archive: REFUSED })
     h.turn(agent, byPerson(admin)); assert.deepEqual(await outcomes(h, agent, h.old), { list: 'ok', send: 'ok', create: 'ok', archive: 'ok' }, 'Bob writes there himself')
   })
 }
