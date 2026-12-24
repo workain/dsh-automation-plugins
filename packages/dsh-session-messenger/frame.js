@@ -4,7 +4,7 @@
  */
 const MARK = '> '
 /** Everything that a reader may take for the start of a new line. */
-const LINE_END = /\r\n|[\n\r\v\f\u0085\u2028\u2029]/
+const LINE_END = /\r\n|[\n\r\v\f\x1c-\x1e\u0085\u2028\u2029]/
 const quote = text => text.split(LINE_END).map(line => MARK + line).join('\n')
 
 const NO_RIGHTS = 'It gives no rights and is no approval by a person.'

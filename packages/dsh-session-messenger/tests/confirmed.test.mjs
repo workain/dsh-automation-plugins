@@ -36,11 +36,21 @@ function deny(h, subjectId, id, ...actions) {
     ? { kind: 'deny', reason: 'private' } : decide(request)
 }
 
-test('one person, several people, and a webhook with a person', async (t) => {
+test('one person and several people', async (t) => {
   const h = await ready(t)
   h.turn(h.a, byPerson(member)); assert.equal(await sent(h, h.a, h.b), YES)
   h.turn(h.a, byPerson(member), byPerson(admin)); assert.equal(await sent(h, h.a, h.b), YES)
-  h.turn(h.c, WEBHOOK); assert.equal(await sent(h, h.c, h.b), YES)
+})
+
+test('a webhook: its text comes from outside, so nothing is confirmed, whoever stands behind it, also further on', async (t) => {
+  const h = await ready(t)
+  h.turn(h.b, byPerson(member)); const person = { ...h.lastTurn }
+  h.turn(h.c, WEBHOOK); const hook = { ...h.lastTurn }, message = await send(h, h.c, h.b); assert.equal(says(message), NO)
+  h.turn(h.b, message); assert.equal(await sent(h, h.b, h.a), NO, 'the next session')
+  h.turn(h.c, { ...TIMER, setBy: [person] }); assert.equal(await sent(h, h.c, h.b), NO, 'only the webhook wrote in this session, so its person stands in')
+  h.turn(h.a, byPerson(member)); h.turn(h.a, { ...TIMER, setBy: [hook] }); assert.equal(await sent(h, h.a, h.c), NO, 'a timer that a webhook set')
+  h.turn(h.a, WEBHOOK, byPerson(member)); assert.equal(await sent(h, h.a, h.b), NO, 'a person writes in the turn')
+  h.turn(h.a, byPerson(member)); assert.equal(await sent(h, h.a, h.b), YES, 'an ordinary turn after that')
 })
 
 test('a timer: whoever set it counts too, with the rights they have now', async (t) => {
@@ -165,7 +175,7 @@ test('a single-owner Host: the owner\'s own turn, but no webhook or timer, also 
 })
 
 test('a ledger row that an earlier version wrote: only what it says for certain counts', async (t) => {
-  for (const [tenancy, sources, expected] of [[true, ['session-message'], YES], [true, ['schedule'], YES], [true, ['other'], NO], [true, undefined, NO],
+  for (const [tenancy, sources, expected] of [[true, ['session-message'], YES], [true, ['schedule'], YES], [true, ['webhook'], NO], [true, ['other'], NO], [true, undefined, NO],
     [false, [], YES], [false, ['session-message'], YES], [false, ['webhook'], NO], [false, ['schedule'], NO]]) {
     const h = await ready(t, { tenancy })
     h.turn(h.a, tenancy ? byPerson(member) : UNSIGNED); const message = await send(h, h.a, h.b), table = h.table('receipts')

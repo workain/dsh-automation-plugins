@@ -56,9 +56,10 @@ export function actorsOf(state, { sessionId, host, policy, identity, now, record
 
   /**
    * Whether the ledger row of a message or a created session leaves open who is behind it. `other` says so (ledger.js).
-   * On a single-owner Host only a person or another session's message is certain: a webhook, or a timer that one set, also counts as the owner.
+   * A webhook is never certain: what it says comes from outside, whoever stands behind it. On a single-owner Host only a person or
+   * another session's message is, because a timer that a webhook set also counts as the owner.
    */
-  const unsure = ({ sources }) => sources === undefined || sources.includes('other') || (single && sources.some(source => source !== 'session-message'))
+  const unsure = ({ sources }) => sources === undefined || sources.includes('other') || sources.includes('webhook') || (single && sources.some(source => source !== 'session-message'))
 
   /** The session's owner stands in, so with a member's rights at most: dsh does not record who caused the turn. */
   const capped = actors => single ? actors : actors.map(actor => ({ ...actor, cap: true }))
@@ -140,7 +141,7 @@ export function actorsOf(state, { sessionId, host, policy, identity, now, record
       if (log.recorded) lost()
       // A fork copies the history, but not the row that says who is behind its source.
       if (log.session.inherited > 0) why.add(WHY.fork)
-      if (webhook !== null) return capped(behindWebhook(webhook))
+      if (webhook !== null) { unproven = true; return capped(behindWebhook(webhook)) }
       return via ? capped([via]) : nobody()
     }
     /** People for whom this turn does not act, but who asked for it. If one of them may not act any more, it may do nothing. */
@@ -255,7 +256,7 @@ export function actorsOf(state, { sessionId, host, policy, identity, now, record
           from('session-message')
           break
         }
-        case 'webhook': add(behindWebhook(author.source)); from('webhook'); if (single) unproven = true; break
+        case 'webhook': add(behindWebhook(author.source)); from('webhook'); unproven = true; break
         case 'local':
           // On a tenancy Host this is `/plan`, a mod, ACP or the SDK: nobody signed it.
           add(owner())
