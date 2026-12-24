@@ -16,7 +16,7 @@ const WAITING='Due. It starts as soon as the run of another task in its session 
 const SKIPPED='Earlier due times were skipped; this run is for the latest one.'
 const CHANGES=['create','edit','run','cancel','delete']
 /** For an agent whose people may not do what it asks for. It names no session. */
-const NOT_ALLOWED='Nobody is known who wrote in this turn, or one of them may not write now in every session that this task uses. Nothing was changed. Do not retry and do not look for a way around it. A person who may can do it on the page of the extended tasks, or ask you for it in a message of their own.'
+const NOT_ALLOWED='Nobody is known who wrote in this turn, or one of them may not write now in every session that this task uses. This call changed nothing. Do not retry and do not look for a way around it. A person who may can do it on the page of the extended tasks, or ask you for it in a message of their own.'
 const terminal = new Set(['completed','failed','cancelled','timed_out','unknown'])
 
 function refuseEdit() {
@@ -41,12 +41,14 @@ export function createEngine(ctx,deps) {
   }
   /** Nothing is stored about waiting: the job just keeps its due time, so it also survives a stop of the Host. */
   const waits=job=>job.active&&!job.activeRunId&&job.nextAt!==null&&job.nextAt<=now()&&sessionBusy(job)
+  /** The refusal for a job in a session that the people of this call may not see. An agent reads its own jobs anyway, so there it hears why. */
+  const unseen=(job,a)=>a.kind==='agent'&&job.ownerSessionId===a.ownerSessionId?failure('access-denied',NOT_ALLOWED):failure('job-not-found')
   function jobOf(id,a,includeDeleted=false) {
     if(!validId(id))failure('invalid-job-id')
     const job=jobs.get(id)
     if(!job||job.deleted&&!includeDeleted)failure('job-not-found')
-    // A job in a session that the person may not see answers like none.
-    if(a.rights&&!a.rights.sees(job.ownerSessionId))failure('job-not-found')
+    // Any other job in a session that the person may not see answers like none.
+    if(a.rights&&!a.rights.sees(job.ownerSessionId))unseen(job,a)
     authority.visible(job,a)
     return job
   }
@@ -81,7 +83,7 @@ export function createEngine(ctx,deps) {
     const key=digest([a.ownerSessionId,args.operationId])
     const signature=digest({operation,args,workspaceId:a.workspaceId,incarnation:a.workspaceCreatedAt})
     const old=operations.get(key),about=old&&jobs.get(old.result?.id)
-    if(about&&a.rights&&!a.rights.sees(about.ownerSessionId))failure('job-not-found')
+    if(about&&a.rights&&!a.rights.sees(about.ownerSessionId))unseen(about,a)
     if(old&&old.signature!==signature)failure('operation-id-reused-with-different-request')
     return {key,signature,old}
   }
