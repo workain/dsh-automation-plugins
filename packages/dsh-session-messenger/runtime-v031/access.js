@@ -245,6 +245,31 @@ export function createAccess(ctx, { hostType, policies, readTurnState, receivedB
       return writers?.every(({ from }) => from === 'person') ? [...new Set(writers.map(({ person }) => person.subjectId))] : undefined
     },
     /**
+     * Whether a message that this session received could still be sent to it now, for the people in its ledger row: the test of `send`.
+     * Somebody who was only not here for long counts as before.
+     * @returns `state` is `ok`, `gone` or `unknown`; `final` says that waiting does not change it.
+     */
+    standing(sessionId, messageId) {
+      const host = hostType()
+      if (host === undefined) return { state: 'unknown' }
+      const row = receivedBy(sessionId).get(messageId)
+      // A Host of one owner has no members, so nobody can have left. Elsewhere a message without its people is nobody's.
+      if (!row?.actors) return host === 'single-owner' ? { state: 'ok' } : { state: 'unknown', final: true }
+      const policy = policies[host](), known = ctx.get('workainIdentity')
+      const identity = known?.lastSeenAtMs && { organizationId: known.organizationId, currentRole: person => known.currentRole?.(person), lastSeenAtMs: () => now() }
+      const test = actor => vet(actor, { policy, identity, now: now() })
+      try {
+        for (const actor of row.behind ?? []) test(actor)
+        for (const actor of row.actors) if (decide(test(actor).principal, REQUESTS.send({ sessionId })) !== undefined) return { state: 'gone' }
+        return { state: 'ok' }
+      } catch (error) {
+        if (!(error instanceof Refusal)) throw error
+        // Where there is a member list, whoever is not on it has left, also if the Host has not seen them since its start.
+        return error.code !== 'no-identity' && error.code !== 'identity-plugin-too-old' ? { state: 'gone', final: true }
+          : identity?.organizationId !== undefined && policy.members ? { state: 'gone', final: true } : { state: 'unknown' }
+      }
+    },
+    /**
      * Refuse a turn that may not change a scheduled task of another session. `prepare` comes first.
      * @param sessionId the session the task belongs to; `null` if there is none, so that only the first rule can be asked.
      */
