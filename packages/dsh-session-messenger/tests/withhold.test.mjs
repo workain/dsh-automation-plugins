@@ -66,11 +66,27 @@ test('a Host that does not know the people yet waits for them, and only a turn w
   assert.match(read(h, a)[1], /SECRET one/)
 })
 
+for (const [what, scope] of [
+  ['does not have this session in its list', now => ({ sessionIds: ['other'], fetchedAtMs: now })],
+  ['has only an old list', now => ({ sessionIds: ['a', 'b'], fetchedAtMs: now - DAY })],
+]) test(`a Host that ${what} yet takes nobody for refused: the turn waits, and the text arrives`, async (t) => {
+  const { h, a, first } = await waiting(t), store = h.ctx.tenantScope, put = store.put.bind(store)
+  // The real store and policy, with the list that org-scope publishes while it still reads the sessions.
+  store.put = () => {}; put({ tenantId: ORG, workspaceIds: [], roles: {}, ...scope(Date.now()) })
+  a.followup(say('go on', byPerson(admin)))
+  await new Promise(resolve => { setTimeout(resolve, 700) })
+  assert.deepEqual([a.status, read(h, a).length], ['running', 1])
+  put({ tenantId: ORG, workspaceIds: [], roles: {}, sessionIds: ['a', 'b'], fetchedAtMs: Date.now() })
+  await until(() => read(h, a).length === 3); await idle(a)
+  assert.match(read(h, a)[1], /SECRET one/)
+  assert.equal([...h.table('receipts').entries()].map(([, value]) => value).find(({ messageId }) => messageId === first.receipt.messageId).status, 'accepted')
+})
+
 /** The listener alone, with a standing for each message. */
-function listener(states, wait = 60) {
+function listener(states, wait = 60, starting = wait) {
   const asked = [], refused = [], logs = []
   let run
-  withholdMessages({ on: (_, listen) => { run = listen }, logger: { warn: line => logs.push(line) } }, { wait, freezeMessage: value => value, refused: async (id) => { refused.push(id) },
+  withholdMessages({ on: (_, listen) => { run = listen }, logger: { warn: line => logs.push(line) } }, { wait, starting, freezeMessage: value => value, refused: async (id) => { refused.push(id) },
     access: { standing: (sessionId, id) => { asked.push(id); return states[id] } } })
   return { asked, refused, logs, run: (messages, signal = new AbortController().signal) => run({ agent: { id: 'a' }, signal }, async () => ({ kind: 'enter', messages })) }
 }
@@ -97,6 +113,17 @@ test('who stays unknown is waited for once, not for every message', async () => 
   states.two = { state: 'ok' }; const later = [relay('two')]; assert.deepEqual((await l.run(later)).messages, later)
 })
 
+test('while the Host is still starting, a turn waits longer, also after a person was waited for in vain', async () => {
+  const states = { one: { state: 'unknown' }, two: { state: 'unknown', starting: true } }, l = listener(states, 30, 60000)
+  await l.run([relay('one')]); assert.deepEqual(l.refused, ['one'])
+  setTimeout(() => { states.two = { state: 'ok' } }, 250)
+  const good = [relay('two')]; assert.deepEqual((await l.run(good)).messages, good); assert.deepEqual(l.refused, ['one'])
+  // It does not wait for ever, and the next one does not wait again.
+  const late = listener({ one: states.one, two: { state: 'unknown', starting: true } }, 60000, 30), start = performance.now()
+  assert.match((await late.run([relay('two')])).messages[0].content[0].text, UNCHECKED); assert.ok(performance.now() - start >= 25)
+  const before = late.asked.length; await late.run([relay('two')]); assert.equal(late.asked.length, before + 1)
+})
+
 test('a stop ends the wait', async () => {
   const stop = new AbortController(), run = listener({ one: { state: 'unknown' } }, 60000).run([relay('one')], stop.signal)
   stop.abort(new Error('stopped')); await assert.rejects(run, /stopped/)
@@ -106,20 +133,24 @@ test('a stop ends the wait', async () => {
 function standing({ host = 'tenancy', row, policy = {}, roles = { [ADMIN]: 'tenant-admin', [MEMBER]: 'tenant-member' }, identity = {}, refuse = () => false }) {
   const rules = () => ({ ...DEFAULT_POLICY, ...policy }), asked = []
   const access = createAccess({ get: () => identity && { organizationId: ORG, currentRole: ({ subjectId }) => roles[subjectId], lastSeenAtMs: () => undefined, ...identity }, logger: {},
-    remoteAccess: { decide: (request) => { asked.push(request); return refuse(request) ? { kind: 'deny', reason: 'no' } : { kind: 'allow' } } } },
+    remoteAccess: { decide: (request) => { asked.push(request); return refuse(request) ? { kind: 'deny', reason: refuse(request) } : { kind: 'allow' } } } },
   { hostType: () => host ?? undefined, policies: { tenancy: rules, 'single-owner': rules }, readTurnState() {}, originOf() {}, receivedBy: id => new Map(id === 'a' && row ? [['m', row]] : []) })
   return { ...access.standing('a', 'm'), asked }
 }
 const of = (subjectId, role) => ({ tenantId: ORG, subjectId, roles: [role] }), ROW = { actors: [of(MEMBER, 'tenant-member')], behind: [of(ADMIN, 'tenant-admin')] }
-const OK = { state: 'ok' }, LEFT = { state: 'gone', final: true }, OPEN = { state: 'unknown' }, NOBODY = { state: 'unknown', final: true }
+const OK = { state: 'ok' }, LEFT = { state: 'gone', final: true }, OPEN = { state: 'unknown' }, STARTING = { state: 'unknown', starting: true }, NOBODY = { state: 'unknown', final: true }
 for (const [what, given, expected] of [
   ['everybody may write', { row: ROW }, OK],
-  ['the one it acts for may not write in this session any more', { row: ROW, refuse: ({ principal }) => principal.subjectId === MEMBER }, { state: 'gone' }],
+  ['the one it acts for may not write in this session any more', { row: ROW, refuse: ({ principal }) => principal.subjectId === MEMBER && 'tenant-action-not-granted' }, LEFT],
+  ['the one it acts for may only read', { row: ROW, refuse: () => 'tenant-read-only' }, LEFT],
+  ['the list of the Host does not have this session yet', { row: ROW, refuse: () => 'tenant-object-not-in-scope' }, STARTING],
+  ['the list of the Host is too old', { row: ROW, refuse: () => 'tenant-scope-stale' }, STARTING],
+  ['a refusal of a kind that is not known here', { row: ROW, refuse: () => 'no' }, STARTING],
   ['somebody behind it was stopped', { row: ROW, policy: { stoppedPeople: [ADMIN] } }, LEFT],
   ['the one it acts for is not on the list, and the Host has not seen them', { row: ROW, policy: { members: { [ADMIN]: 'admin' } }, roles: {} }, LEFT],
   ['there is no list, and the Host has not seen them', { row: ROW, roles: {} }, OPEN],
-  ['the plugin that knows people is not there yet', { row: ROW, identity: null, policy: { members: {} } }, OPEN],
-  ['the type of the Host is not known yet', { row: ROW, host: undefined }, OPEN],
+  ['the plugin that knows people is not there yet', { row: ROW, identity: null, policy: { members: {} } }, STARTING],
+  ['the type of the Host is not known yet', { row: ROW, host: undefined }, STARTING],
   ['the ledger does not have it any more', {}, NOBODY],
   ['the row is older than the names in it', { row: {} }, NOBODY],
   ['one owner', { host: 'single-owner', row: { actors: [{ owner: true }], behind: [] }, identity: null }, OK],

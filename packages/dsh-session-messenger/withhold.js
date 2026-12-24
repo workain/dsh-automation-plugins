@@ -3,27 +3,31 @@
  * it may still write here, with the test that was made when it was sent (access.js). If not, the model gets a line instead of the text.
  */
 
-/** How long a turn waits until the Host knows these people. After a start that takes some seconds. */
-const WAIT = 10000, EVERY = 200
+/** How long a turn waits until the Host knows these people. */
+const WAIT = 10000, EVERY = 200, PAUSE = 60000
+/** How long it waits until the Host itself is ready to answer. After a start that takes up to 20 seconds, and a good message must not be lost to it. */
+const STARTING = 60000
 const LINES = {
   gone: id => `A message from session ${id} was withheld, because somebody it was sent for may no longer write in this session. Its text is not shown. There is nothing to do about it.`,
   unknown: id => `A message from session ${id} could not be checked and was withheld. Its text is not shown. If it matters, ask that session to send it again.`,
 }
 
 /**
- * @param access.standing answers `ok`, `gone` or `unknown`, and `final` if waiting cannot change it.
+ * @param access.standing answers `ok`, `gone` or `unknown`, `final` if waiting cannot change it, and `starting` if the Host is not ready to answer.
  * @param refused notes in the ledger that the message did not arrive.
  */
-export function withholdMessages(ctx, { access, freezeMessage, refused, wait = WAIT }) {
+export function withholdMessages(ctx, { access, freezeMessage, refused, wait = WAIT, starting = STARTING }) {
   // Several messages can wait for the same answer. After one has waited in vain, the next ones do not wait again for a minute.
-  let inVain = -Infinity
+  // Apart for the two reasons: a person who does not come says nothing about a Host that is still starting.
+  const inVain = { person: -Infinity, host: -Infinity }
   async function standingOf(sessionId, messageId, signal) {
     const start = performance.now()
     for (;;) {
       const found = access.standing(sessionId, messageId), time = performance.now()
       if (found.state === 'ok' || found.final) return found.state
-      if (time - inVain < 6 * WAIT) return found.state
-      if (time - start >= wait) { inVain = time; return found.state }
+      const kind = found.starting ? 'host' : 'person'
+      if (time - inVain[kind] < PAUSE) return found.state
+      if (time - start >= (found.starting ? starting : wait)) { inVain[kind] = time; return found.state }
       await new Promise((resolve) => { setTimeout(resolve, Math.min(EVERY, wait)) })
       signal.throwIfAborted()
     }
