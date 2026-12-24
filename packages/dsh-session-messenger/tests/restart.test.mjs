@@ -3,6 +3,8 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { FOREVER, startRealHost, until } from './real-host.mjs'
 import { stoppedBy } from '../stopped.js'
+import { keepWaiting, takenBy } from '../keep.js'
+import * as copy from '../keep.js?copy'
 import { ADMIN, admin, byPerson, createUserMessage, load, MEMBER, member, messenger } from './workain-host.mjs'
 
 const { default: TokenMeter } = await load('@deepseek-ai/dsh-token-meter')
@@ -206,6 +208,57 @@ test('the plugin loaded twice puts a message back once', async (t) => {
   assert.deepEqual([pending(a), count(h, a, 'agent/inbox/spliced')], [['taken'], 3])
 })
 
+test('after a reload of the plugin a turn that had taken two messages: each is back once, in its own queue', async (t) => {
+  const hold = { on: true }, options = { mount: ctx => PLACES['while the prompt is built'](ctx, hold) }
+  let h = await start(t, options), a = await h.session('a')
+  await h.plugin.dispose(); h.plugin = h.ctx.plugin(messenger, {}); await h.plugin
+  a.send(relay('for the step'), 'next-step', false); a.followup(relay('for the turn')); await until(() => hold.asked)
+  const both = () => [a.inbox.nextStep.map(({ content }) => content[0].text), pending(a)]
+  assert.deepEqual(both(), [[], []], 'the turn has taken both')
+  a.cancel({ kind: 'user' }, { keepInbox: true }); await idle(a); assert.deepEqual(both(), [['for the step'], ['for the turn']])
+  // Again at a stop of the Host, where each copy of the plugin hears that the queue is cleared.
+  ;({ h, a } = await again(t, h, options)); assert.deepEqual(both().flat().sort(), ['for the step', 'for the turn'])
+})
+
+test('what is noted of one turn does not count for the next one', async (t) => {
+  // This plugin ended the first turn itself. The second one starts right after it, and another plugin refuses it.
+  const seen = [], h = await start(t, { mount: (ctx) => { ctx.on('agent/pre-step', ({ agent, turn }, next) => {
+    if (!seen.includes(turn)) seen.push(turn)
+    if (turn !== seen[0]) return Promise.resolve({ kind: 'reject' })
+    takenBy(agent, turn).ended = true; return next()
+  }) } }), a = await h.session('a')
+  wait(a, 'first'); a.followup(relay('refused')); await until(() => count(h, a, 'turn/end') === 2); await idle(a)
+  assert.deepEqual([seen.length, pending(a)], [2, []])
+})
+
+test('two copies of the code, as after an update without a new start, know the same: what one withheld the other does not put back', async (t) => {
+  const hold = { on: true }, h = await start(t, { mount: ctx => PLACES['while the prompt is built'](ctx, hold) }), a = await h.session('a')
+  assert.notEqual(copy.keepWaiting, keepWaiting); copy.keepWaiting(h.ctx)
+  a.send(relay('read later'), 'next-step', false); a.followup(relay('withheld')); await until(() => hold.asked)
+  const { turn } = h.events(a, 'turn/start').at(-1).data, note = takenBy(a, turn)
+  assert.equal(note.messages.length, 2, 'each noted once'); note.withheld.add(note.messages.find(({ content }) => content[0].text === 'withheld').id)
+  a.cancel({ kind: 'user' }, { keepInbox: true }); await idle(a)
+  assert.deepEqual([a.inbox.nextStep.map(({ content }) => content[0].text), pending(a)], [['read later'], []])
+})
+
+test('a message that somebody else has put back already is not put back again, and the others of that turn still are', async (t) => {
+  const hold = { on: true }, h = await start(t, { mount: ctx => PLACES['while the prompt is built'](ctx, hold) }), a = await h.session('a'), first = relay('first')
+  a.send(first, 'next-step', false); a.send(relay('second'), 'next-step', false); a.followup(relay('start')); await until(() => hold.asked)
+  assert.deepEqual([a.inbox.nextStep.length, pending(a)], [0, []], 'the turn has taken all three')
+  a.send(first, 'next-step', false); a.cancel({ kind: 'user' }, { keepInbox: true }); await idle(a)
+  assert.deepEqual([a.inbox.nextStep.map(({ content }) => content[0].text).sort(), pending(a)], [['first', 'second'], ['start']])
+})
+
+test('a cut turn in which only a person wrote is left to dsh', async (t) => {
+  const hold = { on: true }, h = await start(t, { mount: ctx => PLACES['while the prompt is built'](ctx, hold) }), a = await h.session('a')
+  a.followup(say('of a person')); await until(() => hold.asked); a.cancel({ kind: 'user' }, { keepInbox: true }); await idle(a)
+  assert.deepEqual([pending(a), a.inbox.nextStep.length], [[], 0])
+  // With a message of a session in the same turn the person's own one comes back too.
+  hold.asked = false; a.send(relay('of a session'), 'next-step', false); a.followup(say('of a person')); await until(() => hold.asked)
+  a.cancel({ kind: 'user' }, { keepInbox: true }); await idle(a)
+  assert.deepEqual([a.inbox.nextStep.map(({ content }) => content[0].text), pending(a)], [['of a session'], ['of a person']])
+})
+
 test('what a person removed and what an archive with a stop dropped does not come back', async (t) => {
   let { h, a } = await working(t)
   wait(a, 'dropped'); a.cancel({ kind: 'user' }); await idle(a)
@@ -234,7 +287,10 @@ for (const [when, change] of Object.entries({
 })) test(`the same if the plugin ${when}`, async (t) => {
   let h = await start(t), a = await h.session('a')
   wait(a, 'one', 'two'); await change(h); assert.deepEqual(pending(a), ['one', 'two'], 'it alone changes nothing')
+  const { logs } = h
   ;({ h, a } = await again(t, h)); assert.deepEqual(pending(a), ['one', 'two'])
+  // dsh refuses the same message a second time, and says so only in the log.
+  assert.deepEqual(logs.filter(line => /already pending/.test(line)), [])
 })
 
 test('a session that was open before the plugin was loaded for the first time keeps its messages too', async (t) => {
