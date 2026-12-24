@@ -708,3 +708,14 @@ test('a prompt that cannot be taken out of the queue is held back: a running tur
   f.owner.followup(prompt); await f.owner.whenIdle(); assert.equal(f.provider.requests.length, 2);
   add = prompt; f.provider.plans.push(() => text('ordinary')); f.owner.followup(said('More')); await f.owner.whenIdle(); assert.ok(!entered(f.owner).some(isPrompt));
 });
+
+test('a waiting prompt that only changes its place in the queue runs with the limits of its job', { timeout: 20000 }, async t => {
+  const { f, prompt, over, free } = await waitingPrompt(t), later = said('A later message'); f.owner.followup(later);
+  // One event with the same messages removed and inserted, and nothing told to the listeners, as dsh moves a waiting message.
+  assert.deepEqual(f.owner.inbox.nextTurn.map(m => m.id), [prompt.id, later.id]);
+  f.owner.session.append('agent/inbox/spliced', { target: 'next-turn', start: 0, removedCount: 2, inserted: [later, prompt], outcome: 'canceled' });
+  assert.deepEqual(f.owner.inbox.nextTurn.map(m => m.id), [later.id, prompt.id]);
+  f.provider.plans.push(() => text('answer to the later message')); f.provider.worker('ordinary', 768); free.resolve();
+  const { run, job } = await over(); await f.owner.whenIdle(); assert.equal(run.status, 'completed', run.reason); assert.equal(job.active, true);
+  assert.deepEqual(entered(f.owner).filter(one => one === 'A later message' || isPrompt(one)).map(isPrompt), [false, true]);
+});
