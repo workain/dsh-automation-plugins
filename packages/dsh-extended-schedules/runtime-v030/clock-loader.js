@@ -20,6 +20,8 @@ const DEPENDENCIES = {
   '@deepseek-ai/dsh-subagent': [
     '47837c0cd3cd8259fbdd14b7a477f3df3f928946c5b9e261f35a883411ba3697',
     'a6844658d22399281c53d6312c675e47fea41f1d54d1195e983f1bc66b410641',
+    // workain/deepseek-harness#94 at 8696e8ff, computed from its sources before the build; the finished build must confirm it.
+    'e5be44fcbf690e97dbb7b7422fa9d9215debb2694d0c35282d59d404db300749',
   ],
   '@deepseek-ai/dsh-session': 'd9911b5e1585bcb142d03ce46eb2990b3fc7c254de5a76d3ffb124bd2469216c',
   '@deepseek-ai/dsh-session-persistence': 'cc0b6d3a224133af611b428d5a49020e300f86c3b4ba28037aeb219029bde3eb',

@@ -50,6 +50,8 @@ async function fixture(t, { failClock = false, clockGate } = {}) {
   new Storage(ctx);
   ctx.storage.backend.register('json', backend);
   const facility = new DomainFacility(ctx, { backend: 'json' });
+  // Without a loader this Host never learns that it belongs to a single owner.
+  ctx.provide('loader', { entries: () => [], await: async () => {} });
   ctx.provide('storageDomain', facility);
   new SessionProjectionRegistry(ctx);
   const workspace = { id: 'workspace', createdAt: 'registration-1', path: dir, name: 'Test workspace', sessionIds: ['owner', 'other', 'child', 'old', 'archived'] };

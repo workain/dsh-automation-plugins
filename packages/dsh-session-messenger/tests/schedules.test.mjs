@@ -184,13 +184,13 @@ test('other tools, unknown tasks and calls without an id are left to dsh; an err
 
 test('a task that opens its own sessions belongs to an agent only if it set the task and nobody else had to do with it', async (t) => {
   const fresh = (...involvedSessionIds) => ({ target: { kind: 'new' }, involvedSessionIds })
-  const h = await withTasks(t, { edited: fresh('a'), moved: fresh('a', 'b'), mine: fresh('a'), nested: fresh('a'), later: { target: { kind: 'new_once', sessionId: 'later' }, involvedSessionIds: ['a', 'later'] }, seen: fresh('a'), refused: fresh('a'), none: { target: { kind: 'new' } } })
+  const h = await withTasks(t, { edited: fresh('a'), moved: fresh('a', 'b'), mine: fresh('a'), nested: fresh('a'), later: { target: { kind: 'new_once', sessionId: 'later' }, involvedSessionIds: ['a', 'later'] }, seen: fresh('a'), seenNested: fresh('a'), refused: fresh('a'), none: { target: { kind: 'new' } } })
   for (const id of ['moved', 'mine', 'later']) h.sets(h.a, id)
   h.sets(h.a, 'nested', { nested: true })
-  h.sets(h.a, 'seen', { name: 'schedule_view' }); h.sets(h.a, 'refused', { text: 'Error: refused' }); h.sets(h.a, 'other', { text: JSON.stringify({ id: 'other', title: 'refused' }) })
+  h.sets(h.a, 'seen', { name: 'schedule_view' }); h.sets(h.a, 'seenNested', { name: 'schedule_view', nested: true }); h.sets(h.a, 'refused', { text: 'Error: refused' }); h.sets(h.a, 'other', { text: JSON.stringify({ id: 'other', title: 'refused' }) })
   h.turn(h.a, byPerson(member)); h.turn(h.a, { kind: 'schedule', setBy: [here(h, h.a)] })
   // `edited`: a person set it on the page, and later had this agent change it. dsh then lists this session first.
-  for (const [id, expected] of Object.entries({ edited: 'no-person-wrote', moved: 'no-person-wrote', seen: 'no-person-wrote', refused: 'no-person-wrote', none: 'no-person-wrote', mine: 'allow', nested: 'allow', later: 'allow' })) assert.equal(await h.edit(h.a, id), expected, id)
+  for (const [id, expected] of Object.entries({ edited: 'no-person-wrote', moved: 'no-person-wrote', seen: 'no-person-wrote', seenNested: 'no-person-wrote', refused: 'no-person-wrote', none: 'no-person-wrote', mine: 'allow', nested: 'allow', later: 'allow' })) assert.equal(await h.edit(h.a, id), expected, id)
   h.turn(h.a, byPerson(member)); for (const id of ['edited', 'moved', 'none']) assert.equal(await h.edit(h.a, id), 'allow', id)
 })
 

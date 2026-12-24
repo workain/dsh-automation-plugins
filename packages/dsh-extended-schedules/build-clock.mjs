@@ -146,6 +146,20 @@ export function buildClock(input = snapshot(), { test = false } = {}) {
       return this.runtime.registerTimedSource(ownerCtx, source);
     }
 \t\tdeliveryLimits() {`);
+  // JSON leaves three characters as they are that a reader may take for the end of a line. The session messenger escapes
+  // them too; after this there is nothing left for it to escape.
+  replace('const SCHEDULED_MESSAGE_FRAMING =', `const lineEndsEscaped = (text) => text.replace(/[\\u0085\\u2028\\u2029]/g, (end) => "\\\\u" + end.charCodeAt(0).toString(16).padStart(4, "0"));
+const SCHEDULED_MESSAGE_FRAMING =`);
+  const escaped = (first, last) => {
+    const start = code.indexOf(first), end = code.indexOf(last, start) + last.length;
+    if (start < 0 || end < last.length || code.indexOf(first, start + 1) >= 0) throw new Error(`Ambiguous clock text: ${first}`);
+    const body = code.slice(start, end), from = body.indexOf('['), join = '].join("\\n")';
+    if (body.split(join).length !== 2) throw new Error(`Ambiguous clock text: ${first}`);
+    replace(body, body.slice(0, from) + 'lineEndsEscaped(' + body.slice(from).replace(join, join + ')'));
+  };
+  escaped('return [\n\t\t"[SCHEDULE REMINDER]",', '.join("\\n")');
+  escaped('return [\n\t\t"[SCHEDULE REMINDER BATCH]",', '.join("\\n")');
+  escaped('const text = [\n\t\t\t\t"[SCHEDULE CHANGE]",', '.join("\\n")');
   if (test) code += '\nexport { ScheduleRuntime as TestScheduleRuntime };\n';
   return code;
 }

@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { failure, validId } from './authority.js'
 import { afterCut, afterFinished, afterStart, CUT, FAILING, failingText, interruptionOf, isCut, lastTold, latestRun, noticeText, saysSo, START_CANCELLED, START_FAILED } from './interruptions.js'
-import { EACH_LINE, NOT_CHECKED, oneLine, quote } from './marks.js'
+import { NOT_CHECKED, ofRun, oneLine, quoteUpTo } from './marks.js'
 import { isLost, LOOK_BACK_MS, LOST_NOTE } from './messages.js'
 import { normalizeSpec } from './schema.js'
 import { RECORDED_PREFIX, unrecorded } from './setters.js'
@@ -15,6 +15,8 @@ const pauses = (operation,args) => operation==='edit'&&args.patch?.active===fals
 const WAITING='Due. It starts as soon as the run of another task in its session is over.'
 const SKIPPED='Earlier due times were skipped; this run is for the latest one.'
 const CHANGES=['create','edit','run','cancel','delete']
+/** For an agent whose people may not do what it asks for. It names no session. */
+const NOT_ALLOWED='Nobody is known who wrote in this turn, or one of them may not write now in every session that this task uses. This call changed nothing. Do not retry and do not look for a way around it. A person who may can do it on the page of the extended tasks, or ask you for it in a message of their own.'
 const terminal = new Set(['completed','failed','cancelled','timed_out','unknown'])
 
 function refuseEdit() {
@@ -39,21 +41,23 @@ export function createEngine(ctx,deps) {
   }
   /** Nothing is stored about waiting: the job just keeps its due time, so it also survives a stop of the Host. */
   const waits=job=>job.active&&!job.activeRunId&&job.nextAt!==null&&job.nextAt<=now()&&sessionBusy(job)
+  /** The refusal for a job in a session that the people of this call may not see. An agent reads its own jobs anyway, so there it hears why. */
+  const unseen=(job,a)=>a.kind==='agent'&&job.ownerSessionId===a.ownerSessionId?failure('access-denied',NOT_ALLOWED):failure('job-not-found')
   function jobOf(id,a,includeDeleted=false) {
     if(!validId(id))failure('invalid-job-id')
     const job=jobs.get(id)
     if(!job||job.deleted&&!includeDeleted)failure('job-not-found')
-    // A job in a session that the person may not see answers like none.
-    if(a.rights&&!a.rights.sees(job.ownerSessionId))failure('job-not-found')
+    // Any other job in a session that the person may not see answers like none.
+    if(a.rights&&!a.rights.sees(job.ownerSessionId))unseen(job,a)
     authority.visible(job,a)
     return job
   }
   function assertEditor(job,a) {if(a.kind==='agent'&&a.ownerSessionId!==job.ownerSessionId)failure('job-owner-required-for-agent-control')}
-  /** What the person of a page call needs in the job's sessions, on top of seeing it. Stopping work needs less than starting it. */
+  /** What the person of a page call, or each person who wrote in an agent's turn, needs in the job's sessions, on top of seeing it. Stopping work needs less than starting it. */
   function assertMay(operation,args,a,...versions) {
     if(!a.rights)return
     const stops=['cancel','delete'].includes(operation)||pauses(operation,args)
-    if(!versions.every(job=>stops?a.rights.writes(job.ownerSessionId):a.rights.runs(job)))failure('access-denied')
+    if(!versions.every(job=>stops?a.rights.writes(job.ownerSessionId):a.rights.runs(job)))failure('access-denied',a.kind==='agent'?NOT_ALLOWED:undefined)
   }
   async function validate(spec,a,id=mint(RECORDED_PREFIX),mayUse=()=>{}) {
     const parsed=schema.spec.parse(normalizeSpec(spec))
@@ -79,7 +83,7 @@ export function createEngine(ctx,deps) {
     const key=digest([a.ownerSessionId,args.operationId])
     const signature=digest({operation,args,workspaceId:a.workspaceId,incarnation:a.workspaceCreatedAt})
     const old=operations.get(key),about=old&&jobs.get(old.result?.id)
-    if(about&&a.rights&&!a.rights.sees(about.ownerSessionId))failure('job-not-found')
+    if(about&&a.rights&&!a.rights.sees(about.ownerSessionId))unseen(about,a)
     if(old&&old.signature!==signature)failure('operation-id-reused-with-different-request')
     return {key,signature,old}
   }
@@ -100,7 +104,8 @@ export function createEngine(ctx,deps) {
     const mutating=CHANGES.includes(operation)
     const acting=mutating?setters.acting(inputActor??{}):undefined
     const rights=inputActor?.rights
-    if(rights&&!rights.sees(inputActor.ownerSessionId))failure('access-denied')
+    // An agent names no session: `actor` finds its own.
+    if(rights&&inputActor.kind==='human'&&!rights.sees(inputActor.ownerSessionId))failure('access-denied')
     const a={...await authority.actor(inputActor,mutating),rights}
     rights?.renew()
     assertOpen()
@@ -338,7 +343,7 @@ export function createEngine(ctx,deps) {
         `Job: ${oneLine(job.title)}`,`Run: ${run.id}`,`Outcome: ${run.status}`,
         ...(lost?['This report is sent again, because the first message was lost when the Host stopped.']:[]),
         ...(id?[`message_id_json: ${JSON.stringify(id)}`]:[]),
-        NOT_CHECKED,`Text of the run. ${EACH_LINE}:`,'',quote(trim(run.output,16000)),
+        NOT_CHECKED,ofRun(run.status),'',quoteUpTo(trim(run.output,16000),16000),
       ].join('\n')
       const message=deps.createUserMessage({content:[{type:'text',text:words()}],source:run.status==='completed'&&run.executorSessionId
         ?{kind:'agent-message',form:'relay',senderSessionId:run.executorSessionId}

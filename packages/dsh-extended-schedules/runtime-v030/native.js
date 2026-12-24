@@ -32,15 +32,29 @@ export function timingOf(native) {
 }
 
 export function controlProjection(z) {
-  return {key:'extendedScheduleControlTurn',stateVersion:2,
-    stateSchema:z.object({active:z.boolean(),human:z.boolean(),relayIds:z.array(z.string()).max(64),overflow:z.boolean()}).strict(),
-    init:()=>({active:false,human:false,relayIds:[],overflow:false}),
+  const person=z.object({tenantId:z.string().min(1).max(256),subjectId:z.string().min(1).max(256)}).strict()
+  const empty=active=>({active,human:false,writers:[],stranger:false,relayIds:[],overflow:false})
+  return {key:'extendedScheduleControlTurn',stateVersion:3,
+    // `writers` are the members of an organization who wrote in this turn, `stranger` says that somebody else did too.
+    stateSchema:z.object({active:z.boolean(),human:z.boolean(),writers:z.array(person).max(64),stranger:z.boolean(),relayIds:z.array(z.string()).max(64),overflow:z.boolean()}).strict(),
+    init:()=>empty(false),
     apply(state,event){
-      if(event.type==='turn/start')return {active:true,human:false,relayIds:[],overflow:false}
-      if(event.type==='turn/end')return {active:false,human:false,relayIds:[],overflow:false}
+      if(event.type==='turn/start')return empty(true)
+      if(event.type==='turn/end')return empty(false)
       if(event.type!=='user/message'||!state.active)return state
       const message=event.data,source=message?.source
-      if(source?.kind==='user')return {...state,human:true}
+      // With `via` a plugin wrote in the name of this person, for example because an agent asked for it.
+      if(source?.kind==='user'&&!Object.hasOwn(source,'via')) {
+        const {principal,rpcId}=source,next={...state,human:true}
+        // Nobody signed it. The Telegram bot marks its messages, also where it does not know the sender.
+        if(principal===undefined)return typeof rpcId==='string'&&/^telegram(-post)?:/.test(rpcId)?{...next,stranger:true}:next
+        // The recorded role is left out: only the one at the moment of a check counts.
+        const parsed=principal?.kind==='tenant'?person.safeParse({tenantId:principal.tenantId,subjectId:principal.subjectId}):undefined
+        if(!parsed?.success)return {...next,stranger:true}
+        const {tenantId,subjectId}=parsed.data
+        if(state.writers.some(one=>one.tenantId===tenantId&&one.subjectId===subjectId))return next
+        return state.writers.length>=64?{...next,stranger:true}:{...next,writers:[...state.writers,parsed.data]}
+      }
       if(source?.kind==='goal'||source?.kind==='runtime-context')return state
       if(state.relayIds.length>=64)return {...state,overflow:true}
       return {...state,relayIds:[...state.relayIds,String(message?.id??event.seq)]}
