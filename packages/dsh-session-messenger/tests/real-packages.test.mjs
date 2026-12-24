@@ -177,6 +177,27 @@ test('via and cause are unchanged after the session was stored and loaded again,
   assert.deepEqual(archived(h, loaded).slice(1), [REFUSED])
 })
 
+for (const lost of [false, true]) test(`a message waits while the Host stops: its mark is still there, and the answer is ${lost ? 'refused, because the person may no longer open the session' : 'sent'}`, async (t) => {
+  const first = await ready(t), a = await first.session('a'), b = await first.session('b')
+  first.play('b', FOREVER); say(b, admin); await until(() => b.status === 'running')
+  first.play('a', [send('b')], 'done'); say(a, member); await turns(first, a, 1)
+  await until(() => b.inbox.nextTurn.length === 1)
+  const [{ id, source }] = b.inbox.nextTurn
+  assert.deepEqual(source, { kind: 'agent-message', form: 'relay', senderSessionId: 'a', ledgered: true, mayOpen: true })
+  const h = await ready(t, { home: await crash(first, a, b) }), access = h.ctx.remoteAccess, decide = access.decide.bind(access)
+  if (lost) access.decide = request => request.action === 'session/follow' && request.resources[0].id === 'b' ? { kind: 'deny', reason: 'gone' } : decide(request)
+  await h.session('a', true)
+  h.play('b', [[send('a')[0], { ...send('a')[1], replyTo: id }]], 'done')
+  const loaded = await h.session('b', true)
+  // dsh waits for the next message before it reads the queue. This one names nobody.
+  if (loaded.status === 'idle' && loaded.inbox.nextTurn.length > 0) loaded.followup(createUserMessage({ content: [{ type: 'text', text: 'x' }], source: { kind: 'runtime-context' } }))
+  await until(() => h.answers(loaded, 'send_session_message').length > 0, 'the answer')
+  assert.deepEqual(from(h, loaded, 'agent-message')[0].data.source, source)
+  const [answer] = h.answers(loaded, 'send_session_message')
+  if (lost) assert.match(answer.refused, /access-changed/)
+  else assert.equal(answer.status, 'accepted')
+})
+
 test('a subagent that ends after a restart in between still works for the person of its starting turn', async (t) => {
   const first = await ready(t), a = await first.session('a')
   await first.session('old')

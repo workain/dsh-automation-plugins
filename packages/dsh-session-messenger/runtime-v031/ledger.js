@@ -12,7 +12,8 @@ export function addedFields(z) {
 /**
  * What a ledger row keeps of the people, sources and root turns behind it. `behind` has those who are not among the
  * actors but must still be allowed to act, once each with the lowest role. It is there even if empty: a row without it
- * is older and may leave somebody out. A turn with more than 64 such people is refused, so the list is always complete.
+ * is older and may leave somebody out. `other` among the sources also says that somebody behind the turn is not known for
+ * certain, so that every later turn of the chain knows it too. A turn with more than 64 such people is refused, so the list is always complete.
  */
 function record(acting, rootTurns) {
   const actors = new Map(acting.people.map(({ record }) => [JSON.stringify(record), record])), behind = new Map()
@@ -22,7 +23,7 @@ function record(acting, rootTurns) {
     const key = keyOf(record)
     if (!acts.has(key) && (role === 'member' || !behind.has(key))) behind.set(key, record)
   }
-  return { actors: [...actors.values()], behind: [...behind.values()], sources: acting.sources, rootTurns }
+  return { actors: [...actors.values()], behind: [...behind.values()], sources: acting.confirmed === false ? [...new Set([...acting.sources, 'other'])] : acting.sources, rootTurns }
 }
 export const recordOfOperation = acting => record(acting, acting.rootTurns)
 /**

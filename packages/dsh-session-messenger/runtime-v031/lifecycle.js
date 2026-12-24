@@ -289,7 +289,7 @@ export function createLifecycleService(ctx, { table, access, children, tasks, re
           // Somebody wrote there, and got an answer already.
           if (target.session.snapshotEvents().some(({ type }) => type === 'turn/start')) throw Error('new session has worked before its task')
           sending = true
-          target.followup(message)
+          target.followup(message.finish())
           children.places.woke(target, message.id)
           if (!await ctx.sessions.flush(target.session)) throw Error('persistence did not acknowledge inbox')
           await taskIs('sent', 'accepted')
