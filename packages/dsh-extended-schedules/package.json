@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-extended-schedules",
-  "version": "0.5.2",
+  "version": "0.5.3",
   "private": true,
   "type": "module",
   "license": "MIT",
@@ -11,7 +11,7 @@
     "./clock-types": "./clock-types.d.ts", "./locale/*.json": "./locale/*.json", "./icon": "./icon.svg",
     "./clock/locale/*.json": "./locale/clock/*.json", "./clock/icon": "./icon.svg", "./clock-v030/locale/*.json": "./locale/clock/*.json", "./clock-v030/icon": "./icon.svg", "./worker-policy/locale/*.json": "./locale/worker/*.json", "./worker-policy/icon": "./icon.svg", "./package.json": "./package.json"
   },
-  "files": ["runtime-v030", "*.js", "build-clock.mjs", "clock-types.d.ts", "cordis.patch.yml", "locale", "icon.svg", "LICENSE.upstream", "README.md", "UPSTREAM.md", "EXECUTORS.md", "WORKERHOST.md", "UI.md", "tests"],
+  "files": ["runtime-v030", "*.js", "build-clock.mjs", "list-jobs-without-setter.mjs", "clock-types.d.ts", "cordis.patch.yml", "locale", "icon.svg", "LICENSE.upstream", "README.md", "UPSTREAM.md", "EXECUTORS.md", "WORKERHOST.md", "UI.md", "tests"],
   "scripts": {"test": "node --test --test-isolation=none tests/*.test.mjs"},
   "dsh": {"bundle": {"patch": "./cordis.patch.yml"}, "client": {"platform": "web", "immediately": true}}
 }

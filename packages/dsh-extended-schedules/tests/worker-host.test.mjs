@@ -1,3 +1,4 @@
+import { guard } from './one-person.mjs'
 import { dshInstallAnchor } from './dsh-install.mjs'
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -56,7 +57,7 @@ function fixture(kind = 'existing', cap = null) {
     },
   };
   let policyState = null, invalidRun = false, superseded = 0;
-  const engine = { workerBindings: new Map(), checkRun(id) { if (invalidRun || id !== 'r') throw new Error('revision changed'); return { run, job, entry: {} }; }, async recordUpdate(id, patch) { Object.assign(run, patch, patch.sessionId ? { executorSessionId: patch.sessionId } : {}); }, async supersede() { superseded++; } };
+  const engine = { workerBindings: new Map(), checkRun(id) { if (invalidRun || id !== 'r') throw new Error('revision changed'); return { run, job, entry: {} }; }, guardOf: () => guard, async recordUpdate(id, patch) { Object.assign(run, patch, patch.sessionId ? { executorSessionId: patch.sessionId } : {}); }, async supersede() { superseded++; } };
   const deps = { engine, authority, jobs, runs, policyProjection: { stateOf: () => policyState }, native: { Context, ToolsService, scopeOf } };
   const host = createWorkerHost(ctx, deps);
   const policy = { scope: kind === 'existing' ? 'scheduled-turn' : 'owned', runId: 'r', sessionId: 'root', messageId: 'scheduled', tools: helpers, maxSteps: 2, maxOutputTokens: cap };

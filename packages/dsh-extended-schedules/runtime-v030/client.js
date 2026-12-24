@@ -50,6 +50,12 @@ window.__ModuleLoader__.load({
       sessionBusy: 'Not started: the session is busy with another task. Try again when that run is over.',
       denied: 'Not done: you may not do this here. Starting, changing or resuming a task needs the right to write in every session it uses.',
       restricted: 'You may not start, change or resume this task, because it uses a session that you may not use.',
+      refused_setterUnknown: 'Refused: it is not known who set this task, or somebody who does not belong to the organization wrote when it was set. Create the task again.',
+      refused_setterGone: 'Refused: somebody who set this task was stopped or no longer belongs to the organization. A person who may use its sessions creates the task again.',
+      refused_roleUnknown: 'Refused: this Host does not know the current role of somebody who set this task. That person opens DSH once.',
+      refused_noRight: 'Refused: somebody who set this task may not read a session that it uses, or may not read the session that gets the report and write in it. A person who may do all of this creates the task again.',
+      refused_sessionGone: 'Refused: a session that this task uses was archived, moved or deleted. Change the sessions of the task, or delete it.',
+      refused_unchecked: 'Refused: this Host could not check the rights of the people who set this task. If this happens again, tell the administrator.',
       withheld: 'Details are not shown, because this run used a session that you may not read.',
       cut_continues: 'The previous run was interrupted, because the Host or the plugin stopped. It is not repeated; the task goes on at its next due time.',
       cut_off: 'The previous run was interrupted, because the Host or the plugin stopped. It is not repeated; the task is off.',
@@ -101,6 +107,12 @@ window.__ModuleLoader__.load({
       sessionBusy: 'Не запущено: сессия занята другой задачей. Попробуйте снова, когда тот запуск закончится.',
       denied: 'Не выполнено: здесь у вас нет на это прав. Чтобы запустить, изменить или включить задание, нужно право писать во все сессии, которые оно использует.',
       restricted: 'Вы не можете запустить, изменить или включить это задание: оно использует сессию, которая вам недоступна.',
+      refused_setterUnknown: 'Отклонено: неизвестно, кто настроил задание, или при настройке писал кто-то не из организации. Создайте задание заново.',
+      refused_setterGone: 'Отклонено: кто-то из настроивших задание остановлен или больше не состоит в организации. Задание заново создаёт человек, которому доступны его сессии.',
+      refused_roleUnknown: 'Отклонено: хост не знает текущую роль кого-то из настроивших задание. Этому человеку нужно один раз открыть DSH.',
+      refused_noRight: 'Отклонено: кому-то из настроивших задание нельзя читать сессию, которую оно использует, либо читать сессию отчёта и писать в неё. Задание заново создаёт человек, которому всё это можно.',
+      refused_sessionGone: 'Отклонено: сессия, которую использует задание, архивирована, перемещена или удалена. Измените сессии задания или удалите его.',
+      refused_unchecked: 'Отклонено: хост не смог проверить права людей, которые настроили задание. Если это повторится, сообщите администратору.',
       withheld: 'Подробности не показаны: этот запуск использовал сессию, которую вам нельзя читать.',
       cut_continues: 'Предыдущий запуск прерван: Host или плагин остановился. Он не повторяется; задание продолжится в следующий срок.',
       cut_off: 'Предыдущий запуск прерван: Host или плагин остановился. Он не повторяется; задание выключено.',
@@ -347,8 +359,14 @@ window.__ModuleLoader__.load({
       return t('status') + ': ' + t(item.status) + ' · ' + t('model') + ': '
         + (item.model ? (item.provider ? item.provider + ' / ' : '') + item.model : t('existing')) + ' · ' + t('nextAt') + ': ' + next;
     }
-    /** The interruption in the reader's language; any other issue as the Host worded it. */
+    /** Why the Host refused a run, in the reader's language. */
+    function refused(item, t) {
+      const key = 'refused_' + String(item.refusal).replace(/-./g, part => part[1].toUpperCase());
+      return Object.hasOwn(en, key) ? t(key) : null;
+    }
+    /** A refusal or the interruption in the reader's language; any other issue as the Host worded it. */
     function issue(item, t) {
+      if (refused(item, t)) return refused(item, t);
       const cut = item.interruption, key = cut && 'cut_' + cut.kind;
       if (!cut || !Object.hasOwn(en, key)) return item.lastIssue || null;
       return t(key) + ' ' + cut.runId + ', ' + t('startedAt') + ': ' + new Date(cut.startedAt).toLocaleString();
@@ -527,7 +545,7 @@ window.__ModuleLoader__.load({
         E('p', null, t('startedAt'), ': ', timestamp(run.startedAt), ' · ', t('finishedAt'), ': ', timestamp(run.finishedAt)),
         run.executorSessionId ? E('p', null, t('sessionId'), ': ', run.executorSessionId) : null,
         run.withheld === true ? E('p', { role: 'note' }, t('withheld')) : null,
-        run.reason ? E('p', null, t('reason'), ': ', run.reason) : null,
+        refused(run, t) || run.reason ? E('p', null, t('reason'), ': ', refused(run, t) || run.reason) : null,
         run.cancellationDisposition ? E('p', null, t('disposition'), ': ', run.cancellationDisposition) : null,
         run.output !== undefined ? E('div', null, E('strong', null, t('output')), E('pre', null, String(run.output))) : null,
         E('details', null, E('summary', null, t('details')), E('pre', null, pretty(run))));

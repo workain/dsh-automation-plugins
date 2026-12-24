@@ -35,6 +35,11 @@ export function createRights(ctx,invocation) {
         &&[job.executor.sessionId,job.executor.parentSessionId,job.reusedSessionId,job.report.sessionId,...(talks?job.context.sessionIds:[])].filter(Boolean).every(writes)
         &&job.context.sessionIds.every(reads)
     },
+    /**
+     * Whether this person may let the job carry text between its sessions: start it, read everything it takes text from, and
+     * read and write the session that gets the report. `past` are sessions whose text an earlier run may have left behind.
+     */
+    carries:(job,past=[])=>rights.runs(job)&&[job.executor.sessionId,job.reusedSessionId,job.report.sessionId,...past].filter(Boolean).every(reads),
     /** The job without the ids of sessions that the person may not see. `restricted` says that they cannot start or change it. */
     job(job) {
       const shown=structuredClone(job)
@@ -59,4 +64,30 @@ export function createRights(ctx,invocation) {
     },
   }
   return rights
+}
+
+/**
+ * What the people may do who wrote in the active turn of this agent: only what each of them may do in the browser with the
+ * role they have now. `undefined` on a Host of a single owner, where there is nobody else to ask about.
+ * @param hostType answers `tenancy`, `single-owner` or, before that is certain, `undefined`.
+ * @param turn reads the state of the active turn. It is read again for every step, because somebody can write meanwhile.
+ */
+export function createTurnRights(ctx,{hostType,turn}) {
+  if(hostType()==='single-owner')return undefined
+  let people
+  function ofPeople() {
+    if(people)return people
+    const state=turn()
+    const known=hostType()==='tenancy'&&state?.active===true&&!state.stranger
+    return people=(known?state.writers:[]).map(({tenantId,subjectId})=>createRights(ctx,{peer:{
+      // Without a current role, also for somebody of another organization, this throws, which `may` takes for a refusal.
+      get principal() {
+        const role=ctx.get('workainIdentity')?.currentRole({tenantId,subjectId})
+        if(typeof role!=='string')throw new Error('no current role')
+        return {kind:'tenant',tenantId,subjectId,roles:[role]}
+      },
+    }}))
+  }
+  const all=question=>value=>{const known=ofPeople();return known.length>0&&known.every(rights=>rights[question](value))}
+  return {renew(){people=undefined},sees:all('sees'),writes:all('writes'),runs:all('runs')}
 }

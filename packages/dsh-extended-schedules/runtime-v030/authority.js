@@ -1,5 +1,6 @@
 export const validId = value => typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(value)
-export const failure = code => { const e = new Error(`Extended schedules: ${code}`); e.code=code; throw e }
+/** `hint` is for an agent: what the code means and what to do instead. */
+export const failure = (code,hint) => { const e = new Error(`Extended schedules: ${code}${hint?`. ${hint}`:''}`); e.code=code; throw e }
 
 export function createAuthority(ctx,{readTurnState}) {
   function workspace(ownerId, expected) {
