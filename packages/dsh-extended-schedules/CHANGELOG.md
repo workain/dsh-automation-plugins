@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.2
+
+- Text that a job sends to a session, or that a session returns to a job, cannot pass for a line of the Host: each of its lines starts with "> ", and the lines of the Host stand above it. They also say that this Host has not checked who may read it. A job's title is written as JSON on one line (#39).
+
+Same core builds as 0.5.1. No stored format changes.
+
 ## 0.5.1
 
 - Two tasks that run in the same session no longer fail each other. A due task waits while another one runs in its session, and starts right after it, the longest waiting first. Before, the second start failed with `worker already bound`, and a one-time task was switched off without ever running (#32).
