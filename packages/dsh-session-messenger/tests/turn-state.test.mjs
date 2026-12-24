@@ -41,7 +41,7 @@ test('a message that a cut turn puts back is in the queue only, and nothing of i
   let state = splice(p.init(), 0, [message])
   for (let turn = 1; turn <= 3; turn++) {
     state = splice(start(state, turn), 1, []); assert.deepEqual(ids(state), [['x'], [], []])
-    state = p.apply(splice(state, 0, [message]), { type: 'turn/end' }); assert.deepEqual(ids(state), [[], [], ['x']])
+    state = splice(p.apply(state, { type: 'turn/end' }), 0, [message]); assert.deepEqual(ids(state), [[], [], ['x']])
   }
   state = p.apply(say(splice(start(state, 4), 1, []), relay, 'x'), { type: 'turn/end' }); assert.deepEqual(ids(state), [[], [], []])
 })

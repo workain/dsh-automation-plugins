@@ -2,6 +2,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { startRealHost, until } from './real-host.mjs'
+import { keepWaiting } from '../keep.js'
 import { withholdMessages } from '../withhold.js'
 import { stoppedBy } from '../stopped.js'
 import { ADMIN, admin, byPerson, createUserMessage, MEMBER, member, ORG } from './workain-host.mjs'
@@ -150,10 +151,24 @@ for (const [what, scope] of [
 function listener(states, wait = 60, starting = wait, onRefused) {
   const asked = [], refused = [], logs = [], back = []
   let run
-  const agent = { id: 'a', ctx: { get: () => ({ archivedSessionIds: [] }) }, session: { snapshotEvents: () => [{ type: 'turn/start', data: {} }] }, inbox: { nextTurn: [], nextStep: [], splice: (...args) => { back.push(args) } }, lifetimeSignal: new AbortController().signal }
+  // An agent that does what dsh's does with its queue and its log: take, end the turn, and only then be idle.
+  const events = [], listeners = {}, emit = (type, payload) => { for (const listen of listeners[type] ?? []) listen(payload) }
+  const agent = { id: 'a', ctx: { get: () => ({ archivedSessionIds: [] }), on: (type, listen) => { (listeners[type] ??= []).push(listen) } }, session: { snapshotEvents: () => events }, inbox: { nextTurn: [], nextStep: [], splice: (...args) => { back.push(args) } }, lifetimeSignal: new AbortController().signal }
+  keepWaiting({ agents: { list: () => [agent] }, on() {} })
   const unload = withholdMessages({ on: (_, listen) => { run = listen; return () => {} }, logger: { warn: line => logs.push(line) } }, { wait, starting, freezeMessage: value => value, refused: async (id) => { refused.push(id); await onRefused?.(id) },
     access: { standing: (sessionId, id) => { asked.push(id); return states[id] } } })
-  return { asked, refused, logs, back, agent, unload, run: (messages, signal = new AbortController().signal) => run({ agent, messages, step: 1, signal }, async () => ({ kind: 'enter', messages })) }
+  return { asked, refused, logs, back, agent, unload, run: async (messages, signal = new AbortController().signal) => {
+    const steps = messages.slice(0, -1), last = messages.slice(-1)
+    events.push({ type: 'turn/start', data: { turn: 1 } })
+    for (const [target, { length }] of [['next-step', steps], ['next-turn', last]]) if (length > 0) events.push({ type: 'agent/inbox/spliced', data: { target, start: 0, removedCount: length, inserted: [] } })
+    for (const message of messages) emit('agent/inbox/claimed', { message, turn: 1 })
+    let decision
+    try { return decision = await run({ agent, turn: 1, messages, step: 1, signal }, async () => ({ kind: 'enter', messages })) } finally {
+      if (decision?.kind === 'enter') for (const message of decision.messages) events.push({ type: 'user/message', data: message })
+      events.push({ type: 'turn/end', data: { turn: 1, reason: signal.aborted ? { kind: 'aborted', reason: signal.reason } : { kind: decision?.kind === 'reject' ? 'blocked' : 'completed' } } })
+      emit('agent/status', { agent, status: 'idle' })
+    }
+  } }
 }
 const relay = id => ({ id, source: { kind: 'agent-message', senderSessionId: 'b', ledgered: true, mayOpen: true }, content: [{ type: 'text', text: `SECRET ${id}` }] })
 
@@ -202,7 +217,12 @@ test('while one message has to wait, the people behind another one lose their ac
 test('a stop after one message was withheld: only the others go back', async () => {
   const stop = new AbortController(), l = listener({ one: { state: 'gone', final: true }, two: { state: 'gone', final: true }, three: { state: 'ok' } }, 60, 60, () => { stop.abort(new Error('stopped')) })
   await assert.rejects(l.run([relay('one'), relay('two'), relay('three')], stop.signal), /stopped/)
-  assert.deepEqual([l.refused, l.back.map(([target, at, , messages]) => [target, at, messages.map(({ id }) => id)])], [['one'], [['next-step', 0, ['two', 'three']]]])
+  const back = list => list.map(([target, at, , messages]) => [target, at, messages.map(({ id }) => id)])
+  assert.deepEqual([l.refused, back(l.back)], [['one'], [['next-step', 0, ['two']], ['next-turn', 0, ['three']]]])
+  // The one from `next-turn` itself: the others keep their queue.
+  const other = new AbortController(), m = listener({ one: { state: 'ok' }, two: { state: 'gone', final: true } }, 60, 60, () => { other.abort(new Error('stopped')) })
+  await assert.rejects(m.run([relay('one'), relay('two')], other.signal), /stopped/)
+  assert.deepEqual([m.refused, back(m.back)], [['two'], [['next-step', 0, ['one']]]])
 })
 
 test('whoever closes this one session on purpose ends its queue; a plugin that is loaded again does not', async () => {

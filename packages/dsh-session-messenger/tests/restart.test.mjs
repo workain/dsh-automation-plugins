@@ -96,11 +96,62 @@ test('a session that works at the stop keeps what waited, but not the message th
   assert.equal(h.events(a, 'turn/end').at(-1).data.reason.reason.kind, 'disposed')
 })
 
-test('the message of a turn that is cut before it gets to the model does not come back', async (t) => {
-  let asked = false
-  let h = await start(t, { mount: (ctx) => { ctx.on('agent/pre-step', ({ signal }) => { asked = true; return new Promise((_, reject) => { signal.addEventListener('abort', () => { reject(signal.reason) }) }) }) } }), a = await h.session('a')
-  a.followup(relay('taken')); wait(a, 'waits'); await until(() => asked)
-  ;({ h, a } = await again(t, h)); assert.deepEqual(pending(a), ['waits'])
+/** Other code of dsh or of a plugin that makes a turn wait at this place until it is cut, as long as `h.on` is set. */
+const cut = (signal, h) => { h.asked = true; return new Promise((_, reject) => { signal.addEventListener('abort', () => { reject(signal.reason) }) }) }
+const PLACES = {
+  'while the prompt is built': (ctx, h) => { const { assemble } = ctx.systemPrompt; ctx.systemPrompt.assemble = function (context) { return h.on ? cut(context.signal, h) : assemble.call(this, context) } },
+  'in the check of a plugin that comes before this one': (ctx, h) => { ctx.on('agent/pre-step', ({ signal }, next) => h.on ? cut(signal, h) : next()) },
+  'in the check of a plugin that comes after this one': (ctx, h) => { ctx.on('agent/pre-step', async ({ signal }, next) => { const decision = await next(); if (h.on) await cut(signal, h); return decision }, { prepend: true }) },
+  'while the request is prepared': (ctx, h) => { const { prepareCall } = ctx.llm; ctx.llm.prepareCall = function (config, signal) { return h.on ? cut(signal, h) : prepareCall.call(this, config, signal) } },
+}
+for (const [where, put] of Object.entries(PLACES)) test(`a turn that is cut ${where}: the message goes back to the front, starts nothing, and is read once`, async (t) => {
+  const hold = { on: true }, options = { mount: ctx => put(ctx, hold) }
+  let h = await start(t, options), a = await h.session('a')
+  a.followup(relay('taken')); wait(a, 'waits')
+  // The stop button, then a stop of the Host, then one with the plugin unloaded first.
+  await until(() => hold.asked); a.cancel({ kind: 'user' }, { keepInbox: true }); await idle(a)
+  await new Promise(resolve => { setTimeout(resolve, 50) })
+  assert.deepEqual([pending(a), a.status, count(h, a, 'turn/start'), stoppedBy(a.session)], [['taken', 'waits'], 'idle', 1, 'person'])
+  for (const first of [false, true]) {
+    hold.asked = false; a.followup(relay('last')); await until(() => hold.asked)
+    if (first) await h.plugin.dispose()
+    ;({ h, a } = await again(t, h, options))
+    assert.deepEqual([pending(a), a.status], [['taken', 'waits', ...first ? ['last', 'last'] : ['last']], 'idle'])
+  }
+  hold.on = false; const turns = count(h, a, 'turn/end'); a.followup(say('go on')); await until(() => count(h, a, 'turn/end') === turns + 5); await idle(a)
+  assert.deepEqual(taken(h, a).filter(turn => turn.length > 0), [['taken'], ['waits'], ['last'], ['last'], ['go on']])
+})
+
+test('what is in the history does not come back, and of a later step only what that step had taken', async (t) => {
+  const hold = {}, options = { mount: ctx => PLACES['while the prompt is built'](ctx, hold) }
+  let h = await start(t, options), a = await h.session('a')
+  // The model has the message and has not answered yet.
+  h.play('a', FOREVER); a.followup(relay('read')); await until(() => h.model.requests.length === 1)
+  a.cancel({ kind: 'user' }, { keepInbox: true }); await idle(a); assert.deepEqual(pending(a), [])
+  // Another plugin drops one message from the first step. The second step takes one more and is cut.
+  h.ctx.on('agent/pre-step', async (_, next) => { const decision = await next(); return { ...decision, messages: decision.messages.filter(({ content }) => content?.[0]?.text !== 'dropped') } })
+  h.play('a', [['bash', { command: 'true', description: 'x' }]])
+  a.send(relay('dropped'), 'next-step', false); a.followup(relay('first'))
+  await until(() => h.events(a, 'user/message').some(({ data }) => data.content[0].text === 'first')); hold.on = true; a.send(relay('second'), 'next-step', false)
+  await until(() => hold.asked); a.cancel({ kind: 'user' }, { keepInbox: true }); await idle(a)
+  assert.deepEqual([a.inbox.nextStep.map(({ content }) => content[0].text), pending(a)], [['second'], []])
+  ;({ h, a } = await again(t, h, options)); assert.deepEqual([...a.inbox.nextStep.map(({ content }) => content[0].text), ...pending(a)], ['second'])
+})
+
+test('a turn that a plugin refuses, or one that a kill ends, puts nothing back', async (t) => {
+  const hold = {}, options = { mount: (ctx) => { PLACES['while the prompt is built'](ctx, hold); ctx.on('agent/pre-step', (_, next) => hold.refuse ? Promise.resolve({ kind: 'reject' }) : next()) } }
+  let h = await start(t, options), a = await h.session('a')
+  hold.refuse = true; a.followup(relay('refused')); await until(() => count(h, a, 'turn/end') === 1); await idle(a); assert.deepEqual(pending(a), [])
+  // The next Host ends the open turn in the log. What it had taken is lost, as before this plugin (README).
+  Object.assign(hold, { refuse: false, on: true }); a.followup(relay('taken')); wait(a, 'waits'); await until(() => hold.asked); await h.ctx.sessions.flush(a.session)
+  ;({ h, a } = await again(t, h, { ...options, kill: true })); assert.deepEqual([pending(a), a.status], [['waits'], 'idle'])
+})
+
+test('the plugin loaded twice puts a message back once', async (t) => {
+  const hold = { on: true }; let h = await start(t, { mount: ctx => PLACES['while the prompt is built'](ctx, hold) }), a = await h.session('a')
+  await h.plugin.dispose(); h.plugin = h.ctx.plugin(messenger, {}); await h.plugin
+  a.followup(relay('taken')); await until(() => hold.asked); a.cancel({ kind: 'user' }, { keepInbox: true }); await idle(a)
+  assert.deepEqual([pending(a), count(h, a, 'agent/inbox/spliced')], [['taken'], 3])
 })
 
 test('what a person removed and what an archive with a stop dropped does not come back', async (t) => {

@@ -1,5 +1,5 @@
 import { setTimeout as sleep } from 'node:timers/promises'
-import { closedOnPurpose } from './keep.js'
+import { takenBy } from './keep.js'
 
 /**
  * A message of another session can wait for days. This looks again, right before its text gets to the model, whether the people behind
@@ -13,28 +13,6 @@ const STARTING = 60000
 const LINES = {
   gone: id => `A message from session ${id} was withheld, because somebody it was sent for may no longer write in this session. Its text is not shown. There is nothing to do about it.`,
   unknown: id => `A message from session ${id} could not be checked and was withheld. Its text is not shown. If it matters, ask that session to send it again.`,
-}
-
-/** Whether dsh took one message out of `next-turn` for this step. Only the first step of a turn does, and only the log says it. */
-function tookTurn(session, step) {
-  if (step !== 1) return false
-  const events = session.snapshotEvents()
-  return events.slice(events.findLastIndex(({ type }) => type === 'turn/start') + 1)
-    .some(({ type, data }) => type === 'agent/inbox/spliced' && data.target === 'next-turn' && data.removedCount > 0 && data.outcome === undefined)
-}
-
-/**
- * Put what a turn had taken back to the front, each message in the queue it came from, and start nothing. dsh forgets it when a turn is
- * cut before the model gets it. Without this plugin that takes milliseconds, but a turn that waits here can take a minute.
- * What belongs to another plugin stays lost as before: a timer, for example, looks itself whether its prompt ran.
- */
-function putBack(agent, messages, step) {
-  const pending = new Set([...agent.inbox.nextTurn, ...agent.inbox.nextStep].map(({ id }) => id))
-  const own = tookTurn(agent.session, step) ? messages.at(-1) : undefined
-  const back = messages.filter(({ id, source }) => (source?.ledgered === true || source?.kind === 'user') && !pending.has(id))
-  const steps = back.filter(message => message !== own)
-  if (steps.length > 0) agent.inbox.splice('next-step', 0, 0, steps)
-  if (back.includes(own)) agent.inbox.splice('next-turn', 0, 0, [own])
 }
 
 /**
@@ -68,7 +46,7 @@ export function withholdMessages(ctx, { access, freezeMessage, refused, wait = W
       await sleep(Math.min(EVERY, wait), undefined, { signal })
     }
   }
-  const stop = ctx.on('agent/pre-step', async ({ agent, messages, step, signal }, next) => {
+  const stop = ctx.on('agent/pre-step', async ({ agent, turn, signal }, next) => {
     const decision = await next()
     if (decision.kind !== 'enter') return decision
     const ids = decision.messages.filter(({ source }) => source?.ledgered === true).map(({ id }) => id), withheld = new Map()
@@ -81,19 +59,17 @@ export function withholdMessages(ctx, { access, freezeMessage, refused, wait = W
         for (const [index, id] of open.entries()) if (states[index] !== 'ok') {
           signal.throwIfAborted()
           withheld.set(id, states[index])
+          // Its receipt says that it did not arrive, so a stop must not bring it back (keep.js).
+          takenBy(agent, turn).withheld.add(id)
           ctx.logger.warn(`workspace-session-messenger: message ${id} for session ${agent.id} was withheld: ${states[index] === 'gone' ? 'somebody behind it may not write there any more' : 'the people behind it are not known'}`)
           try { await refused(id) } catch (error) { ctx.logger.warn(`workspace-session-messenger: the receipt of the withheld message ${id} could not be changed: ${error.message}`) }
         }
       }
       signal.throwIfAborted()
     } catch (error) {
-      if (!signal.aborted && !unloaded) throw error
-      // An archive that stops the session drops its queue, and so does whoever closes this one session on purpose.
-      // Asked through the session, because at a stop of the Host this plugin can be gone already.
-      const dropped = agent.ctx.get('workspaceRegistry')?.archivedSessionIds.includes(agent.id) || (signal.reason?.kind === 'disposed' && closedOnPurpose(agent))
-      // The receipt of a withheld message says already that it did not arrive.
-      if (!dropped) putBack(agent, messages.filter(({ id }) => !withheld.has(id)), step)
-      signal.throwIfAborted()
+      if (signal.aborted || !unloaded) throw error
+      // The turn ends here without a stop, and what it had taken goes back to the queue (keep.js).
+      takenBy(agent, turn).ended = true
       return { kind: 'reject' }
     }
     if (withheld.size === 0) return decision
