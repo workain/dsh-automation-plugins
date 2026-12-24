@@ -185,6 +185,22 @@ export function createChildren(ctx, { operations, rowOf, recordOf, readTurnState
     return agree ? { by: 'agent', id: row.sender } : { by: 'unclear' }
   }
 
+  /**
+   * The parent and the depth of a child as the browser's session list shows them, or `null`. One that is not loaded is read from
+   * dsh's stored projections, so nothing is opened.
+   * @param header the header of the session, which tells the stored row apart from one of an earlier session with this id.
+   */
+  function parentOf(header) {
+    try {
+      const open = ctx.sessions.get(header.id)
+      const found = open ? ctx.sessionProjections.snapshot(open, [ORIGIN_KEY]) : ctx.get('sessionProjectionCache')?.cachedSnapshot(header, [ORIGIN_KEY])
+      return found?.values[ORIGIN_KEY] ?? null
+    } catch (error) {
+      warn(`the parent of session ${header.id} could not be read: ${error.message}`)
+      return null
+    }
+  }
+
   /** Whether an agent created this session, or nobody can tell. */
   const madeByAgent = session => creatorOf(session).by !== 'person'
 
@@ -367,7 +383,7 @@ export function createChildren(ctx, { operations, rowOf, recordOf, readTurnState
   let settled = Promise.resolve(), repaired = Promise.resolve()
   return {
     recorded: session => recordOf(session) !== null,
-    permissionsFor, finish, finishOpened, unfinished, depthOf, childless, madeByAgent, below, above, requireUnchanged, confirmPermissions, places,
+    permissionsFor, finish, finishOpened, unfinished, depthOf, childless, madeByAgent, parentOf, below, above, requireUnchanged, confirmPermissions, places,
     /** Create or finish a session. `changed` is called if its creator does not have the reserved permissions any more, or nobody can tell. */
     async during(sessionId, changed, run) {
       creating.set(sessionId, changed)
