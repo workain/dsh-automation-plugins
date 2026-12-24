@@ -99,7 +99,7 @@ export function createMessagingService(ctx, { table, createUserMessage, freezeMe
       workspaceId: row.workspaceId, status: row.status === 'reserved' ? 'unknown' : row.status,
       duplicate, depth: row.depth, ...(row.replyTo ? { replyTo: row.replyTo } : {}),
       ...(row.reason ? { reason: row.reason } : {}),
-      note: row.status === 'accepted' ? 'Durably accepted by the target inbox; not proof of reading or an answer. An answer would arrive as a new message.' : 'Do not resend with a new operationId. The outcome may be unknown; reuse this operationId only to read its receipt.' }
+      note: row.status === 'accepted' ? 'Durably accepted by the target inbox; not proof of reading or an answer. An answer would arrive as a new message.' : row.status === 'rejected' ? 'Nothing was sent, because something changed at the last moment. If it still makes sense, send it once more with a new operationId.' : 'Do not resend with a new operationId. The outcome may be unknown; reuse this operationId only to read its receipt.' }
   }
 
   async function save(key, row) {
@@ -164,7 +164,8 @@ export function createMessagingService(ctx, { table, createUserMessage, freezeMe
       if (!parent || parent.status !== 'accepted' || parent.target !== sender.id || parent.sender !== a.sessionId
         || parent.workspaceId !== workspace.id || parent.incarnation !== workspace.createdAt) fail('reply-must-reference-a-received-message-from-target')
       depth = parent.depth + 1
-      if (records.some(row => row.replyTo === a.replyTo)) fail('message-already-replied-to')
+      // One that was rejected never went out.
+      if (records.some(row => row.replyTo === a.replyTo && row.status !== 'rejected')) fail('message-already-replied-to')
     }
     // The message may have waited for long. Its frame still says that everything said here may be shared.
     const told = a.replyTo !== undefined && saidMayOpen(sender.session, a.replyTo)

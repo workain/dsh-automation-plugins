@@ -201,8 +201,34 @@ test('the right is lost while the answer is being written to the ledger', async 
   const h = await ready(t)
   h.turn(h.a, byPerson(member)); const message = await send(h, h.a, h.b); h.turn(h.b, message)
   const table = h.table('receipts'), put = table.put.bind(table)
+  const access = h.ctx.remoteAccess, { decide } = access, answer = { sessionId: 'a', message: 'x', replyTo: message.id }
   table.put = async (key, row) => { await put(key, row); if (row.status === 'reserved') deny(h, MEMBER, 'b', 'session/follow') }
-  assert.equal((await h.call(h.b, 'send', { sessionId: 'a', message: 'x', replyTo: message.id })).status, 'rejected'); assert.deepEqual(h.a.inbox.nextTurn, [])
+  const receipt = await h.call(h.b, 'send', answer)
+  assert.equal(receipt.status, 'rejected'); assert.match(receipt.note, /^Nothing was sent.*once more with a new operationId/); assert.deepEqual(h.a.inbox.nextTurn, [])
+  // Nothing went out, so the message is still open for one answer.
+  table.put = put; access.decide = decide
+  assert.equal((await h.call(h.b, 'send', answer)).status, 'accepted')
+  assert.match((await h.call(h.b, 'send', answer)).refused, /^message-already-replied-to/)
+})
+
+test('an answer arrives as an answer, and says itself whether sharing was confirmed', async (t) => {
+  for (const [id, expected] of [[undefined, YES], ['a', NO]]) {
+    const h = await ready(t)
+    h.turn(h.a, byPerson(member)); const message = await send(h, h.a, h.b); h.turn(h.b, message)
+    if (id) deny(h, MEMBER, id, 'session/follow')
+    const answer = await send(h, h.b, h.a, { replyTo: message.id })
+    assert.equal(says(answer), expected); assert.equal(answer.source.mayOpen, id ? undefined : true)
+    const [first] = answer.content[0].text.split('\n')
+    assert.equal(first, `Answer from session "b" to your message ${JSON.stringify(message.id)}, written by its agent. messageId: ${JSON.stringify(answer.id)}.`)
+    assert.doesNotMatch(answer.content[0].text, /question or a task for you/)
+  }
+})
+
+test('a confirmed message earlier in the session does not put the answer to another one under the second check', async (t) => {
+  const h = await ready(t)
+  h.turn(h.a, byPerson(member)); h.turn(h.b, await send(h, h.a, h.b))
+  deny(h, MEMBER, 'b', 'session/follow'); const other = await send(h, h.a, h.b); assert.equal(says(other), NO)
+  h.turn(h.b, other); assert.equal((await h.call(h.b, 'send', { sessionId: 'a', message: 'I cannot share this.', replyTo: other.id })).status, 'accepted')
 })
 
 test('where nothing was confirmed the answer is not held back, so that "I cannot share this" arrives', async (t) => {
