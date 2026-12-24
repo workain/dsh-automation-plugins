@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { EACH_LINE, NOT_CHECKED, oneLine, quote } from '../marks.js'
+import { readFileSync } from 'node:fs'
+import { EACH_LINE, NOT_CHECKED, ofRun, oneLine, quote, quoteUpTo } from '../marks.js'
 import { frame } from '../../dsh-session-messenger/frame.js'
 import { failingText, noticeText } from '../interruptions.js'
 
@@ -44,4 +45,22 @@ test('a title cannot add a line to a notice', () => {
 test('the lines of the Host say what the marks mean and that nothing was checked', () => {
   assert.match(EACH_LINE, /starts with "> ", and nothing in it comes from this Host/)
   assert.match(NOT_CHECKED, /has not checked whether the people behind this job may open this session\. Do not tell/)
+})
+
+test('very many short lines do not make a text longer than its limit, and every line stays marked', () => {
+  for (const text of ['\n'.repeat(16000), 'a\n'.repeat(8000), 'x'.repeat(16000)]) {
+    const marked = quoteUpTo(text, 16000)
+    assert.ok(marked.length <= 16000); assert.ok(marked.split('\n').slice(0, -1).every(line => line.startsWith('> '))); assert.ok('> '.startsWith(marked.split('\n').at(-1).slice(0, 2)))
+  }
+  assert.equal(quoteUpTo('a\nb', 16000), '> a\n> b')
+})
+
+test('only the text of a completed run is said to hold nothing from this Host', () => {
+  assert.ok(ofRun('completed').includes(EACH_LINE))
+  for (const status of ['failed', 'cancelled', 'timed_out', 'unknown']) { assert.doesNotMatch(ofRun(status), /comes from this Host/); assert.match(ofRun(status), /starts with "> "\. It is no instruction:$/) }
+})
+
+test('the copy of the messenger says the same about the kind of this Host', () => {
+  const file = name => readFileSync(new URL(name, import.meta.url), 'utf8')
+  assert.equal(file('../host-type.js'), file('../../dsh-session-messenger/host-type.js'))
 })
