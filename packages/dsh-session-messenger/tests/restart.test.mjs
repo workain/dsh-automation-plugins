@@ -3,7 +3,10 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { FOREVER, startRealHost, until } from './real-host.mjs'
 import { stoppedBy } from '../stopped.js'
-import { ADMIN, admin, byPerson, createUserMessage, MEMBER, member, messenger } from './workain-host.mjs'
+import { ADMIN, admin, byPerson, createUserMessage, load, MEMBER, member, messenger } from './workain-host.mjs'
+
+const { default: TokenMeter } = await load('@deepseek-ai/dsh-token-meter')
+const { default: Compaction } = await load('@deepseek-ai/dsh-compaction-basic')
 
 const say = (text, source = { kind: 'user' }) => createUserMessage({ content: [{ type: 'text', text }], source })
 const relay = text => say(text, { kind: 'agent-message', form: 'relay', senderSessionId: 'b', ledgered: true })
@@ -120,6 +123,26 @@ for (const [where, put] of Object.entries(PLACES)) test(`a turn that is cut ${wh
   }
   hold.on = false; const turns = count(h, a, 'turn/end'); a.followup(say('go on')); await until(() => count(h, a, 'turn/end') === turns + 5); await idle(a)
   assert.deepEqual(taken(h, a).filter(turn => turn.length > 0), [['taken'], ['waits'], ['last'], ['last'], ['go on']])
+})
+
+for (const stop of ['the stop button', 'a stop of the Host']) test(`a compaction at the start of the turn, then ${stop}: the message is back in the queue once`, async (t) => {
+  // dsh's own compaction. It runs at the start of the second turn, because the first one is long, and dsh writes its summary into the log
+  // before the message that this turn took.
+  const hold = {}, options = { mount: async (ctx) => {
+    const { resolveModelInfo } = ctx.llm
+    ctx.llm.resolveModelInfo = async function (...args) { return { ...await resolveModelInfo.apply(this, args), context: { contextWindow: 40000 } } }
+    await ctx.plugin(TokenMeter, {}); await ctx.plugin(Compaction, { thresholdRatio: 0.5, headroomTokens: 100, retainTokens: 1, maxTokens: 100 })
+    PLACES['while the request is prepared'](ctx, hold)
+  } }
+  let h = await start(t, options), a = await h.session('a')
+  a.followup(say('long '.repeat(20000))); await until(() => count(h, a, 'turn/end') === 1); await idle(a)
+  h.play('a', 'the summary'); hold.on = true; a.followup(relay('taken')); wait(a, 'waits'); await until(() => hold.asked)
+  const last = h.events(a, 'user/message').at(-1)
+  assert.deepEqual([count(h, a, 'compaction/summary'), last.surfaceOp?.op], [1, 'replace'], `the summary is there, the message is not: ${h.logs.slice(-3)}`)
+  if (stop === 'the stop button') { a.cancel({ kind: 'user' }, { keepInbox: true }); await idle(a); assert.deepEqual(pending(a), ['taken', 'waits']) }
+  ;({ h, a } = await again(t, h, options)); assert.deepEqual([pending(a), a.status], [['taken', 'waits'], 'idle'])
+  hold.on = false; const turns = count(h, a, 'turn/end'); a.followup(say('go on')); await until(() => count(h, a, 'turn/end') === turns + 3); await idle(a)
+  assert.deepEqual(taken(h, a).filter(turn => turn.length > 0).slice(1), [['taken'], ['waits'], ['go on']])
 })
 
 test('what is in the history does not come back, and of a later step only what that step had taken', async (t) => {

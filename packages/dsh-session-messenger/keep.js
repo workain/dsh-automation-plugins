@@ -43,7 +43,8 @@ function putBack(agent) {
   // The log names the queue of each message: what a turn takes is removed without an `outcome`.
   const taken = events.flatMap(({ type, data }, at) => type === 'agent/inbox/spliced' && data.removedCount > 0 && data.outcome === undefined ? Array(data.removedCount).fill({ target: data.target, at }) : [])
   // All that a step takes gets into the history at once. So whatever was taken before the last entry there is done with.
-  const read = events.findLastIndex(({ type }) => type === 'user/message')
+  // An entry that replaces older ones is the summary of a compaction. It is written before the step's own messages and says nothing about them.
+  const read = events.findLastIndex(({ type, surfaceOp }) => type === 'user/message' && typeof surfaceOp !== 'object')
   // Counted from the end, because the plugin can be loaded in the middle of a turn.
   const cut = messages.map((message, index) => ({ message, ...taken.at(index - messages.length) })).filter(({ at }) => at > read)
   // A turn without a message of a session is left to dsh. In one with it, the person's own message goes back too. What belongs to
