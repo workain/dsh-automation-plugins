@@ -264,10 +264,22 @@ for (const kind of ['create', 'archive']) {
     const [key, row] = [...f.rows][0]; f.rows.set(key, { ...row, status })
     const counts = [f.ctx.sessionController.create.mock.callCount(), f.registry.archiveSession.mock.callCount()]
     const receipt = await f.run(kind, args, f.exec(), f.makeService())
-    assert.equal(receipt.status, 'unknown'); assert.equal(receipt.duplicate, true)
+    // Whether an archive happened can be read afterwards, so its receipt is completed then.
+    assert.equal(receipt.status, kind === 'archive' ? 'completed' : 'unknown'); assert.equal(receipt.duplicate, true)
     assert.deepEqual([f.ctx.sessionController.create.mock.callCount(), f.registry.archiveSession.mock.callCount()], counts)
   })
 }
+
+for (const status of ['reserved', 'unknown', 'rejected']) test(`an archive that is ${status} and did not happen is carried out by the same call`, async () => {
+  const f = fixture(), args = { operationId: 'cut-off' }
+  await f.run('archive', args)
+  const [key, row] = [...f.rows][0]; f.rows.set(key, { ...row, status }); f.registry.archivedSessionIds.length = 0
+  const receipt = await f.run('archive', args, f.exec(), f.makeService())
+  assert.deepEqual([receipt.status, receipt.duplicate, f.registry.archivedSessionIds, f.rows.size], ['completed', false, ['target'], 1])
+  // One that a person took out of the archive stays there.
+  f.registry.archivedSessionIds.length = 0
+  assert.deepEqual([(await f.run('archive', args)).duplicate, f.registry.archivedSessionIds], [true, []])
+})
 
 test('operationId conflicts on kind, target and workspace incarnation', async () => {
   const f = fixture(); await f.run('create', { operationId: 'same' })

@@ -58,6 +58,8 @@ function fixture() {
         agent.inbox.nextTurn.push(message)
         hooks.followup?.(agent, message)
       },
+      // Without waking, as into a session that works or was stopped.
+      send(message, queue, wake) { assert.deepEqual([queue, wake], ['next-turn', false]); agent.followup(message) },
     }
     metadata.set(id, { header: { id, origin }, formatStatus: 'current', agent })
     ;(foreign ? other : workspace).sessionIds.push(id)
@@ -105,7 +107,7 @@ function fixture() {
       return hooks.flush ? await hooks.flush(session) : true
     } },
   }
-  const makeService = () => createMessagingService(ctx, { table, ...factories, now: () => clock,
+  const makeService = more => createMessagingService(ctx, { table, ...factories, now: () => clock, ...more,
     access: ownerAccess(session => session.events.reduce(turnStateDefinition.apply, turnStateDefinition.init()), table) })
   const service = makeService()
   const exec = (agent = sender, signal = new AbortController().signal) => ({ agent, signal })
@@ -116,6 +118,13 @@ function fixture() {
 }
 const fails = (fn, code) => assert.rejects(async () => await fn(), new RegExp(`Session messenger: ${code}$`))
 
+test('a target that ends its turn while the message is written needs a place like any other', async () => {
+  const f = fixture(), svc = f.makeService({ places: { refuses: () => true, woke() {} } })
+  await assert.rejects(f.send({}, f.sender, svc), /running-limit/)
+  f.target.status = 'running'; assert.equal((await f.send({}, f.sender, svc)).status, 'accepted')
+  f.hooks.put = (_key, row) => { if (row.status === 'reserved') f.target.status = 'idle' }
+  assert.equal((await f.send({}, f.sender, svc)).status, 'rejected'); assert.equal(f.calls.followup.length, 1)
+})
 test('direct user work may address a new session after a monitor report',async()=>{
  const f=fixture();f.sender.session.events.push({type:'user/message',data:{id:'human',source:{kind:'user'}}},{type:'user/message',data:{id:'report',source:{kind:'agent-message',form:'relay',senderSessionId:'monitor'}}});
  const result=await f.send({message:'Explicit user-approved next work'});assert.equal(result.status,'accepted');assert.equal(result.depth,0);

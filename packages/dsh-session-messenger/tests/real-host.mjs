@@ -154,6 +154,8 @@ export async function startRealHost(t, options = {}) {
       if (!own.sessionIds.includes(id)) own.sessionIds.push(id)
       return agent
     }
+    // As in dsh's session controller (archived-session-gate.ts): no turn of an archived session gets to the model.
+    ctx.on('agent/pre-step', ({ agent }, next) => ctx.get('workspaceRegistry').archivedSessionIds.includes(agent.id) ? Promise.resolve({ kind: 'reject' }) : next())
     ctx.provide('sessionController', {
       async resolveAgent(id) { return { agent: ctx.agents.get(id) ?? await open(id, true) } },
       async create(request) {

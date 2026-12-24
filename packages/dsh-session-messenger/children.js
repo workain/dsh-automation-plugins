@@ -1,6 +1,7 @@
 import { createRequire } from 'node:module'
 import { isAbsolute } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { inUse } from './ledger.js'
 import { hasMessage } from './tasks.js'
 
 /**
@@ -206,6 +207,25 @@ export function createChildren(ctx, { operations, rowOf, recordOf, readTurnState
     }
   }
 
+  /**
+   * Every session that was created with `child` below this one, on all levels, the nearest first, from the ledger. `live` says that it
+   * is in its workspace and not archived. An archived one is in the list too, because there may be a live one below it.
+   */
+  function below(id) {
+    const made = new Map(), found = [], seen = new Set([id])
+    for (const [, row] of operations.entries()) if (row.kind === 'create' && row.origin?.child && row.status !== 'rejected') made.set(row.sender, [...made.get(row.sender) ?? [], row])
+    for (let level = [id]; level.length > 0;) {
+      const next = []
+      for (const parent of level) for (const row of made.get(parent) ?? []) {
+        if (seen.has(row.sessionId)) continue
+        seen.add(row.sessionId); next.push(row.sessionId)
+        found.push({ id: row.sessionId, parent, live: inUse(ctx.workspaceRegistry, row) })
+      }
+      level = next
+    }
+    return found
+  }
+
   /** The headers of these sessions by id. One search for all, because each one goes through every stored session. */
   async function headersOf(ids) {
     const found = ids.length === 0 ? [] : await ctx.sessionQuery.filterSessions([{ kind: 'id', values: ids }], stopping.signal)
@@ -335,7 +355,7 @@ export function createChildren(ctx, { operations, rowOf, recordOf, readTurnState
   let settled = Promise.resolve(), repaired = Promise.resolve()
   return {
     recorded: session => recordOf(session) !== null,
-    permissionsFor, finish, finishOpened, unfinished, depthOf, childless, madeByAgent, requireUnchanged, confirmPermissions, places,
+    permissionsFor, finish, finishOpened, unfinished, depthOf, childless, madeByAgent, below, requireUnchanged, confirmPermissions, places,
     /** Create or finish a session. `changed` is called if its creator does not have the reserved permissions any more, or nobody can tell. */
     async during(sessionId, changed, run) {
       creating.set(sessionId, changed)

@@ -94,7 +94,8 @@ export async function startHost(t, { tenancy = true, settle = true, entries, con
   ctx.provide('connection', { registerPrincipalResolver: (value) => { resolver = value; return () => {} }, fetch: { registerAdmission: () => () => {} } })
   // Stand-ins: the workspace registry, the agents, the queries and the controller, without a model or a loop.
   let agents = new Map()
-  const workspaces = [], calls = { create: [], archive: [] }
+  const workspaces = [], calls = { create: [], archive: [] }, stoppedWith = []
+  let registryTail = Promise.resolve()
   const archived = []
   const workspace = (id) => {
     const value = { id, createdAt: '2026-12-01T00:00:00Z', path: join(root, id), sessionIds: [] }
@@ -104,7 +105,7 @@ export async function startHost(t, { tenancy = true, settle = true, entries, con
   const own = workspace('workspace-1')
   let session = (id, place = own, seed) => {
     const value = ctx.sessions.create(id, seed === undefined ? {} : { seed: seed.snapshotEvents() })
-    const agent = { id, session: value, status: 'idle', inbox: { nextTurn: [], nextStep: [] }, followup(message) { this.inbox.nextTurn.push(message) } }
+    const agent = { id, session: value, status: 'idle', inbox: { nextTurn: [], nextStep: [] }, followup(message) { this.inbox.nextTurn.push(message) }, send(message) { this.inbox.nextTurn.push(message) } }
     agents.set(id, agent)
     place.sessionIds.push(id)
     return agent
@@ -118,9 +119,17 @@ export async function startHost(t, { tenancy = true, settle = true, entries, con
     ctx.provide('permissionPresets', { resolve: () => preset, set() {}, current: session => overrideOf(session) === undefined ? 'full' : 'custom' })
   }
   ctx.provide('workspaceRegistry', { list: () => workspaces, get: id => workspaces.find(item => item.id === id), archivedSessionIds: archived, pinnedSessionIds: [],
-    async archiveSession(sessionId) {
-      await ctx.waterfall('workspace/session-activity', { sessionId }, async () => undefined)
-      calls.archive.push(sessionId); archived.push(sessionId)
+    // As in dsh: one operation at a time, a refusal while something works, and with `stopActivity` first the archive and then the stop.
+    archiveSession(sessionId, { stopActivity = false } = {}) {
+      const run = registryTail.then(async () => {
+        if (archived.includes(sessionId)) return
+        const activity = stopActivity ? [] : await ctx.waterfall('workspace/session-activity', { sessionId }, () => Promise.resolve([]))
+        if (activity.length > 0) throw Object.assign(new Error(`session "${sessionId}" is active`), { name: 'WorkspaceActiveSessionError', activity })
+        calls.archive.push(sessionId); archived.push(sessionId)
+        if (stopActivity) { stoppedWith.push(sessionId); await ctx.parallel('workspace/session-stop', { sessionId }) }
+      })
+      registryTail = run.catch(() => {})
+      return run
     } })
   if (!stack) ctx.provide('sessionQuery', {
     async listSessions() { return [...agents.values()].map(agent => ({ header: agent.session.header })) },
@@ -171,7 +180,7 @@ export async function startHost(t, { tenancy = true, settle = true, entries, con
 
   const policyFile = join(dir, 'agent-policy.json')
   const host = {
-    ctx, root, logs, calls, agents, own, workspace, archived, mount, plugin, stop, policyFile, tools, guards, session,
+    ctx, root, logs, calls, stoppedWith, agents, own, workspace, archived, mount, plugin, stop, policyFile, tools, guards, session,
     settle: async () => { settleLoader(); await new Promise(resolve => setImmediate(resolve)) },
     /** Write the policy the way harness-control does: a new file that replaces the old one. */
     policy(value) {
@@ -212,7 +221,7 @@ export async function startHost(t, { tenancy = true, settle = true, entries, con
     /** Call one tool; answers its result, or the code it was refused with. */
     async call(agent, name, args = {}) {
       const key = ['send', 'create', 'archive'].includes(name) ? { operationId: `operation-${++operation}` } : {}
-      const tool = tools.get({ list: 'list_workspace_sessions', send: 'send_session_message', create: 'create_workspace_session', archive: 'archive_workspace_session' }[name])
+      const tool = tools.get({ list: 'list_workspace_sessions', send: 'send_session_message', create: 'create_workspace_session', archive: 'archive_workspace_session', stop: 'stop_workspace_session' }[name])
       try {
         return JSON.parse(await tool.execute({ ...key, ...args }, { agent, signal: new AbortController().signal }))
       } catch (error) {

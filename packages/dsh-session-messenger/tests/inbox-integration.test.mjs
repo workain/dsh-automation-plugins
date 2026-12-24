@@ -90,7 +90,7 @@ test('two isolated real Sessions exchange messages through actual loop followup/
     openTurn(bob, received)
     const reply = await service.send({ sessionId: alice.id, message: 'Test answer', operationId: 'integration-answer', replyTo: first.messageId }, exec(bob))
     assert.equal(reply.status, 'accepted'); assert.equal(reply.depth, 1)
-    assert.equal(alice.wakes, 1)
+    assert.equal(alice.wakes, 0, 'a session that works takes the message by itself; waking it would undo a stop')
     assert.equal(alice.status, 'running')
     assert.equal(alice.inbox.nextStep.length, 0)
     assert.equal(alice.inbox.nextTurn[0].source.senderSessionId, bob.id)
