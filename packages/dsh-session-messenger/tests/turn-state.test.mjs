@@ -35,6 +35,17 @@ test('relay state is bounded, signals overflow, and recovers only on a new turn'
   assert.equal(start(state, 2).overflow, false)
 })
 
+test('a message that a cut turn puts back is in the queue only, and nothing of it is left once it was read', () => {
+  const splice = (state, removedCount, inserted) => p.apply(state, { type: 'agent/inbox/spliced', time: 5, data: { target: 'next-turn', start: 0, removedCount, inserted } })
+  const ids = state => [state.taken, state.removed, state.queue['next-turn']].map(list => list.map(({ id }) => id)), message = { id: 'x', source: relay }
+  let state = splice(p.init(), 0, [message])
+  for (let turn = 1; turn <= 3; turn++) {
+    state = splice(start(state, turn), 1, []); assert.deepEqual(ids(state), [['x'], [], []])
+    state = p.apply(splice(state, 0, [message]), { type: 'turn/end' }); assert.deepEqual(ids(state), [[], [], ['x']])
+  }
+  state = p.apply(say(splice(start(state, 4), 1, []), relay, 'x'), { type: 'turn/end' }); assert.deepEqual(ids(state), [[], [], []])
+})
+
 test('authors are listed once each, and too many of them overflow', () => {
   let state = say(say(start(), signed('1')), signed('1'))
   assert.deepEqual(state.authors, [{ from: 'person', person: person('1') }])

@@ -12,6 +12,8 @@
  * is that its queue ends with it. dsh says this only in the text of the reason. With another text the messages stay.
  */
 const onPurpose = (signal, id) => signal.reason?.message === `agent "${id}" lifecycle disposed`
+/** The same for a session that dsh is closing. Without the signal nobody can tell, and then nothing is put back. */
+export const closedOnPurpose = ({ id, lifetimeSignal }) => typeof lifetimeSignal?.aborted !== 'boolean' || onPurpose(lifetimeSignal, id)
 
 /** @returns the function that ends it for sessions that are opened later. Those that are open keep it until they close. */
 export function keepWaiting(ctx) {

@@ -284,7 +284,9 @@ function noteQueued(state, { data, time }) {
     return untraced({ ...state, queue: { ...state.queue, [target]: next }, taken: [...state.taken, ...ends] }, 'waiting')
   }
   const gone = out.filter(entry => !back.has(entry.id))
-  state = { ...state, queue: { ...state.queue, [target]: next }, removed: state.removed.filter(entry => !back.has(entry.id)) }
+  state = { ...state, queue: { ...state.queue, [target]: next }, removed: state.removed.filter(entry => !back.has(entry.id)),
+    // A turn that was cut while it waited puts back what it had taken (withhold.js).
+    taken: state.taken.filter(entry => !back.has(entry.id)) }
   // What a turn takes has no `outcome`. The turn reads it right after that.
   if (outcome !== undefined) return remove(state, gone)
   const taken = [...state.taken, ...gone.filter(entry => entry.time !== undefined)]

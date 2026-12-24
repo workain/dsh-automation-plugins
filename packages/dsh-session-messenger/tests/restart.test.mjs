@@ -134,6 +134,14 @@ for (const [when, change] of Object.entries({
   ;({ h, a } = await again(t, h)); assert.deepEqual(pending(a), ['one', 'two'])
 })
 
+test('a session that was open before the plugin was loaded for the first time keeps its messages too', async (t) => {
+  let early
+  const agentOptions = { provider: 'played', model: 'played' }
+  let h = await start(t, { mount: async (ctx) => { early = (await ctx.agents.create({ sessionId: 'a', agentOptions })).agent } })
+  h.own.sessionIds.push('a'); wait(early, 'one', 'two')
+  const next = await again(t, h); assert.deepEqual(pending(next.a), ['one', 'two'])
+})
+
 test('a dsh that keeps the queue itself: nothing is put in again', async (t) => {
   let h = await start(t, { mount: (ctx) => { ctx.on('agent/created', ({ agent }) => { const { cancel } = agent; agent.cancel = (cause, options) => cancel.call(agent, cause, cause.kind === 'disposed' ? { ...options, keepInbox: true } : options) }) } }), a = await h.session('a')
   wait(a, 'one', 'two')

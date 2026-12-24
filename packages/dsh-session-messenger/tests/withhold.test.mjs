@@ -3,6 +3,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { startRealHost, until } from './real-host.mjs'
 import { withholdMessages } from '../withhold.js'
+import { stoppedBy } from '../stopped.js'
 import { ADMIN, admin, byPerson, createUserMessage, MEMBER, member, ORG } from './workain-host.mjs'
 // After the host, whose resolver finds zod in the installed dsh.
 const { createAccess } = await import('../access.js')
@@ -22,7 +23,7 @@ async function send(h, from, source, message, args = {}) {
   return { receipt: h.answers(from, SEND).at(-1), call }
 }
 /** Session `a` was stopped, and messages for the admin and for the member wait there. Then the Host stops and starts with this policy. */
-async function waiting(t, { policy = LISTED, before = LISTED, files = {}, known = [] } = {}) {
+async function waiting(t, { policy = LISTED, before = LISTED, files = {}, known = [], more = [] } = {}) {
   const old = await startRealHost(t, { files: { 'agent-policy.json': { version: 1, ...before } } }); old.request(ADMIN, 'admin'); old.request(MEMBER, 'member')
   const a = await old.session('a'), b = await old.session('b')
   a.followup(say('work', byPerson(admin))); await until(() => ends(old, a) === 1)
@@ -32,6 +33,7 @@ async function waiting(t, { policy = LISTED, before = LISTED, files = {}, known 
   await send(old, b, byPerson(member), 'SECRET zero', { sessionId: 'c-unknown' })
   const first = await send(old, b, timer, 'SECRET one')
   assert.equal(first.receipt.waiting, true)
+  for (const text of more) await send(old, b, timer, text)
   await old.stop()
   const h = await startRealHost(t, { home: old.copy(), attached: old.own.sessionIds, files: { ...(policy ? { 'agent-policy.json': { version: 1, ...policy } } : {}), ...files } })
   for (const [id, role] of known) h.request(id, role)
@@ -66,29 +68,92 @@ test('a Host that does not know the people yet waits for them, and only a turn w
   assert.match(read(h, a)[1], /SECRET one/)
 })
 
+const short = text => /SECRET \w+/.exec(text)?.[0] ?? text
+const pending = ({ inbox }) => [inbox.nextStep, inbox.nextTurn].map(list => list.map(({ content }) => short(content[0].text)))
+/** From now on the list of the organization's sessions does not have session `a`. @returns the function that ends this. */
+function hold(h, scope = now => ({ sessionIds: ['other'], fetchedAtMs: now })) {
+  // The real store and policy, with the list that org-scope publishes while it still reads the sessions.
+  const store = h.ctx.tenantScope, put = store.put.bind(store), base = { tenantId: ORG, workspaceIds: [], roles: {} }
+  store.put = () => {}; put({ ...base, ...scope(Date.now()) })
+  return () => put({ ...base, sessionIds: ['a', 'b'], fetchedAtMs: Date.now() })
+}
+/** Wake `a` and wait until its turn has taken something. */
+const begin = async (h, a, text) => { const turns = h.events(a, 'turn/start').length; a.followup(say(text, byPerson(admin))); await until(() => h.events(a, 'turn/start').length > turns && a.inbox.nextStep.length === 0); await new Promise(resolve => { setTimeout(resolve, 100) }); assert.equal(a.status, 'running') }
+const press = async (a) => { a.cancel({ kind: 'user' }, { keepInbox: true }); await idle(a) }
+/** The Host after a stop. */
+async function restart(t, h) {
+  await h.stop()
+  const next = await startRealHost(t, { home: h.copy(), attached: h.own.sessionIds })
+  return { h: next, a: await next.session('a', true) }
+}
+
+test('a stop while the turn waits: what it had taken goes back to the front, as often as it happens, and is read once', async (t) => {
+  let { h, a } = await waiting(t, { more: ['SECRET two'] }), queue = ['SECRET one', 'SECRET two']
+  hold(h)
+  for (const text of ['go on', 'and now', 'again']) {
+    await begin(h, a, text); queue = [...queue, text]; await press(a)
+    assert.deepEqual([pending(a), a.status, stoppedBy(a.session)], [[[], queue], 'idle', 'person'])
+  }
+  // At a stop of the Host too. What the person wrote is still lost if no turn had taken it (README).
+  for (let i = 0; i < 2; i++) {
+    await begin(h, a, 'lost'); ({ h, a } = await restart(t, h))
+    assert.deepEqual([pending(a), a.status], [[[], ['SECRET one', 'SECRET two']], 'idle']); hold(h)
+  }
+  ;({ h, a } = await restart(t, h))
+  // The next turn acts for the people behind the message, as if nothing had happened.
+  h.play('a', [[SEND, { operationId: 'back', sessionId: 'b', message: 'x' }]], 'done')
+  const before = ends(h, a); a.followup(say('go on', byPerson(admin))); await until(() => ends(h, a) === before + 3); await idle(a)
+  assert.deepEqual(read(h, a).slice(1).map(short), ['SECRET one', 'SECRET two', 'go on'])
+  const row = [...h.table('receipts').entries()].map(([, value]) => value).find(({ sender }) => sender === 'a')
+  assert.deepEqual(row.actors.map(({ subjectId }) => subjectId), [MEMBER])
+  ;({ h, a } = await restart(t, h)); assert.deepEqual(pending(a), [[], []], 'what was read does not come back')
+})
+
+test("a person's own message that the turn had taken with it goes back too, each to its own queue", async (t) => {
+  let { h, a } = await waiting(t)
+  hold(h); a.send(say('mine', byPerson(admin)), 'next-step', false)
+  // One of another plugin stays lost as before: it looks itself whether its prompt ran.
+  a.send(say('of a timer', { kind: 'schedule' }), 'next-step', false)
+  await begin(h, a, 'go on'); await press(a); assert.deepEqual(pending(a), [['mine'], ['SECRET one', 'go on']])
+  await begin(h, a, 'more'); ({ h, a } = await restart(t, h)); assert.deepEqual(pending(a), [['mine'], ['SECRET one']])
+})
+
+test('an archive that stops the session drops what the turn had taken, like the rest of the queue', async (t) => {
+  const { h, a } = await waiting(t)
+  // What dsh does: first the archive, then the stop.
+  hold(h); await begin(h, a, 'go on'); h.archived.push('a'); a.cancel({ kind: 'user' }); await idle(a)
+  assert.deepEqual(pending(a), [[], []])
+})
+
+test('the plugin is unloaded first, and then the Host stops: nothing that the turn had taken is lost', async (t) => {
+  let { h, a } = await waiting(t)
+  hold(h); await begin(h, a, 'go on'); await h.plugin.dispose(); await new Promise(resolve => { setTimeout(resolve, 300) })
+  assert.equal(a.status, 'running')
+  ;({ h, a } = await restart(t, h)); assert.deepEqual(pending(a), [[], ['SECRET one']])
+})
+
 for (const [what, scope] of [
   ['does not have this session in its list', now => ({ sessionIds: ['other'], fetchedAtMs: now })],
   ['has only an old list', now => ({ sessionIds: ['a', 'b'], fetchedAtMs: now - DAY })],
 ]) test(`a Host that ${what} yet takes nobody for refused: the turn waits, and the text arrives`, async (t) => {
-  const { h, a, first } = await waiting(t), store = h.ctx.tenantScope, put = store.put.bind(store)
-  // The real store and policy, with the list that org-scope publishes while it still reads the sessions.
-  store.put = () => {}; put({ tenantId: ORG, workspaceIds: [], roles: {}, ...scope(Date.now()) })
+  const { h, a, first } = await waiting(t), release = hold(h, scope)
   a.followup(say('go on', byPerson(admin)))
   await new Promise(resolve => { setTimeout(resolve, 700) })
   assert.deepEqual([a.status, read(h, a).length], ['running', 1])
-  put({ tenantId: ORG, workspaceIds: [], roles: {}, sessionIds: ['a', 'b'], fetchedAtMs: Date.now() })
+  release()
   await until(() => read(h, a).length === 3); await idle(a)
   assert.match(read(h, a)[1], /SECRET one/)
   assert.equal([...h.table('receipts').entries()].map(([, value]) => value).find(({ messageId }) => messageId === first.receipt.messageId).status, 'accepted')
 })
 
 /** The listener alone, with a standing for each message. */
-function listener(states, wait = 60, starting = wait) {
-  const asked = [], refused = [], logs = []
+function listener(states, wait = 60, starting = wait, onRefused) {
+  const asked = [], refused = [], logs = [], back = []
   let run
-  withholdMessages({ on: (_, listen) => { run = listen }, logger: { warn: line => logs.push(line) } }, { wait, starting, freezeMessage: value => value, refused: async (id) => { refused.push(id) },
+  const agent = { id: 'a', ctx: { get: () => ({ archivedSessionIds: [] }) }, session: { snapshotEvents: () => [{ type: 'turn/start', data: {} }] }, inbox: { nextTurn: [], nextStep: [], splice: (...args) => { back.push(args) } }, lifetimeSignal: new AbortController().signal }
+  const unload = withholdMessages({ on: (_, listen) => { run = listen; return () => {} }, logger: { warn: line => logs.push(line) } }, { wait, starting, freezeMessage: value => value, refused: async (id) => { refused.push(id); await onRefused?.(id) },
     access: { standing: (sessionId, id) => { asked.push(id); return states[id] } } })
-  return { asked, refused, logs, run: (messages, signal = new AbortController().signal) => run({ agent: { id: 'a' }, signal }, async () => ({ kind: 'enter', messages })) }
+  return { asked, refused, logs, back, agent, unload, run: (messages, signal = new AbortController().signal) => run({ agent, messages, step: 1, signal }, async () => ({ kind: 'enter', messages })) }
 }
 const relay = id => ({ id, source: { kind: 'agent-message', senderSessionId: 'b', ledgered: true, mayOpen: true }, content: [{ type: 'text', text: `SECRET ${id}` }] })
 
@@ -101,14 +166,15 @@ test('only the affected message is withheld; the order, the others and their sou
   assert.match(out[1].content[0].text, WITHHELD); assert.match(out[3].content[0].text, UNCHECKED)
   assert.deepEqual(out[1].source, { kind: 'agent-message', senderSessionId: 'b', ledgered: true })
   assert.deepEqual(l.refused, ['two', 'three']); assert.ok(!JSON.stringify(l.logs).includes('SECRET'))
-  await l.run([person]); assert.equal(l.asked.length, 3, 'nothing is looked up for a person')
+  const before = l.asked.length; await l.run([person]); assert.equal(l.asked.length, before, 'nothing is looked up for a person')
 })
 
 test('who stays unknown is waited for once, not for every message', async () => {
   const states = { one: { state: 'unknown' }, two: { state: 'unknown' } }, l = listener(states), start = performance.now()
   const { messages } = await l.run([relay('one')]), first = performance.now() - start
   assert.ok(first >= 55); assert.match(messages[0].content[0].text, UNCHECKED)
-  const before = l.asked.length; await l.run([relay('two')]); assert.equal(l.asked.length, before + 1)
+  const before = l.asked.length, second = await l.run([relay('two')]); assert.equal(l.asked.length, before + 1)
+  assert.match(second.messages[0].content[0].text, UNCHECKED); assert.deepEqual(l.refused, ['one', 'two'])
   // Only the waiting is left out: each message is looked up, and who is known by now is known.
   states.two = { state: 'ok' }; const later = [relay('two')]; assert.deepEqual((await l.run(later)).messages, later)
 })
@@ -122,6 +188,35 @@ test('while the Host is still starting, a turn waits longer, also after a person
   const late = listener({ one: states.one, two: { state: 'unknown', starting: true } }, 60000, 30), start = performance.now()
   assert.match((await late.run([relay('two')])).messages[0].content[0].text, UNCHECKED); assert.ok(performance.now() - start >= 25)
   const before = late.asked.length; await late.run([relay('two')]); assert.equal(late.asked.length, before + 1)
+})
+
+test('while one message has to wait, the people behind another one lose their access', async () => {
+  const states = { one: { state: 'ok' }, two: { state: 'unknown', starting: true }, three: { state: 'ok' } }
+  // And another one while the ledger notes that.
+  const l = listener(states, 60000, 60000, (id) => { if (id === 'one') states.three = { state: 'gone', final: true } })
+  setTimeout(() => { states.one = { state: 'gone', final: true }; states.two = { state: 'ok' } }, 100)
+  const { messages } = await l.run([relay('one'), relay('two'), relay('three')])
+  assert.deepEqual(messages.map(({ content }) => WITHHELD.test(content[0].text)), [true, false, true]); assert.deepEqual(l.refused, ['one', 'three'])
+})
+
+test('a stop after one message was withheld: only the others go back', async () => {
+  const stop = new AbortController(), l = listener({ one: { state: 'gone', final: true }, two: { state: 'gone', final: true }, three: { state: 'ok' } }, 60, 60, () => { stop.abort(new Error('stopped')) })
+  await assert.rejects(l.run([relay('one'), relay('two'), relay('three')], stop.signal), /stopped/)
+  assert.deepEqual([l.refused, l.back.map(([target, at, , messages]) => [target, at, messages.map(({ id }) => id)])], [['one'], [['next-step', 0, ['two', 'three']]]])
+})
+
+test('whoever closes this one session on purpose ends its queue; a plugin that is loaded again does not', async () => {
+  for (const [reason, count] of [['agent "a" lifecycle disposed', 0], ['the Host stops', 1]]) {
+    const life = new AbortController(), stop = new AbortController(), l = listener({ one: { state: 'unknown' } }, 60000); l.agent.lifetimeSignal = life.signal
+    const run = l.run([relay('one')], stop.signal); life.abort(new Error(reason)); stop.abort({ kind: 'disposed' })
+    await assert.rejects(run); assert.equal(l.back.length, count, reason)
+  }
+  // A dsh without that signal: a person's stop is no closing.
+  const stop = new AbortController(), without = listener({ one: { state: 'unknown' } }, 60000); delete without.agent.lifetimeSignal
+  const cut = without.run([relay('one')], stop.signal); stop.abort({ kind: 'user' }); await assert.rejects(cut); assert.equal(without.back.length, 1)
+  // Nobody can be asked any more, and no stop comes: the turn ends, and the message waits.
+  const l = listener({ one: { state: 'unknown', starting: true } }, 50, 60000), run = l.run([relay('one')]); l.unload()
+  assert.deepEqual(await run, { kind: 'reject' }); assert.equal(l.back.length, 1); assert.deepEqual(l.refused, [])
 })
 
 test('a stop ends the wait', async () => {
@@ -150,6 +245,7 @@ for (const [what, given, expected] of [
   ['the one it acts for is not on the list, and the Host has not seen them', { row: ROW, policy: { members: { [ADMIN]: 'admin' } }, roles: {} }, LEFT],
   ['there is no list, and the Host has not seen them', { row: ROW, roles: {} }, OPEN],
   ['the plugin that knows people is not there yet', { row: ROW, identity: null, policy: { members: {} } }, STARTING],
+  ['neither the policy nor its last good copy can be read', { row: ROW, policy: { unknown: true } }, OPEN],
   ['the type of the Host is not known yet', { row: ROW, host: undefined }, STARTING],
   ['the ledger does not have it any more', {}, NOBODY],
   ['the row is older than the names in it', { row: {} }, NOBODY],

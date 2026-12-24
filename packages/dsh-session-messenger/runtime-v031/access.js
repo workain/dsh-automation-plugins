@@ -258,6 +258,8 @@ export function createAccess(ctx, { hostType, policies, readTurnState, receivedB
       // A Host of one owner has no members, so nobody can have left. Elsewhere a message without its people is nobody's.
       if (!row?.actors) return host === 'single-owner' ? { state: 'ok' } : { state: 'unknown', final: true }
       const policy = policies[host](), known = ctx.get('workainIdentity')
+      // Neither the policy nor its last good copy can be read, so nobody knows who was stopped.
+      if (policy.unknown) return { state: 'unknown' }
       const identity = known?.lastSeenAtMs && { organizationId: known.organizationId, currentRole: person => known.currentRole?.(person), lastSeenAtMs: () => now() }
       const test = actor => vet(actor, { policy, identity, now: now() })
       try {
