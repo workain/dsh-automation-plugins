@@ -1,3 +1,4 @@
+import { readers } from './one-person.mjs'
 /** Who set a job: recorded beside the job, never lost silently, named only on the message of a run (dsh-automation-plugins#11). */
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
@@ -6,9 +7,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import test from 'node:test';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { createEngine } from '../engine.js';
 import { schemas, normalizeSpec } from '../schema.js';
 import { MAX_SETTERS, openSetters } from '../setters.js';
+import { jobsWithoutSetter } from '../list-jobs-without-setter.mjs';
 import { dshInstallAnchor } from './dsh-install.mjs';
 
 const require = createRequire(dshInstallAnchor());
@@ -50,7 +54,7 @@ async function host(t, { root, older = false, breakStore } = {}) {
   };
   const setters = older ? undefined : await openSetters(engineCtx, { z, principalOf });
   const sent = [], settle = [];
-  const engine = createEngine(engineCtx, { jobs, runs, operations, schema, now: () => time, ...(setters ? { setters } : {}),
+  const engine = createEngine(engineCtx, { readers, jobs, runs, operations, schema, now: () => time, ...(setters ? { setters } : {}),
     authority: { actor: async input => ({ ...input, ownerSessionId: 'owner', workspaceId: 'workspace', workspaceCreatedAt: 'one' }), workspace() {}, visible() {}, scope: async () => ({}) },
     timing: { prepare: rrule => ({ rrule, nextAt: time + 60_000 }), advance: () => ({ occurrenceAt: time, nextAt: time + 60_000 }) } });
   engine.configure({ clockRegistration: { changed() {} }, executors: { async preflight() {}, async collectContext() { return { text: 'UNTRUSTED', cursorBySession: {} }; },
@@ -239,4 +243,20 @@ test('a damaged record costs only its own job', async t => {
   const after = await host(t, { root: h.root });
   assert.deepEqual(after.setters.attribution(after.jobs.get(bad)), { setBy: [], settersUnknown: 'record-lost' });
   assert.deepEqual(after.setters.attribution(after.jobs.get(good)), { setBy: by('carol') });
+});
+
+test('the list of jobs without a known setter: the same ones that the run cannot name, and nothing is written', async t => {
+  const h = await host(t), out = { report: { sessionId: 'other' } }, files = async () => { const all = await readdir(h.root, { recursive: true, withFileTypes: true }); return Promise.all(all.filter(file => file.isFile()).map(async file => [file.name, await readFile(join(file.parentPath, file.name), 'utf8')])); };
+  const known = await h.create(member('alice'), out), agent = await h.create(inTurn(3), out), owner = await h.create(as({ kind: 'owner' }), out);
+  const lost = await h.create(member('alice'), out), stale = await h.create(member('alice'), out), partial = await h.create(member('alice'), out), here = await h.create(as({ kind: 'owner' }), { report: { sessionId: 'owner' } });
+  const reads = await h.create(as({ kind: 'owner' }), { context: { sessionIds: ['other'] } }), removed = await h.create(as({ kind: 'owner' }), out);
+  await h.edit(removed, member('alice'), { active: false }); await h.remove(removed, member('alice'));
+  await h.table().delete(lost); await h.table().put(stale, { ...h.table().get(stale), revision: 9 }); await h.table().put(partial, { ...h.table().get(partial), incomplete: true });
+  const old = 'extended-job-older'; await h.jobs.put(old, { ...h.jobs.get(known), id: old });
+  const before = await files(), { total, found } = jobsWithoutSetter(h.root);
+  assert.equal(total, 9); assert.deepEqual(found.map(({ id }) => id).sort(), [owner, lost, stale, partial, reads, old].sort()); assert.ok(![known, agent, here].some(id => found.some(job => job.id === id)));
+  for (const { id } of found) { const { setBy, settersUnknown } = h.setters.attribution(h.jobs.get(id)); assert.ok(settersUnknown !== undefined || setBy.length === 0, id); }
+  const run = (...args) => { const { status, stdout } = spawnSync(process.execPath, [fileURLToPath(new URL('../list-jobs-without-setter.mjs', import.meta.url)), ...args], { encoding: 'utf8' }); return [status, stdout]; };
+  const [status, text] = run(h.root); assert.equal(status, 1); assert.match(text, /\n6 of 9 jobs must be created again\nNot checked here: who wrote in the turn of an agent/); assert.equal(run()[0], 2); assert.equal(run(join(h.root, 'nowhere'))[0], 2);
+  assert.deepEqual(await files(), before); assert.throws(() => jobsWithoutSetter(join(h.root, 'nowhere')), { code: 'ENOENT' });
 });

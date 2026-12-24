@@ -12,6 +12,7 @@ import {createRights,createTurnRights} from './rights.js'
 import {createHostType} from './host-type.js'
 import {oneLine} from './marks.js'
 import {openSetters} from './setters.js'
+import {createReaders} from './readers.js'
 
 export const name='extended-schedules'
 export const inject=['profileContext','schedule','storageDomain','sessionProjections','tools','agents','sessions','sessionQuery','sessionController','workspaceRegistry','remoteAccess','agentPresets','llm','subagents','systemPrompt']
@@ -99,7 +100,7 @@ export async function apply(ctx) {
     const jobs=domain.table('jobs'),runs=domain.table('runs'),operations=domain.table('operations')
     const authority=createAuthority(ctx,{readTurnState:session=>turnPolicy.stateOf(session)})
     facts=createFacts(ctx,progress)
-    engine=createEngine(ctx,{jobs,runs,operations,schema,authority,setters,leftovers,timing:timingOf(native),createUserMessage:native.createUserMessage,freezeMessage:native.freezeMessage,
+    engine=createEngine(ctx,{jobs,runs,operations,schema,authority,setters,leftovers,readers:createReaders(ctx,{hostType,z:native.z}),timing:timingOf(native),createUserMessage:native.createUserMessage,freezeMessage:native.freezeMessage,
       models:(...args)=>workerHost.models(...args)})
     workerHost=createWorkerHost(ctx,{engine,authority,jobs,runs,policyProjection:modelPolicy,native})
     const actions=createActions(ctx,{engine,authority,runs,facts,clearLeftovers:leftovers.clear,createUserMessage:native.createUserMessage,freezeMessage:native.freezeMessage})
@@ -113,7 +114,7 @@ export async function apply(ctx) {
         type:{type:'string',enum:['report','ping','correct']},message:{type:'string',minLength:1,maxLength:8000},targetSessionId:id,operationId:opId}}),
       output:textOutput,async execute(args,exec){return oneLine(await actions.action(args,exec))}},{when:helperWhen}))
     const executors=createExecutors(ctx,{...workerHost,assertScope:authority.scope,createUserMessage:native.createUserMessage,freezeMessage:native.freezeMessage,
-      installModelSelection:native.installModelSelection,recordUpdate:engine.recordUpdate,clearLeftovers:leftovers.clear,requestChanged:()=>clock?.changed(),sessionFacts:facts.snapshot})
+      installModelSelection:native.installModelSelection,recordUpdate:engine.recordUpdate,guardOf:engine.guardOf,clearLeftovers:leftovers.clear,requestChanged:()=>clock?.changed(),sessionFacts:facts.snapshot})
     engine.configure({executors})
     await engine.initialize()
     clock=ctx.schedule.registerTimedSource(ctx,engine.source)

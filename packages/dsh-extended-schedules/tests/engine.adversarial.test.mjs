@@ -1,3 +1,4 @@
+import { readers } from './one-person.mjs'
 import { dshInstallAnchor } from './dsh-install.mjs'
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -35,7 +36,7 @@ function fixture(t, tables = {}) {
       return { sessionId: 'owner', messageId: `message-${run.id}`, completion, async cancel() { cancellations.push(run.id); return { disposition: 'cannot-cancel-safely' }; } };
     }, async close() {},
   };
-  const deps = { jobs, runs, operations, schema, authority, now: () => time, mint: prefix => `${prefix}-${++serial}`,
+  const deps = { readers, jobs, runs, operations, schema, authority, now: () => time, mint: prefix => `${prefix}-${++serial}`,
     models: async (owner, provider) => ({ providers: [{ id: provider ?? owner, name: 'Authorized' }] }),
     timing: { prepare: rrule => ({ rrule, nextAt: time + 60000 }), advance: () => ({ occurrenceAt: time, nextAt: time + 60000 }) },
     createUserMessage: input => ({ ...input, id: `report-${++serial}` }),

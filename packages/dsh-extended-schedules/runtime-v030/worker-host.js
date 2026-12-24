@@ -11,7 +11,7 @@ const finiteCap = cap => Number.isSafeInteger(cap) && cap > 0;
 
 /** Host-only adapter. All callbacks are registered on the native Agent's owner. */
 export function createWorkerHost(ctx, { engine, authority, jobs, runs, policyProjection, native = {} }) {
-  for (const name of ['checkRun', 'recordUpdate', 'supersede']) if (typeof engine?.[name] !== 'function') fail(`engine.${name} required`);
+  for (const name of ['checkRun', 'recordUpdate', 'supersede', 'guardOf']) if (typeof engine?.[name] !== 'function') fail(`engine.${name} required`);
   if (!(engine.workerBindings instanceof Map)) fail('workerBindings Map required');
   if (typeof policyProjection?.stateOf !== 'function') fail('registered model policy projection required');
   const bindings = new Set(), identities = new Map();
@@ -271,6 +271,7 @@ export function createWorkerHost(ctx, { engine, authority, jobs, runs, policyPro
         if (!binding.active) fail('worker restriction not active');
         const gate = async () => {
           check(p.signal); engine.checkRun(run.id);
+          await engine.guardOf(run.id).verify(p.signal);
           if (ctx.agents.get(agent.id) !== agent) fail('worker not exact published agent');
           const observed = await assertAdmission(job, agent.id, p.signal);
           if (observed.createdAt !== agent.session.header.createdAt) fail('worker session incarnation mismatch');
