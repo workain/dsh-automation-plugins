@@ -54,6 +54,24 @@ export async function until(test, what = 'something') {
 }
 
 /**
+ * Wait until `test` answers something, for work whose length depends on the machine: as long as `progress`, a text, keeps changing.
+ * Fails after `still` seconds without a change, or after `most` seconds, and says how far it came.
+ */
+export async function untilStill(test, progress, what, { still = 20, most = 240 } = {}) {
+  const start = Date.now(), seconds = since => Math.round((Date.now() - since) / 1000)
+  let last = await progress(), changed = start
+  for (;;) {
+    const value = await test()
+    if (value) return value
+    const now = await progress()
+    if (now !== last) { last = now; changed = Date.now() }
+    if (seconds(changed) >= still) throw new Error(`waited in vain for ${what}: nothing moved for ${seconds(changed)} s, after ${seconds(start)} s. Last progress: ${last}`)
+    if (seconds(start) >= most) throw new Error(`waited in vain for ${what}: still moving after ${seconds(start)} s, the last time ${seconds(changed)} s ago. Last progress: ${last}`)
+    await sleep(50)
+  }
+}
+
+/**
  * The model: every step of a session is the next entry of its list, or the text "done".
  * An entry is a text, a list of calls `[name, args, id?]`, or FOREVER.
  * A subagent has none. `child(sessionId, n)` may answer its step number `n`; otherwise it ends when the test releases it.
