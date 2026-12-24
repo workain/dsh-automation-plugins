@@ -71,6 +71,13 @@ export function createAccess(ctx, { hostType, policies, readTurnState, receivedB
     return found.value
   }
 
+  /** The state of another turn, or `null`. */
+  const lookTurn = (cause, signal) => look(causeKey(cause), cause.sessionId, signal, (session) => {
+    // A subagent's turn does not say for whom it works.
+    const at = session.header.origin === 'subagent' ? undefined : turnAt(session, cause.turn)
+    return { value: at ? { ...at.state, recorded: recorded(session) } : null, final: at?.ended === true }
+  })
+
   /**
    * Read everything from other logs that the active turn depends on. The checks that follow are synchronous, so this
    * runs once at the start of each tool call. Something that is not found is no error; `actorsOf` decides.
@@ -101,11 +108,7 @@ export function createAccess(ctx, { hostType, policies, readTurnState, receivedB
           // Only who set a timer can lead to so many turns.
           if (author.setBy !== undefined && asked.size >= MAX_SETTING_TURNS) { tooMany = true; continue }
           asked.add(asking)
-          const found = await look(asking, cause.sessionId, signal, (session) => {
-            // A subagent's turn does not say for whom it works.
-            const at = session.header.origin === 'subagent' ? undefined : turnAt(session, cause.turn)
-            return { value: at ? { ...at.state, recorded: recorded(session) } : null, final: at?.ended === true }
-          })
+          const found = await lookTurn(cause, signal)
           if (found) go(cause.sessionId, found, found)
         }
         for (const { turn, child, at } of origins(node)) {
@@ -232,6 +235,27 @@ export function createAccess(ctx, { hostType, policies, readTurnState, receivedB
           // An error counts as no.
           [REQUESTS.open({ sessionId }), REQUESTS.send({ sessionId })].every(request => decide(principal, request) === undefined))
       } catch { return false }
+    },
+    /** The ids of the people who wrote in this turn; `undefined` if the turn is not found or somebody there has no id. For words only, never for a decision. */
+    async writersOf(ref, signal) {
+      const turn = ref.turn === undefined ? null : await lookTurn(ref, signal)
+      const writers = turn?.authors.map(author => author.from === 'via' ? author.by ?? { from: 'stranger' } : author).filter(({ from }) => ['person', 'telegram', 'stranger', 'local'].includes(from))
+      return writers?.every(({ from }) => from === 'person') ? [...new Set(writers.map(({ person }) => person.subjectId))] : undefined
+    },
+    /**
+     * Refuse a turn that may not change a scheduled task of another session.
+     * @param sessionId the session the task belongs to; `null` if there is none, so that only the first rule can be asked.
+     */
+    async mayEdit(agent, sessionId, signal) {
+      await prepare(agent, signal)
+      logged(agent, 'edit of a scheduled task', () => {
+        const acting = resolve(agent)
+        if (!acting.person) throw new Refusal('no-person-wrote')
+        if (sessionId !== null) for (const { principal, record } of acting.people) about(record, () => {
+          const reason = decide(principal, REQUESTS.send({ sessionId }))
+          if (reason !== undefined) throw new Refusal(reason)
+        })
+      })
     },
     /** Whether everyone the turn acts for may see this one session. One decision per person and session. */
     visible: (acting, agentId, sessionId) => (!acting.familyOnly || sessionId === agentId)

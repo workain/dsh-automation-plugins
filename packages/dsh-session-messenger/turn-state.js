@@ -66,7 +66,7 @@ function personOnly(principal) {
  * `unknown` says why somebody may be missing: `older-build`, `record-lost`, or, where the message says nothing, `unrecorded`
  * for dsh's own timers and `old-plugin` for jobs, which dsh-extended-schedules sends.
  */
-function settersOf({ kind, setBy, settersUnknown }) {
+export function settersOf({ kind, setBy, settersUnknown }) {
   if (!Array.isArray(setBy)) return { setBy: [], unknown: kind === 'extended-schedule' ? 'old-plugin' : 'unrecorded' }
   const known = setBy.slice(0, MAX_SETTERS).flatMap((setter) => {
     const person = personOnly(setter?.principal)
