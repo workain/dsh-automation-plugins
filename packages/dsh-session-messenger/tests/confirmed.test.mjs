@@ -102,6 +102,14 @@ test('the last check before the inbox decides', async (t) => {
   assert.equal(answer, NO)
 })
 
+test('somebody who joins the turn at the last moment counts too', async (t) => {
+  const h = await ready(t)
+  const table = h.table('receipts'), put = table.put.bind(table)
+  let joined = false
+  table.put = async (key, row) => { await put(key, row); if (row.status === 'reserved' && !joined) { joined = true; h.message(h.a, UNSIGNED) } }
+  h.turn(h.a, byPerson(member)); assert.equal(await sent(h, h.a, h.b), NO); assert.ok(joined)
+})
+
 test('nobody signed, or nobody knows who set the timer: not confirmed, also when a person writes in the turn', async (t) => {
   const h = await ready(t)
   h.turn(h.a, byPerson(member))
