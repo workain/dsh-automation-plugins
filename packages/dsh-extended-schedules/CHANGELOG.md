@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.6.0-dev.0 (not released)
+
+What the default branch has on top of the released 0.5.1. Never pack or install a file with this number.
+
+- Text that a job sends to a session, or that a session returns to a job, cannot pass for a line of the Host: each of its lines starts with "> ", and the lines of the Host stand above it. They also say that this Host has not checked who may read it. A job's title is written as JSON on one line (#39).
+- Failed starts are told, lost messages are found, and refusals say why (#35, #36).
+
 ## 0.5.1
 
 - Two tasks that run in the same session no longer fail each other. A due task waits while another one runs in its session, and starts right after it, the longest waiting first. Before, the second start failed with `worker already bound`, and a one-time task was switched off without ever running (#32).
