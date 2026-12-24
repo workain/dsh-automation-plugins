@@ -50,7 +50,7 @@ test('one call creates a titled child that starts on the task, for the person be
   const [first, ...more] = read(h, c)
   assert.equal(more.length, 0, 'one message')
   assert.deepEqual([first.id, first.source.kind, first.source.senderSessionId], [made.taskMessageId, 'agent-message', 'a'])
-  assert.match(first.content[0].text, /NOT a human instruction[\s\S]*Check the migration\.$/)
+  assert.match(first.content[0].text, /It is your task\.[\s\S]*no approval by a person[\s\S]*\n> Check the migration\.$/)
   assert.equal(h.events(c, RECORD)[0].data.taskMessageId, made.taskMessageId)
   const [operation] = rows(h), row = taskRow(h, made.taskMessageId)
   assert.deepEqual([row.status, row.sender, row.target, row.actors, row.rootTurns], ['accepted', 'a', c.id, operation.actors, operation.rootTurns])

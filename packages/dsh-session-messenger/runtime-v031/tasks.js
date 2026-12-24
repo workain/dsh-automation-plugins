@@ -13,7 +13,7 @@ const keyOf = id => createHash('sha256').update(`task\0${id}`).digest('hex')
  */
 export function createTasks({ receipts, createUserMessage, freezeMessage }) {
   return {
-    compose: (senderId, text) => composeMessage({ createUserMessage, freezeMessage }, senderId, text),
+    compose: (senderId, text) => composeMessage({ createUserMessage, freezeMessage }, senderId, text, { task: true }),
     /** Refuse a message that this request may not send any more. */
     requireRoom(acting, from, to) {
       if (receipts.size >= MAX_RECORDS) fail('durable-ledger-full')

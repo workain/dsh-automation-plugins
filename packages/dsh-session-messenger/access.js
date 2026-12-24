@@ -11,6 +11,8 @@ export const REQUESTS = {
   // The rows are decided one by one in `visible`; this is the call itself.
   list: () => ({ action: 'session/list', resources: [{ kind: 'global' }], args: { _request: {} } }),
   send: ({ sessionId }) => ({ action: 'session/prompt', resources: [session(sessionId)], args: { request: { sessionId } } }),
+  // What the browser asks for before it shows a session.
+  open: ({ sessionId }) => ({ action: 'session/follow', resources: [session(sessionId)], args: { request: { address: { kind: 'session', sessionId } } } }),
   create: ({ workspaceId }) => ({ action: 'session/create', resources: [{ kind: 'workspace', id: workspaceId }], args: { request: { workspaceId } } }),
   // Members archive through agents although the browser refuses them (operator, Q2). `memberArchive: false` ends that.
   archive: ({ sessionId }, policy) => policy.memberArchive ? REQUESTS.send({ sessionId })
@@ -217,6 +219,19 @@ export function createAccess(ctx, { hostType, policies, readTurnState, receivedB
     /** Whether `require` would admit this call now. For what a refusal of another tool may advise; nothing is logged. */
     allows(agent, tool, target) {
       try { check(agent, tool, target); return true } catch (error) { if (error instanceof Refusal) return false; throw error }
+    },
+    /**
+     * Whether everybody this turn acts for, and everybody behind it, is known and may now open this session and write in it.
+     * It decides what the frame of a message says, never whether the message is sent.
+     */
+    confirms(acting, sessionId) { return acting.confirmed === true && this.mayOpen(acting, sessionId) },
+    /** The same for the people who are known, whether or not somebody else is behind the turn. */
+    mayOpen(acting, sessionId) {
+      try {
+        return [...acting.people, ...acting.behind].every(({ principal }) =>
+          // An error counts as no.
+          [REQUESTS.open({ sessionId }), REQUESTS.send({ sessionId })].every(request => decide(principal, request) === undefined))
+      } catch { return false }
     },
     /** Whether everyone the turn acts for may see this one session. One decision per person and session. */
     visible: (acting, agentId, sessionId) => (!acting.familyOnly || sessionId === agentId)
