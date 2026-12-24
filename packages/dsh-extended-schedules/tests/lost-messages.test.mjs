@@ -68,7 +68,7 @@ test('a prompt counts as started again only if this process has read it, or an o
 
 test('a lost report is sent again, once', async t => {
   const f = await reported(t), logs = { manager: [] }, next = await restart(f, logs);
-  assert.deepEqual(next.sent.map(one => one.to), ['manager']); assert.match(textOf(next.sent[0]), /Extended schedule report[^]*sent again/);
+  assert.deepEqual(next.sent.map(one => one.to), ['manager']); assert.match(textOf(next.sent[0]), /Extended schedule report[^]*\nThis report is sent again[^]*\n\n> /);
   const run = last(next, f.id); assert.equal(run.reportState, 'delivered'); assert.notEqual(run.reportMessageId, f.messageId); assert.equal(run.reportMessageId, next.sent[0].message.id);
   await next.engine.announce(); assert.equal(next.sent.length, 1); assert.equal(next.starts.length, 0, 'the run itself is not repeated');
   // The session has read it now.

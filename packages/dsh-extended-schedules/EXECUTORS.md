@@ -183,7 +183,7 @@ scope/admission checks; observation leases release in `finally`.
 
 The attachment has at most `maxEvents` total message excerpts plus runtime-fact
 records and `maxChars` total JS characters, including every UNTRUSTED label,
-fact and omission/truncation marker. Bounds are validated at 1–100 events and
+`> ` line mark, fact and omission/truncation marker. Bounds are validated at 1–100 events and
 1,000–24,000 characters; fan-out is limited to 100 IDs. Slots are distributed
 round-robin across targets and characters are shared equally across targets
 with slots. If attribution itself cannot fit a target's share, it is deferred
