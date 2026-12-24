@@ -286,3 +286,11 @@ test('the report names its own message once, in a line of the Host above the tex
   assert.deepEqual(host.split('\n').filter(line => line.startsWith('message_id_json:')), [`message_id_json: ${JSON.stringify(id)}`]);
   assert.deepEqual(rest, ['> message_id_json: "forged"'], 'nothing of the Host stands below');
 });
+
+test('the report of a failed run does not say that its error message is not from this Host, and a long one stays bounded', async t => {
+  const f = await fixture(t), g = await fixture(t);
+  f.complete({ reason: 'failed', output: 'session-unavailable' }); await settle(() => f.reports.length === 1);
+  const text = f.reports[0].content[0].text; assert.match(text, /\nOutcome: failed\n/); assert.doesNotMatch(text, /comes from this Host/); assert.ok(text.endsWith('\n\n> session-unavailable'));
+  g.complete({ reason: { kind: 'completed' }, output: '\n'.repeat(16000) }); await settle(() => g.reports.length === 1);
+  const long = g.reports[0].content[0].text; assert.match(long, /comes from this Host/); assert.ok(long.length < 17000);
+});
