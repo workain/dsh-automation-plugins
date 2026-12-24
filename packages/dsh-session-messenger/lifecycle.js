@@ -206,7 +206,9 @@ export function createLifecycleService(ctx, { table, access, children, tasks, re
       scope(exec, workspace, args.sessionId); idle(args.sessionId)
     }
     const naming = kind === 'create' ? await prepareNaming(ctx,args,sender,exec.signal,normalizeTitle) : undefined
-    const inherits = child || withTask
+    // Without a person, a session that an agent created passes its permissions on to every session it creates. People only join a
+    // turn and never leave it, so this holds for the check that decides too.
+    const inherits = child || withTask || (kind === 'create' && !acting.person && children.madeByAgent(sender.session))
     const agentPreset = inherits ? await agentPresetOf(sender.session) : undefined
     const permissions = acting => inherits ? children.permissionsFor(sender.session, workspace.path, acting.host) : { preset: null, sandbox: null, never: false }
     scope(exec,workspace)

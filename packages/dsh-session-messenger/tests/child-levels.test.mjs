@@ -134,6 +134,7 @@ test('records that are missing, differ or cannot be read refuse', async (t) => {
   const changed = { sender: { ...row, sender: 'b' }, workspace: { ...row, workspaceId: 'workspace-2' }, depth: { ...row, origin: { ...row.origin, depth: 0 } },
     child: { ...row, origin: { ...row.origin, child: false } }, operation: { ...row, origin: { ...row.origin, operationId: 'other' } }, 'no origin': (({ origin: _, ...rest }) => rest)(row) }
   for (const [what, value] of Object.entries(changed)) { await table.put(key, value); assert.equal(await answer(c), 'origin-unclear', what) }
+  await table.put(key, changed.depth); assert.equal(reason(await ordinary(h, c, timer(h, c))), 'origin-unclear', 'without a person also without child')
   await table.deleteMany([key]); assert.equal(await answer(c), 'origin-unclear', 'the row is gone')
   await table.put(key, row); assert.equal(await answer(c), 'completed')
   // A row without the record.
@@ -152,6 +153,48 @@ test('a session from before 0.5.0 has a row without origin and no record: it has
   await h.table('operations').put('2'.repeat(64), { ...old, sessionId: 'd', sender: 'b' })
   assert.equal(reason(await child(h, b, BY)), 'completed'); assert.equal(reason(await child(h, d, BY)), 'depth-limit')
   assert.equal(a.status, 'idle')
+})
+
+test('the row of a creator stays as long as a session that it created is in use', async (t) => {
+  let ahead = 0
+  const system = Date.now, h = await organization(t, { now: () => system() + ahead, limits: { ...FREE, receiptDays: 7 } }), a = await h.session('a'); await h.session('b')
+  const d = await h.session('d'), table = h.table('operations'), [, { origin: _, ...row }] = entry(h, (await ordinary(h, a, BY)).sessionId)
+  const old = { ...row, createdAt: row.createdAt - 8 * 24 * 3600 * 1000 }
+  // From before 0.5.0, so the logs of both have no record.
+  await table.put('1'.repeat(64), { ...old, sessionId: 'b', sender: 'a' }); await table.put('2'.repeat(64), { ...old, sessionId: 'd', sender: 'b' })
+  await table.put('3'.repeat(64), { ...old, sessionId: 'gone', sender: 'a' })
+  // Old rows are looked for once an hour.
+  h.archived.push('b'); ahead = 2 * 3600 * 1000
+  assert.equal(reason(await child(h, d, BY)), 'depth-limit')
+  assert.deepEqual(['b', 'd', 'gone'].map(id => entry(h, id) !== undefined), [true, true, false], 'old rows were deleted')
+})
+
+const permissions = (h, { session }) => [h.ctx.sandboxPolicy.resolve({ session }).mode, h.ctx.approval.overrideOf(session)]
+for (const tenancy of [true, false]) test(`without a person, what an agent-created session creates has its permissions, also without child and task: ${tenancy ? 'an organization' : 'a single owner'}`, async (t) => {
+  const h = tenancy ? await organization(t) : await start(t), who = tenancy ? BY : OWNER, a = await h.session('a')
+  const plain = agentOf(h, await ordinary(h, a, who)), usual = permissions(h, plain); assert.notEqual(usual[0], 'read-only')
+  h.ctx.permissionPresets.set(plain.session, 'read-only'); h.ctx.permissionPresets.set(a.session, 'read-only')
+  const c = agentOf(h, await child(h, a, who))
+  for (const [what, agent] of [['a child', c], ['an ordinary session', plain]]) {
+    // A turn that a message of its creator started, and one of its own timer.
+    const before = h.answers(agent, CREATE).length
+    h.play(agent.id, [call(CREATE)], 'done'); await use(h, a, SEND, { sessionId: agent.id, message: 'x' }, who)
+    await until(() => h.answers(agent, CREATE).length > before && agent.status === 'idle')
+    for (const answer of [h.answers(agent, CREATE).at(-1), await ordinary(h, agent, timer(h, agent))]) {
+      const made = agentOf(h, answer), { origin } = entry(h, made.id)[1]
+      assert.equal(answer.status, 'completed'); assert.equal(permissions(h, made)[0], 'read-only', what)
+      if (tenancy) assert.equal(permissions(h, made)[1], 'never')
+      assert.deepEqual([origin.child, origin.preset, origin.never, view(h, made)], [false, 'read-only', tenancy, null])
+    }
+    const asked = agentOf(h, await ordinary(h, agent, who))
+    assert.deepEqual([permissions(h, asked), entry(h, asked.id)[1].origin.preset], [usual, null], 'a person in the turn: the defaults of the Host')
+  }
+  const own = agentOf(h, await ordinary(h, a, h.timer(a)))
+  assert.deepEqual([permissions(h, own), entry(h, own.id)[1].origin.preset], [usual, null], 'a person\'s session: the defaults of the Host')
+  // The same refusals as with a task.
+  const made = h.calls.create.length
+  plain.session.append('approval/policy', { policy: 'never' })
+  assert.equal(reason(await ordinary(h, plain, timer(h, plain))), 'custom-permissions'); assert.equal(h.calls.create.length, made)
 })
 
 test('the limits hold for the whole branch', async (t) => {

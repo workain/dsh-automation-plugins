@@ -75,7 +75,8 @@ export function createChildren(ctx, { operations, rowOf, recordOf, readTurnState
   }
 
   /**
-   * The permissions that a child of this session gets, and any other session that it creates with a task: its creator's preset, and on an organization's Host approval `never`,
+   * The permissions that a child of this session gets, and any other session that it creates with a task, or without a person if an agent
+   * created this one: its creator's preset, and on an organization's Host approval `never`,
    * because nobody can answer a question there.
    * @param root the folder that the child's sandbox will have.
    */
@@ -182,6 +183,9 @@ export function createChildren(ctx, { operations, rowOf, recordOf, readTurnState
       && ['child', 'depth', 'operationId'].every(key => record[key] === origin[key])
     return agree ? { by: 'agent', id: row.sender } : { by: 'unclear' }
   }
+
+  /** Whether an agent created this session, or nobody can tell. */
+  const madeByAgent = session => creatorOf(session).by !== 'person'
 
   /**
    * Why this session may not create children, or `undefined`: only a person's session and one that a person's session created may.
@@ -331,7 +335,7 @@ export function createChildren(ctx, { operations, rowOf, recordOf, readTurnState
   let settled = Promise.resolve(), repaired = Promise.resolve()
   return {
     recorded: session => recordOf(session) !== null,
-    permissionsFor, finish, finishOpened, unfinished, depthOf, childless, requireUnchanged, confirmPermissions, places,
+    permissionsFor, finish, finishOpened, unfinished, depthOf, childless, madeByAgent, requireUnchanged, confirmPermissions, places,
     /** Create or finish a session. `changed` is called if its creator does not have the reserved permissions any more, or nobody can tell. */
     async during(sessionId, changed, run) {
       creating.set(sessionId, changed)

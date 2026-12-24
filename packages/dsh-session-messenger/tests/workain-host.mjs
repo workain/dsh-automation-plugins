@@ -109,7 +109,14 @@ export async function startHost(t, { tenancy = true, settle = true, entries, con
     place.sessionIds.push(id)
     return agent
   }
-  if (!stack) ctx.provide('agents', { get: id => agents.get(id) })
+  if (!stack) {
+    ctx.provide('agents', { get: id => agents.get(id) })
+    // Stand-ins: one permission preset, which every session has. real-host.mjs can mount dsh's own.
+    const overrideOf = session => session.snapshotEvents().findLast(({ type }) => type === 'approval/policy')?.data.policy, preset = { sandbox: 'danger-full-access', approval: 'ask' }
+    ctx.provide('approval', { overrideOf })
+    ctx.provide('sandboxPolicy', { resolve: () => ({ mode: preset.sandbox, workspaceRoot: own.path }) })
+    ctx.provide('permissionPresets', { resolve: () => preset, set() {}, current: session => overrideOf(session) === undefined ? 'full' : 'custom' })
+  }
   ctx.provide('workspaceRegistry', { list: () => workspaces, get: id => workspaces.find(item => item.id === id), archivedSessionIds: archived, pinnedSessionIds: [],
     async archiveSession(sessionId) {
       await ctx.waterfall('workspace/session-activity', { sessionId }, async () => undefined)
