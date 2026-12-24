@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { FAILING, failingText, START_CANCELLED, START_FAILED } from '../interruptions.js';
 import { createLeftovers } from '../leftovers.js';
+import { Refused, refusalOf } from '../readers.js';
 import { isLost, LOOK_BACK_MS, LOST_NOTE, whereIs } from '../messages.js';
 import { diskHost } from './disk-host.mjs';
 
@@ -211,4 +212,46 @@ test('before a report, the leftovers of cut runs leave the queue of that session
   const id = await host.create(), run = async state => { await host.begin(id); await host.finish(id); await host.until(() => last(host, id).reportState === state); };
   await run('delivered'); assert.deepEqual(order, [['manager', 0]]); assert.equal(host.sent.length, 1);
   broken = true; await run('unknown'); assert.equal(order.length, 2); assert.equal(host.sent.length, 1);
+});
+
+/** Stand-in for the check of the setters' rights: it refuses with `says.key`, and does not answer while `says.starting`. */
+function checking() {
+  const says = { key: undefined, starting: false, asked: [] };
+  says.readers = { waits: () => false, starting: () => says.starting, of(job, attribution, options) {
+    says.asked.push({ job: job.id, attribution, options }); let refused;
+    const assert = () => { refused ??= says.key; if (refused) throw new Refused(refused); };
+    return { get refused() { return refused; }, basis: 'checked', refuse(key) { refused ??= key; }, assert, async verify() { assert(); } };
+  } };
+  return says;
+}
+
+test('a lost report is checked anew before it is sent again', async t => {
+  const f = await reported(t), logs = { manager: [] }, says = checking(); says.key = 'setter-gone';
+  const next = await restart(f, logs, { readers: says.readers });
+  assert.deepEqual(next.sent.map(one => one.to), ['owner'], 'only the notice in the job\'s own session'); assert.match(textOf(next.sent[0]), /did not deliver the report/);
+  const run = last(next, f.id); assert.equal(run.reportState, 'suppressed'); assert.equal(refusalOf(run.reason), 'setter-gone'); assert.equal(next.jobs.get(f.id).active, false);
+  assert.equal(says.asked.length, 1); assert.deepEqual(says.asked[0].attribution, next.setters.attribution(next.jobs.get(f.id)));
+  // Later the rights are there again. The refusal was final for this run.
+  says.key = undefined; const third = await restart({ ...f, host: next }, logs, { readers: says.readers }); assert.equal(third.sent.length, 0);
+});
+
+test('a lost report waits until the Host can check, and a change meanwhile stops it', async t => {
+  for (const changed of [false, true]) {
+    const f = await reported(t), says = checking(); says.starting = true; await f.host.close();
+    const next = await f.start({ time: f.host.now() + 1000, sessionLogs: { manager: [] }, readers: says.readers }), announced = next.engine.announce();
+    await new Promise(resolve => setTimeout(resolve, 100)); assert.deepEqual([next.sent.length, says.asked.length], [0, 0]);
+    if (changed) await next.change('edit', f.id, { patch: { title: 'New' } });
+    says.starting = false; await announced; assert.deepEqual(next.sent.map(one => one.to), changed ? [] : ['manager']);
+  }
+});
+
+test('a refused run is no failed start, and a failed start after it ends the refusal', async t => {
+  const start = await disk(t), says = checking(), missing = [], host = await start({ missing, readers: says.readers }), id = await host.create({ actions: ['report'], report: {} }), job = () => host.jobs.get(id);
+  const run = async () => { const before = host.runs.size; host.setTime(job().nextAt); await host.due(); await host.until(() => host.runs.size > before && last(host, id).finishedAt !== undefined && !job().activeRunId); };
+  says.key = 'no-right';
+  for (let i = 0; i < 4; i++) { await run(); assert.equal(refusalOf(job().lastIssue), 'no-right'); assert.equal(refusalOf(last(host, id).reason), 'no-right'); assert.equal(job().active, true); }
+  await host.until(() => host.sent.length === 1); assert.match(textOf(host.sent[0]), /may not read a session/);
+  says.key = undefined; missing.push('owner');
+  await run(); assert.equal(job().lastIssue, undefined); await run(); assert.equal(job().lastIssue, undefined);
+  await run(); assert.equal(job().lastIssue, FAILING); assert.equal(job().active, true);
 });

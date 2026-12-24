@@ -57,6 +57,8 @@ export async function openSetters(ctx,{z,principalOf}) {
   }
   const recorded=job=>job.id.startsWith(`${RECORDED_PREFIX}-`)
   return {
+    /** The store could not be opened, so nobody can say whether a job has a record. The next start may open it. */
+    lost:!domain,
     /** Name who acts in one call. Take it before the first await; no argument of the request reaches it. */
     acting({agent,invocation}) {
       const running=agent??ctx.agents.currentInitiator?.()

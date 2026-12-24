@@ -65,13 +65,15 @@ test('a refusal that wrote nothing frees the page; on a repeated request it prov
 })
 test('an interruption is worded in the reader\'s language, any other issue as the Host wrote it',()=>{
  const dictionary=language=>new Script('({'+source.match(new RegExp(`const ${language} = \\{([\\s\\S]*?)\\n    \\};`))[1]+'})').runInNewContext({});
- const code=source.slice(source.indexOf('function issue('),source.indexOf('    function AmbientTasks('));
+ const code=source.slice(source.indexOf('function refused('),source.indexOf('    function AmbientTasks('));
  for(const [language,pattern]of [['en',/^Paused, because/],['ru',/^Приостановлена: Host/]]) {
-  const words=dictionary(language),issue=new Script('('+code+')').runInNewContext({en:dictionary('en')}),t=key=>words[key];
+  const words=dictionary(language),issue=new Script('(()=>{'+code+'\nreturn issue})()').runInNewContext({en:dictionary('en')}),t=key=>words[key];
   assert.match(issue({lastIssue:'x',interruption:{kind:'paused',runId:'run-1',startedAt:0}},t),pattern);
   for(const kind of ['continues','off','older'])assert.match(issue({interruption:{kind,runId:'run-1',startedAt:0}},t),/run-1/);
    assert.equal(issue({lastIssue:FAILING},t),words.startsFailed);
- assert.equal(issue({lastIssue:'other'},t),'other');assert.equal(issue({interruption:{kind:'constructor'},lastIssue:'other'},t),'other');assert.equal(issue({},t),null);
+  for(const refusal of ['setter-unknown','setter-gone','role-unknown','no-right','session-gone','unchecked'])assert.match(issue({lastIssue:'Refused: x',refusal},t),language==='ru'?/^Отклонено: [\s\S]*\.$/:/^Refused: [\s\S]*\.$/);
+  assert.equal(issue({lastIssue:'other',refusal:'to-string'},t),'other');
+  assert.equal(issue({lastIssue:'other'},t),'other');assert.equal(issue({interruption:{kind:'constructor'},lastIssue:'other'},t),'other');assert.equal(issue({},t),null);
  }
 })
 test('"use exact owner ID" with the owner that is already chosen loads the list again',()=>{
