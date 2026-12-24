@@ -53,18 +53,18 @@ const saidMayOpen = (session, id) => session.snapshotEvents().some(({ type, data
 export const validText = text => typeof text === 'string' && text.trim() !== '' && text.length <= 8000 && Buffer.byteLength(text) <= 24000
 
 /**
- * @param creatorOf reads the id of the session that created another one.
+ * @param aboveOf reads the ids of the sessions above another one (children.js).
  * @param reserve runs one reservation at a time, also those of created sessions with a task, which count in the same ledger.
  * Live runtime dependencies are injected so tests use the exact service without a second implementation.
  */
-export function createMessagingService(ctx, { table, createUserMessage, freezeMessage, access, unfinished = () => false, creatorOf = () => undefined, places, reserve = run => run(), now = Date.now }) {
+export function createMessagingService(ctx, { table, createUserMessage, freezeMessage, access, unfinished = () => false, aboveOf = () => [], places, reserve = run => run(), now = Date.now }) {
   if (typeof access?.require !== 'function') fail('access-check-required')
   const prune = createPruning(table)
   /** Refuse a message that would start one more session than may work on this Host. Nothing is written, so the same call works later. */
   function requirePlace({ policy: { limits } }, from, to) {
     if (places?.refuses(limits.runningPerHost, from, to)) fail(`running-limit: sessions that agents created work in all ${limits.runningPerHost} places on this Host, and this message would start one more. Nothing was sent and nothing is lost: this session still has the text, and when one of them is done, the same call works. That also holds for a result for the session that created this one. Do not retry now. Say so and wait.`)
   }
-  const wakesNow = (target, acting, sender) => wakes(target, { id: sender.id, person: acting.person, creator: creatorOf(target.id) })
+  const wakesNow = (target, acting, sender) => wakes(target, { id: sender.id, person: acting.person, above: aboveOf(target.id) })
   /** Whether this message lies unread in a session that somebody stopped. Asked anew for every receipt. */
   function waitsStopped(row) {
     const target = ctx.agents.get(row.target)

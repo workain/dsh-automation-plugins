@@ -217,6 +217,103 @@ test('without a person an agent stops only sessions below its own; then its mess
   const say = (from, to) => use(h, from, SEND, { operationId: operation(), sessionId: to.id, message: 'x' }, quiet(from)), before = starts(h, c)
   assert.equal((await say(d, c)).waiting, true); await pause(); assert.equal(starts(h, c), before)
   assert.equal((await say(a, c)).waiting, undefined); await until(() => starts(h, c) > before)
+  // The session above both stopped the lower one, so its own message starts that one, and the line there does not name another as the one that did.
+  assert.equal((await say(a, g)).waiting, undefined); await until(() => h.events(g, 'user/message').some(({ data }) => data.source.kind === 'session-messenger-notice'))
+  const line = h.events(g, 'user/message').findLast(({ data }) => data.source.kind === 'session-messenger-notice').data.content[0].text
+  assert.match(line, /^A session above this one stopped an earlier turn here: the one that created it, or the one that created that\. /)
+})
+
+test('without a person an archive stops only what is below the caller: anything else that works stays with everything above it', async (t) => {
+  const { h, boss, a, c, d, g } = await family(t), quiet = agent => h.timer(agent)
+  boss.followup(message(BY)); await until(() => starts(h, boss) === 1 && boss.status === 'idle')
+  await works(h, g); d.send(message(BY, 'unread'), 'next-turn', false)
+  const expected = [['g', 'stop-not-own'], ['c', 'descendant-not-archived'], ['a', 'descendant-not-archived']], left = list => list.map(({ sessionId, reason }) => [h.name(sessionId), reason])
+  const asked = await archive(h, boss, a, {}, quiet(boss))
+  assert.deepEqual([asked.status, asked.activeDescendants.map(({ sessionId }) => h.name(sessionId)), left(asked.notArchivable)], ['needs-confirmation', ['d'], expected])
+  // Naming it does not help. The one with a message only is not stopped, so it goes, as an idle one does.
+  const partly = await archive(h, boss, a, { stopChildren: [d.id, g.id] }, quiet(boss))
+  assert.deepEqual([partly.status, left(partly.notArchived), g.status, h.archivedNames()], ['incomplete', expected, 'running', ['d']])
+  // The session above it may.
+  assert.equal((await archive(h, a, c, { operationId: 'own', stopChildren: [g.id] }, quiet(a))).status, 'completed')
+  assert.deepEqual(h.archivedNames(), ['d', 'g', 'c'])
+})
+
+for (const [when, start] of Object.entries({
+  'while the others are being stopped': async ({ h, c, d }) => { await works(h, c); const cancel = c.cancel; c.cancel = function (...args) { h.play(d.id, FOREVER); d.followup(message(BY, 'work')); return cancel.apply(this, args) } },
+  'after the stop, with a job': async ({ h, c, d }) => { await works(h, c); const registry = h.ctx.workspaceRegistry, native = registry.archiveSession; registry.archiveSession = async (id, options) => { await native.call(registry, id, options); if (id === h.last) { h.play(d.id, [h.job], 'done'); d.followup(message(BY)); await until(() => h.events(d, 'turn/end').length > 0 && d.status === 'idle') } } },
+})) test(`work that begins ${when} is not stopped without a new question`, async (t) => {
+  const f = await family(t), { h, boss, a, c, d, g } = f
+  h.last = g.id
+  await start(f)
+  const partly = await archive(h, boss, a, { stopChildren: [c.id] })
+  assert.equal(partly.status, 'incomplete')
+  assert.ok(partly.notArchived.some(({ sessionId }) => sessionId === a.id)); assert.ok(!h.archived.includes(a.id))
+  assert.ok(!h.stoppedWith.includes(d.id))
+  assert.ok(partly.notArchived.some(({ sessionId, reason }) => sessionId === d.id && reason === 'target-active'))
+})
+
+test('the right is asked again for each session after the stop: one that this person may no longer archive stays with everything above it', async (t) => {
+  const { h, boss, a, c, g } = await family(t)
+  await works(h, c)
+  const decide = h.ctx.remoteAccess.decide.bind(h.ctx.remoteAccess)
+  h.ctx.remoteAccess.decide = request => request.action === 'session/prompt' && request.resources.some(({ id }) => id === g.id) && lastEnd(h, c)?.kind === 'aborted' ? { kind: 'deny', reason: 'gone' } : decide(request)
+  const answer = await archive(h, boss, a, { stopChildren: [c.id] })
+  assert.deepEqual([answer.status, answer.notArchived.map(({ sessionId, reason }) => [h.name(sessionId), reason]), h.archivedNames()], ['incomplete', [['g', 'gone'], ['c', 'descendant-not-archived'], ['a', 'descendant-not-archived']], ['d']])
+})
+
+// The right to stop is asked when the tool looks, right before the turns are stopped, and once more before an archive ends a job.
+for (const [when, work, gone] of [
+  ['right before the stop', works, (h, { g }) => request => { if (request.resources.some(({ id }) => id === g.id)) h.looked = true; return h.looked }],
+  ['right before the archive', async (h, c) => { h.play(c.id, [h.job], 'done'); c.followup(message(BY)); await until(() => h.events(c, 'turn/end').length > 1 && c.status === 'idle') }, (h, { g }) => () => h.archived.includes(g.id)],
+]) test(`the right to stop goes ${when}: that session is not stopped, and stays with everything above it`, async (t) => {
+  const f = await family(t), { h, boss, a, c } = f
+  await work(h, c)
+  const before = [c.status, h.events(c, 'turn/end').length], lost = gone(h, f), decide = h.ctx.remoteAccess.decide.bind(h.ctx.remoteAccess)
+  h.ctx.remoteAccess.decide = request => lost(request) && request.action === 'session/cancel' && request.resources.some(({ id }) => id === c.id) ? { kind: 'deny', reason: 'gone' } : decide(request)
+  const answer = await archive(h, boss, a, { stopChildren: [c.id] })
+  assert.deepEqual([answer.status, answer.notArchived.map(({ sessionId, reason }) => [h.name(sessionId), reason])], ['incomplete', [['c', 'gone'], ['a', 'descendant-not-archived']]])
+  assert.deepEqual([c.status, h.events(c, 'turn/end').length], before); assert.deepEqual([h.stoppedWith, h.archivedNames()], [[], ['g', 'd']])
+})
+
+test('a child that somebody took out of the archive stays there, also when a call that was not complete goes on', async (t) => {
+  const { h, boss, a, d, g } = await family(t)
+  const decide = h.ctx.remoteAccess.decide.bind(h.ctx.remoteAccess), closed = new Set([g.id])
+  h.ctx.remoteAccess.decide = request => request.action === 'session/prompt' && request.resources.some(({ id }) => closed.has(id)) ? { kind: 'deny', reason: 'not-yours' } : decide(request)
+  assert.equal((await archive(h, boss, a)).status, 'incomplete'); assert.deepEqual(h.archivedNames(), ['d'])
+  h.archived.length = 0; closed.clear()
+  const again = await archive(h, boss, a)
+  assert.deepEqual([again.status, again.notArchived.map(({ sessionId, reason }) => [h.name(sessionId), reason])], ['incomplete', [['d', 'restored-from-archive'], ['a', 'descendant-not-archived']]])
+  assert.deepEqual(h.archivedNames(), ['g', 'c'])
+  assert.match(again.note, /unless a person asks for it; then use a new operationId/)
+  assert.equal((await archive(h, boss, a, { operationId: 'anew' })).status, 'completed')
+  assert.deepEqual(h.archivedNames(), ['g', 'c', 'd', 'a'])
+})
+
+test('a child that is in another workspace by now is named, and neither tool says that everything is done', async (t) => {
+  const { h, boss, a, c, d, g } = await family(t), other = h.workspace('workspace-2')
+  h.own.sessionIds.splice(h.own.sessionIds.indexOf(g.id), 1); other.sessionIds.push(g.id)
+  await works(h, g)
+  const stopped = await stop(h, boss, a, { withChildren: true })
+  assert.deepEqual([stopped.status, stopped.notStopped.map(({ sessionId, reason }) => [h.name(sessionId), reason]), g.status], ['incomplete', [['g', 'in-another-workspace']], 'running'])
+  const answer = await archive(h, boss, a)
+  assert.deepEqual([answer.status, answer.notArchived.map(({ sessionId, reason }) => [h.name(sessionId), reason])], ['incomplete', [['g', 'in-another-workspace'], ['c', 'descendant-not-archived'], ['a', 'descendant-not-archived']]])
+  assert.deepEqual([h.archivedNames(), c.status, d.status], [['d'], 'idle', 'idle'])
+  // One that belongs to no workspace any more is gone.
+  other.sessionIds.length = 0
+  assert.equal((await archive(h, boss, a)).status, 'completed')
+})
+
+test('twelve archive calls in a minute, also those that only list what works; a subtree with its rows counts once', async (t) => {
+  const { h, boss, a, c, d } = await family(t)
+  await works(h, c)
+  for (let n = 0; n < 10; n++) assert.equal((await archive(h, boss, a, { operationId: `look-${n % 2}` })).status, 'needs-confirmation', String(n))
+  assert.equal((await archive(h, boss, a, { operationId: 'look-0', stopChildren: [c.id] })).status, 'completed')
+  assert.equal((await archive(h, boss, a, { operationId: 'look-0' })).duplicate, true, 'reading a receipt costs nothing')
+  h.archived.length = 0
+  assert.equal((await archive(h, boss, d, { operationId: 'twelfth' })).status, 'completed')
+  h.archived.length = 0
+  assert.equal(reason(await archive(h, boss, d, { operationId: 'thirteenth' })), 'rate-limit')
+  assert.equal((await archive(h, a, d, { operationId: 'other' })).status, 'completed', 'each session has its own')
 })
 
 test('a session cannot stop itself, an archived one or one of another workspace', async (t) => {

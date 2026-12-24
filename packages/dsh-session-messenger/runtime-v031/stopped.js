@@ -5,24 +5,24 @@
 
 import { NOTICE_KIND } from './notice.js'
 
-/** Two rules that the product owner may still change; each works without the other. */
+/** A rule that the product owner may still change. */
 export const RULES = Object.freeze({
-  /** A person's message runs before the messages that waited in the stopped session. */
-  personFirst: true,
   /** A message from a turn in which a person wrote wakes a stopped session. */
   personWakes: true,
 })
 
 export const causeOf = acting => ({ kind: acting.person ? 'user' : 'parent' })
 
+const byPerson = ({ source }) => source?.kind === 'user'
 /**
- * The starts and ends of the turns of this session itself. A turn that was `blocked` never got to the model, for example
- * a late report in an archived session, so it changes nothing about a stop before it.
+ * The starts and ends of the turns of this session itself, and where one took a person's message. A turn that was `blocked` never got
+ * to the model, for example a late report in an archived session, so it changes nothing about a stop before it.
  */
 function turnsOf(session) {
   const list = []
   for (const { type, data } of session.snapshotEvents(session.inheritedEventCount)) {
     if (type === 'turn/start') list.push({ type })
+    else if (type === 'user/message' && byPerson(data)) list.push({ type })
     else if (type === 'turn/end') { if (data?.reason?.kind === 'blocked' && list.at(-1)?.type === 'turn/start') list.pop(); else list.push({ type, reason: data?.reason }) }
   }
   return list
@@ -40,44 +40,45 @@ export function stoppedBy(session) {
  * Whether a session's message starts a turn there. A session that works takes it by itself afterwards, and one that is being
  * stopped right now must not start again because of it.
  * An agent on its own stops only sessions that have a creator. Another one with that reason was not stopped by anybody.
- * @param from the `id` of the sender, whether a `person` wrote in its turn, and the `creator` of the target.
+ * @param from the `id` of the sender, whether a `person` wrote in its turn, and the ids of the sessions `above` the target (children.js).
  */
-export function wakes(target, { id, person, creator }, rules = RULES) {
+export function wakes(target, { id, person, above }, rules = RULES) {
   if (target.status !== 'idle') return false
   const by = stoppedBy(target.session)
-  return by === undefined || (person && rules.personWakes) || (by === 'agent' && (id === creator || creator === undefined))
+  return by === undefined || (person && rules.personWakes) || (by === 'agent' && (above.length === 0 || above.includes(id)))
 }
 
-/**
- * Put a person's message in a stopped session before the messages of others that wait there. Several of people keep their order.
- * One step replaces the whole queue, so that a stop of the Host loses nothing. Each message still gets a turn of its own.
- */
-export function personFirst(ctx, rules = RULES) {
-  return ctx.on('agent/inbox/inserted', ({ agent, message }) => {
-    if (!rules.personFirst || message.source?.kind !== 'user' || agent.status !== 'idle') return
-    const list = agent.inbox.nextTurn, byPerson = ({ source }) => source?.kind === 'user'
-    // One that is to join the next step is not in this queue.
-    if (!list.some(({ id }) => id === message.id) || stoppedBy(agent.session) === undefined) return
-    const sorted = [...list.filter(byPerson), ...list.filter(item => !byPerson(item))]
-    if (sorted.some(({ id }, index) => id !== list[index].id)) agent.inbox.splice('next-turn', 0, list.length, sorted)
-  })
+/** Who stopped the last turn that somebody stopped, as long as no turn after it took a person's message, and whether that was the turn right before this one. */
+function lastStop(session) {
+  let by, justNow = false
+  for (const item of turnsOf(session)) {
+    if (item.type === 'user/message') by = undefined
+    if (item.type !== 'turn/end') continue
+    const who = whoEnded(session, item)
+    justNow = who !== undefined
+    by = who ?? by
+  }
+  return { by, justNow }
 }
 
 const NOTE = {
-  person: 'A person stopped the turn before this one. What it was doing is cancelled: do not take it up again and do not repeat its last step, unless a person asks for that here. A message of another session, a report or a timer does not ask for it. This also holds for the messages that waited meanwhile and come next.',
-  agent: 'The session that created this one stopped the turn before this one. What it was doing is cancelled: do not take it up again and do not repeat its last step, unless a person or that session asks for it.',
+  person: 'A person stopped an earlier turn here. What that turn was doing is cancelled: do not take it up again and do not repeat its last step, unless a person asks for that here. A message of another session, a report or a timer does not ask for it. This also holds for the messages that waited meanwhile and come next.',
+  agent: 'A session above this one stopped an earlier turn here: the one that created it, or the one that created that. What that turn was doing is cancelled: do not take it up again and do not repeat its last step, unless a person or a session above this one asks for it.',
 }
+const NEWER = ' A person has written a newer message here. It comes after the messages that waited before it, this one included. Do here only what this message itself needs, and start nothing bigger: what the person wants now is in their own message.'
 /**
- * Say once, in the first turn after a stop, that the earlier order is cancelled. Otherwise the model finds it unfinished in its history
- * and goes on with it, whatever started this turn. The line stays in the log, so the turns that follow have it too.
+ * Say in the first turn after a stop that the earlier order is cancelled. Otherwise the model finds it unfinished in its history and
+ * goes on with it, whatever started this turn. Messages that waited run before the message of a person who writes then. The model
+ * cannot see that one yet, so each of these turns says it, and that a newer message follows.
  */
-export function noteStop(ctx, { createUserMessage, creatorOf }) {
+export function noteStop(ctx, { createUserMessage, aboveOf }) {
   return ctx.on('agent/pre-step', async ({ agent, messages, step }, next) => {
     const decision = await next()
     if (decision.kind === 'reject' || step !== 1 || messages.length === 0) return decision
-    const by = whoEnded(agent.session, turnsOf(agent.session).findLast(({ type }) => type === 'turn/end'))
-    if (by === undefined || (by === 'agent' && creatorOf(agent.id) === undefined)) return decision
-    return { ...decision, messages: [...decision.messages, createUserMessage({ content: [{ type: 'text', text: NOTE[by] }],
+    const { by, justNow } = lastStop(agent.session)
+    const newer = !messages.some(byPerson) && [...agent.inbox.nextTurn, ...agent.inbox.nextStep].some(byPerson)
+    if (by === undefined || !(justNow || newer) || (by === 'agent' && aboveOf(agent.id).length === 0)) return decision
+    return { ...decision, messages: [...decision.messages, createUserMessage({ content: [{ type: 'text', text: NOTE[by] + (newer ? NEWER : '') }],
       source: { kind: NOTICE_KIND, form: 'notice', summary: 'The earlier order was stopped' } })] }
   })
 }

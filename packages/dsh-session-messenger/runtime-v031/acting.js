@@ -5,7 +5,9 @@ export class Refusal extends Error {
   constructor(code, hint) { super(`Session access: ${code}${hint ? `. ${hint}` : ''}`); this.code = code }
 }
 const keyOf = ({ sessionId, turn }) => `${sessionId}#${turn}`
-const refuse = code => { throw new Refusal(code) }
+/** What an agent can do that nobody stands behind. */
+const NOBODY = 'No known person is behind this turn. That is so, for example, in a session that a timer opened and in which no person has written yet. Do not retry and do not look for a way around it; say so and wait until a person writes here.'
+const refuse = code => { throw new Refusal(code, code === 'no-identity' ? NOBODY : undefined) }
 const nobody = () => refuse('no-identity')
 
 const OWNER = Object.freeze({ owner: true })

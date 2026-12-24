@@ -266,6 +266,7 @@ async function nothingMade(h, id) {
   const agent = await until(() => h.agents.get(id))
   await until(() => h.answers(agent, CREATE).length === 3 && agent.status === 'idle', 'the answers in the new session')
   assert.deepEqual(h.answers(agent, CREATE).map(reason), Array(3).fill('no-identity'))
+  assert.match(h.answers(agent, CREATE)[0].refused, /^Session access: no-identity\. .*a session that a timer opened and in which no person has written yet\. Do not retry .*wait until a person writes here\.$/)
   assert.equal([...h.table('operations').entries()].length, 0)
   return agent
 }

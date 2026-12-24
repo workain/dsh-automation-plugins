@@ -41,6 +41,17 @@ export function createLifecycleService(ctx, { table, access, children, tasks, re
     if (createLimitReached(table, acting)) fail('create-limit: the sessions that one request may create are used up. Stop, do not retry; say so and wait for a person.')
   }
 
+  /** When each session lately called archive_workspace_session without leaving a row, for example only to learn what works. These calls count for the limit, too. */
+  const archiveLooks = new Map()
+  /** Without a person, an agent stops only sessions below its own, whichever tool it uses for that. */
+  function requireOwn(acting, sender, sessionId) {
+    if (!acting.person && !children.below(sender.id).some(({ id }) => id === sessionId)) fail('stop-not-own: in a turn without a person, a session can only stop its own child sessions and theirs. Do not retry; say so and wait for a person.')
+  }
+  /** The right to stop one session as part of another call, asked right now. */
+  function requireStop(sender, workspace, sessionId) {
+    requireOwn(access.require(sender, 'stop', { workspaceId: workspace.id, sessionId }, false), sender, sessionId)
+  }
+
   /** What a session that cannot have children can do instead. */
   const instead = ({ person }) => person ? 'Do not retry. Tell the person: they can ask for it in a session above this one, or have an ordinary session created here, without child.'
     : 'Stop, do not retry and do not look for a way around it. Do the work here, or tell the session that created this one what is missing; or say so and wait for a person.'
@@ -214,7 +225,7 @@ export function createLifecycleService(ctx, { table, access, children, tasks, re
       })
       await archiveAdmission.run({ sessionId, validate: () => { check() } }, async () => {
         const works = confirmed && (await subtree.workOf(sessionId)).length > 0
-        if (works) { check(); access.require(exec.agent, 'stop', { workspaceId: workspace.id, sessionId }, false) }
+        if (works) { check(); requireStop(exec.agent, workspace, sessionId) }
         // With `stopActivity` dsh archives first, so what a job or a subagent reports when it is stopped starts nothing.
         await (works ? registry.archiveSession(sessionId, { stopActivity: true }) : registry.archiveSession(sessionId))
       })
@@ -245,6 +256,8 @@ export function createLifecycleService(ctx, { table, access, children, tasks, re
       stays.set(id, reason)
       for (let above = parents.get(id); above !== undefined; above = parents.get(above)) if (!stays.has(above)) stays.set(above, 'descendant-not-archived')
     }
+    // This tool only reaches the workspace of the caller. Nobody may think that such a session went along.
+    for (const { id, elsewhere } of all) if (elsewhere) keep(id, 'in-another-workspace')
     const live = all.filter(item => item.live), works = new Map()
     for (const { id } of live) {
       try {
@@ -252,7 +265,9 @@ export function createLifecycleService(ctx, { table, access, children, tasks, re
         works.set(id, [...kinds, ...unread.length > 0 ? ['unread-message'] : []])
         scope(exec, workspace, id)
         access.require(sender, 'archive', { workspaceId: workspace.id, sessionId: id }, false)
-        if (kinds.length > 0) access.require(sender, 'stop', { workspaceId: workspace.id, sessionId: id }, false)
+        if (kinds.length > 0) requireStop(sender, workspace, id)
+        // This very call archived it before, so somebody brought it back.
+        if (table.get(keyBelow(call, id))?.status === 'completed') fail('restored-from-archive')
       } catch (error) { exec.signal.throwIfAborted(); keep(id, codeOf(error)) }
     }
     const listed = () => [...stays].filter(([id]) => !ctx.workspaceRegistry.archivedSessionIds.includes(id)).map(([sessionId, reason]) => ({ sessionId, reason }))
@@ -269,7 +284,9 @@ export function createLifecycleService(ctx, { table, access, children, tasks, re
       // Rights once more, and nothing awaited until every turn is told to stop.
       const { sender: caller } = scope(exec, workspace), acting = access.require(caller, 'archive', { workspaceId: workspace.id, sessionId: top }, false)
       const stopping = active.filter((id) => {
-        try { access.require(caller, 'stop', { workspaceId: workspace.id, sessionId: id }, false); return true } catch (error) { keep(id, codeOf(error)); return false }
+        // One that only has unread messages is not stopped, so that needs no right to stop.
+        if (!subtree.running(id) && works.get(id).every(kind => kind === 'unread-message')) return false
+        try { requireStop(caller, workspace, id); return true } catch (error) { keep(id, codeOf(error)); return false }
       })
       for (const id of await subtree.stop(stopping, causeOf(acting), exec.signal)) keep(id, 'still-stopping')
       await access.prepare(sender, exec.signal)
@@ -281,7 +298,7 @@ export function createLifecycleService(ctx, { table, access, children, tasks, re
     }
     if (!stays.has(top)) return undefined
     return withBelow({ ...start, status: 'incomplete', notArchived: listed(),
-      note: 'Not everything could be archived. A session stays as long as one below it stays, so this one is still there. Tell the person which sessions are left and why. Once the reason is gone, the same call with the same operationId goes on where it stopped. Do not repeat it before.' }, call)
+      note: 'Not everything could be archived. A session stays as long as one below it stays, so this one is still there. Tell the person which sessions are left and why. Once the reason is gone, the same call with the same operationId goes on where it stopped. Do not repeat it before. With restored-from-archive, somebody took that session out of the archive again after this call had archived it: leave it there, unless a person asks for it; then use a new operationId.' }, call)
   }
 
   const stops = new Map()
@@ -294,7 +311,7 @@ export function createLifecycleService(ctx, { table, access, children, tasks, re
     const acting = access.require(sender, 'stop', subject(top))
     scope(exec, workspace, top)
     if (ctx.workspaceRegistry.archivedSessionIds.includes(top)) fail('target-archived')
-    if (!acting.person && !children.below(sender.id).some(({ id }) => id === top)) fail('stop-not-own: in a turn without a person, a session can only stop its own child sessions and theirs. Do not retry; say so and wait for a person.')
+    requireOwn(acting, sender, top)
     const time = now(), recent = (stops.get(sender.id) ?? []).filter(at => time - at < 60000)
     if (recent.length >= PER_MINUTE) fail('rate-limit')
     stops.set(sender.id, [...recent, time])
@@ -304,12 +321,13 @@ export function createLifecycleService(ctx, { table, access, children, tasks, re
       if (id === sender.id) { notStopped.push({ sessionId: id, reason: 'calling-session' }); continue }
       try { scope(exec, workspace, id); access.require(sender, 'stop', subject(id), false); stopping.push(id) } catch (error) { notStopped.push({ sessionId: id, reason: codeOf(error) }) }
     }
+    if (withChildren) for (const { id, elsewhere } of children.below(top)) if (elsewhere && subtree.running(id)) notStopped.push({ sessionId: id, reason: 'in-another-workspace' })
     const late = await subtree.stop(stopping, causeOf(acting), exec.signal)
     const left = withChildren ? [] : below.filter(subtree.running)
     return { operation: 'stop', sessionId: top, workspaceId: workspace.id, status: notStopped.length + late.length > 0 ? 'incomplete' : 'completed',
       stopped: stopping.filter(id => !late.includes(id)), notRunning, notStopped: [...notStopped, ...late.map(id => ({ sessionId: id, reason: 'still-stopping' }))],
       ...(left.length > 0 ? { childrenStillRunning: left } : {}),
-      note: stopping.length === 0 ? 'No turn was stopped.' : `A stopped session keeps its history and its unread messages. ${acting.person ? 'New session messages wait there until a person writes in it or has one sent to it.' : 'New session messages wait there until a person writes in it, or the session that created it sends one.'} Its scheduled tasks and background jobs go on, as with the stop on the page.` }
+      note: stopping.length === 0 ? 'No turn was stopped.' : `A stopped session keeps its history and its unread messages. ${acting.person ? 'New session messages wait there until a person writes in it or has one sent to it.' : 'New session messages wait there until a person writes in it, or a session above it sends one.'} Its scheduled tasks and background jobs go on, as with the stop on the page.` }
   }
 
   /** @param cleanup takes what must be undone when the call ends, however it ends. */
@@ -347,7 +365,14 @@ export function createLifecycleService(ctx, { table, access, children, tasks, re
     if (table.size >= 10000) fail('durable-ledger-full')
     // One call that archives a whole subtree counts once.
     const recent = new Set([...table.entries()].filter(([, row]) => row.sender === sender.id && now() - row.createdAt < 60000 && row.kind === kind).map(callOf))
-    if (recent.size >= (kind === 'create' ? acting.policy.limits.createsPerMinute : PER_MINUTE)) fail('rate-limit')
+    if (kind === 'create') { if (recent.size >= acting.policy.limits.createsPerMinute) fail('rate-limit') }
+    else {
+      const time = now(), looks = (archiveLooks.get(sender.id) ?? []).filter(({ at }) => time - at < 60000), look = { at: time }
+      if (looks.length + recent.size >= PER_MINUTE) fail('rate-limit')
+      archiveLooks.set(sender.id, [...looks, look])
+      // Once it has a row of its own, that one counts.
+      cleanup.push(() => { if ([...table.entries()].some(entry => callOf(entry) === key && entry[1].createdAt >= time)) archiveLooks.set(sender.id, archiveLooks.get(sender.id).filter(item => item !== look)) })
+    }
     const child = args.child === true
     const childless = kind === 'create' ? await children.childless(sender.session, exec.signal) : undefined
     if (kind === 'create') { requireRoom(acting); place(sender, acting, child, withTask, childless) }

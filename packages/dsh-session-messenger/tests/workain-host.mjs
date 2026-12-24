@@ -227,7 +227,8 @@ export async function startHost(t, { tenancy = true, settle = true, entries, con
       } catch (error) {
         const code = /^Session (access|lifecycle|messenger): ([\s\S]+)$/.exec(error.message)?.[2]
         if (code === undefined) throw error
-        return { refused: code }
+        // This one tells the agent what to do instead (access-identity.test.mjs has the text).
+        return { refused: code.startsWith('no-identity. ') ? 'no-identity' : code }
       }
     },
   }

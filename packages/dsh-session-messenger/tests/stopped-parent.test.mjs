@@ -2,7 +2,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { FOREVER, startRealHost, until } from './real-host.mjs'
-import { noteStop, personFirst, RULES, stoppedBy, wakes } from '../stopped.js'
+import { noteStop, RULES, stoppedBy, wakes } from '../stopped.js'
 import { ADMIN, admin, byPerson, createUserMessage, MEMBER, member } from './workain-host.mjs'
 
 const PERSON = { kind: 'user' }, SESSION = { kind: 'agent-message', form: 'relay', senderSessionId: 'b' }
@@ -79,53 +79,98 @@ test('after a restart it still waits, the session still counts as stopped, and e
   assert.deepEqual([starts(later, again), pending(again), again.status], [1, ['one', 'two'], 'idle'])
   assert.deepEqual(lastEnd(later, again), { kind: 'aborted', reason: { kind: 'user' } })
   again.followup(message('go on', PERSON)); await until(() => starts(later, again) === 4); await idle(again)
-  assert.deepEqual(taken(later, again).slice(1), [['go on'], ['one'], ['two']])
+  assert.deepEqual(taken(later, again).slice(1), [['one'], ['two'], ['go on']])
 })
 
-test('the person\'s message runs first: one event puts it in front, and nothing is lost or doubled', async (t) => {
-  const { h, a } = await working(t)
-  stop(a); await idle(a); for (const text of ['one', 'two']) waits(a, text)
+test('the messenger moves and removes nothing in a queue: a person who writes in a stopped session comes last, and nobody is told that a message is gone', async (t) => {
+  const { h, a } = await working(t), discarded = []
+  h.ctx.on('agent/inbox/discarded', ({ message }) => { discarded.push(message.id) })
+  waits(a, 'one'); stop(a); await idle(a); waits(a, 'two')
   const before = h.events(a, 'agent/inbox/spliced').length
   a.followup(message('do X instead', PERSON)); await until(() => starts(h, a) === 4); await idle(a)
-  assert.deepEqual(taken(h, a).slice(1), [['do X instead'], ['one'], ['two']])
-  const [insert, move] = h.events(a, 'agent/inbox/spliced').slice(before).map(({ data }) => data)
-  assert.deepEqual([insert.inserted.length, move.removedCount, move.inserted.length], [1, 3, 3], 'one event, so no moment without a message')
+  assert.deepEqual(taken(h, a).slice(1), [['one'], ['two'], ['do X instead']])
+  assert.deepEqual(discarded, [])
+  // One insertion, and then dsh takes one message for each turn.
+  assert.deepEqual(h.events(a, 'agent/inbox/spliced').slice(before).map(({ data }) => [data.inserted.length, data.removedCount ?? 0]), [[1, 0], [0, 1], [0, 1], [0, 1]])
 })
 
-/** An agent whose queue changes like dsh's, for the rules alone. */
-function queue({ reason = { kind: 'user' }, status = 'idle', waiting = [] } = {}) {
-  let listener
+test('messages of others that wait in a stopped session: a job\'s prompt, a goal round and an answer to a question run exactly as without the messenger', async (t) => {
+  const FOREIGN = { job: { kind: 'extended-schedule', scheduleId: 's', runId: 'r', targetSessionId: 'a' }, round: { kind: 'goal', goalId: 'g', revision: 1, round: 1 }, reply: { kind: 'user-question-reply', callId: 'c', outcome: 'answered' } }
+  const seen = []
+  for (const installed of [true, false]) {
+    const { h, a } = await working(t), log = []
+    if (!installed) await h.plugin.dispose()
+    assert.equal(h.tools.get('send_session_message') !== undefined, installed)
+    // Everything that a plugin can learn about the queue, in order.
+    for (const what of ['inserted', 'claimed', 'discarded']) h.ctx.on(`agent/inbox/${what}`, ({ message: { content }, turn }) => { log.push([what, content[0].text, turn]) })
+    const [first, ...rest] = Object.entries(FOREIGN)
+    a.send(message(first[0], first[1]), 'next-turn', false); stop(a); await idle(a)
+    for (const [name, source] of rest) a.send(message(name, source), 'next-turn', false)
+    a.followup(message('do X instead', PERSON)); await until(() => starts(h, a) === 5); await idle(a)
+    const queue = h.events(a, 'agent/inbox/spliced').map(({ data }) => [data.target, data.start, data.removedCount ?? 0, data.inserted.length, data.outcome])
+    seen.push({ log, queue, turns: h.events(a, 'user/message').map(({ data }) => data.content[0].text).filter(text => ['work', 'do X instead', ...Object.keys(FOREIGN)].includes(text)) })
+    await h.stop()
+  }
+  assert.deepEqual(seen[0], seen[1])
+  assert.deepEqual(seen[0].turns, ['work', 'job', 'round', 'reply', 'do X instead'])
+  assert.ok(seen[0].log.every(([what]) => what !== 'discarded'))
+})
+
+test('with the real dsh-extended-schedules: a run that waits in a session that a person stops and writes in is completed, not cancelled', async (t) => {
+  const schedules = await import(new URL('../../dsh-extended-schedules/index.js', import.meta.url))
+  // Stand-in: the clock, which never fires here. The run is started by hand.
+  const h = await startRealHost(t, { tenancy: false, presets: { main: '' }, mount: async (ctx) => { ctx.provide('schedule', { registerTimedSource: () => ({ changed() {}, async dispose() {} }) }) } })
+  const a = await h.session('a'); await h.ctx.plugin(schedules)
+  const ask = async (operation, args) => JSON.parse(await h.ctx.extend({ invocation: { peer: { principal: { kind: 'owner' } }, signal: new AbortController().signal } }).extendedSchedules.invoke(JSON.stringify({ operation, ownerSessionId: 'a', args })))
+  h.play('a', FOREVER); a.followup(message('work', PERSON)); await until(() => h.model.requests.length === 1)
+  const { id } = await ask('create', { operationId: 'create-1', spec: { title: 'x', instruction: 'x', rrule: 'DTSTART:20990101T090000Z\nRRULE:FREQ=DAILY;INTERVAL=1', executor: { kind: 'existing', sessionId: 'a' } } })
+  await ask('run', { id, expectedRevision: 1, operationId: 'run-1' })
+  await until(() => a.inbox.nextTurn.some(({ source }) => source.kind === 'extended-schedule'), 'the prompt of the run')
+  const status = async () => (await ask('history', { id })).runs[0].status
+  stop(a); await idle(a); await pause()
+  assert.equal(a.inbox.nextTurn.length, 1)
+  a.followup(message('do X instead', PERSON)); await until(() => starts(h, a) === 3); await idle(a)
+  await until(async () => !['reserved', 'starting', 'running', 'accepted'].includes(await status()), 'the end of the run')
+  assert.equal(await status(), 'completed')
+  assert.deepEqual(h.events(a, 'user/message').map(({ data }) => data.source.kind).filter(kind => ['user', 'extended-schedule'].includes(kind)), ['user', 'extended-schedule', 'user'])
+})
+
+/** An agent with one turn that has ended, for the rules alone. */
+function queue({ reason = { kind: 'user' }, status = 'idle' } = {}) {
   const events = [{ type: 'turn/start' }, { type: 'turn/end', data: { reason: reason ? { kind: 'aborted', reason } : { kind: 'completed' } } }]
-  const agent = { id: 'a', status, session: { inheritedEventCount: 0, snapshotEvents: (from = 0) => events.slice(from) },
-    inbox: { nextTurn: waiting, nextStep: [], splice(_queue, at, count, items) { this.nextTurn = this.nextTurn.toSpliced(at, count, ...items) } } }
-  const add = (added, rules) => { personFirst({ on: (_name, run) => { listener = run } }, rules); agent.inbox.nextTurn = [...agent.inbox.nextTurn, added]; listener({ agent, message: added }); return agent.inbox.nextTurn.map(({ id }) => id) }
-  return { agent, add, events }
+  const agent = { id: 'a', status, session: { inheritedEventCount: 0, snapshotEvents: (from = 0) => events.slice(from) }, inbox: { nextTurn: [], nextStep: [] } }
+  return { agent, events }
 }
 const item = (id, kind = 'agent-message') => ({ id, source: { kind } })
-test('several messages of people keep their order; outside a stopped session nothing moves; the rule can be switched off', () => {
-  const waiting = () => [item('one'), item('p1', 'user'), item('two')], person = item('p2', 'user')
-  assert.deepEqual(queue({ waiting: waiting() }).add(person), ['p1', 'p2', 'one', 'two'])
-  assert.deepEqual(queue({ waiting: waiting(), reason: { kind: 'parent' } }).add(person), ['p1', 'p2', 'one', 'two'])
-  for (const options of [{ reason: null }, { reason: { kind: 'disposed' } }, { status: 'running' }]) assert.deepEqual(queue({ ...options, waiting: waiting() }).add(person), ['one', 'p1', 'two', 'p2'])
-  assert.deepEqual(queue({ waiting: waiting() }).add(item('three')), ['one', 'p1', 'two', 'three'])
-  assert.deepEqual(queue({ waiting: waiting() }).add(person, { ...RULES, personFirst: false }), ['one', 'p1', 'two', 'p2'])
-})
 test('the line about a stop: not in a subagent, and not where no agent can have stopped it', async () => {
-  const ask = async ({ reason = { kind: 'parent' }, origin, creatorOf = () => 'c', messages = [item('x')], step = 1 }) => {
+  const ask = async ({ reason = { kind: 'parent' }, origin, aboveOf = () => ['c'], messages = [item('x')], step = 1 }) => {
     const { agent } = queue({ reason }); let listener
     agent.session.header = { origin }
-    noteStop({ on: (_name, run) => { listener = run } }, { createUserMessage, creatorOf })
+    noteStop({ on: (_name, run) => { listener = run } }, { createUserMessage, aboveOf })
     return (await listener({ agent, messages, step }, async () => ({ kind: 'enter', messages }))).messages.length - messages.length
   }
-  assert.equal(await ask({}), 1); assert.equal(await ask({ reason: { kind: 'user' }, creatorOf: () => undefined }), 1)
-  assert.equal(await ask({ origin: 'subagent' }), 0); assert.equal(await ask({ creatorOf: () => undefined }), 0); assert.equal(await ask({ messages: [] }), 0)
+  assert.equal(await ask({}), 1); assert.equal(await ask({ reason: { kind: 'user' }, aboveOf: () => [] }), 1)
+  assert.equal(await ask({ origin: 'subagent' }), 0); assert.equal(await ask({ aboveOf: () => [] }), 0); assert.equal(await ask({ messages: [] }), 0)
   assert.equal(await ask({ step: 2 }), 0, 'a message that joins a running turn')
 })
+test('the line names a newer message of a person only where one follows, and stops once a person\'s message had its turn', async () => {
+  const ask = async ({ messages, waiting = [], more = [] }) => {
+    const { agent, events } = queue(); let listener
+    events.push(...more); agent.inbox.nextTurn = waiting
+    noteStop({ on: (_name, run) => { listener = run } }, { createUserMessage, aboveOf: () => [] })
+    return (await listener({ agent, messages, step: 1 }, async () => ({ kind: 'enter', messages }))).messages.slice(messages.length).map(({ content }) => /newer message here/.test(content[0].text))
+  }
+  const other = [item('x')], person = [item('p', 'user')], turn = (...events) => [{ type: 'turn/start' }, ...events, { type: 'turn/end', data: { reason: { kind: 'completed' } } }]
+  assert.deepEqual([await ask({ messages: other }), await ask({ messages: other, waiting: person })], [[false], [true]])
+  assert.deepEqual(await ask({ messages: person, waiting: [item('p2', 'user')] }), [false], 'their own turn, and they wrote twice')
+  assert.deepEqual([await ask({ messages: other, more: turn() }), await ask({ messages: other, waiting: person, more: turn() })], [[], [true]])
+  assert.deepEqual(await ask({ messages: other, waiting: person, more: turn({ type: 'user/message', data: { source: { kind: 'user' } } }) }), [], 'the stop is over')
+})
 test('who wakes a session', () => {
-  const ask = (options, from, rules) => wakes(queue(options).agent, { id: 'x', person: false, creator: 'c', ...from }, rules)
+  const ask = (options, from, rules) => wakes(queue(options).agent, { id: 'x', person: false, above: ['c', 'b'], ...from }, rules)
   const byPersonStopped = {}, byAgentStopped = { reason: { kind: 'parent' } }, ended = { reason: null }
   assert.deepEqual([ask(ended), ask(byPersonStopped), ask(byAgentStopped)], [true, false, false])
-  assert.deepEqual([ask(byPersonStopped, { id: 'c' }), ask(byAgentStopped, { id: 'c' })], [false, true], 'the creator wakes only what no person stopped')
+  assert.deepEqual([ask(byPersonStopped, { id: 'c' }), ask(byAgentStopped, { id: 'c' }), ask(byAgentStopped, { id: 'b' }), ask(byAgentStopped, { above: [] })], [false, true, true, true], 'the sessions above wake only what no person stopped')
   assert.deepEqual([ask(byPersonStopped, { person: true }), ask(byPersonStopped, { person: true }, { ...RULES, personWakes: false })], [true, false])
   assert.equal(ask({ ...ended, status: 'running' }), false, 'one that works takes it by itself')
   const { agent, events } = queue(); assert.equal(stoppedBy(agent.session), 'person')
@@ -151,7 +196,7 @@ const BY = byPerson(member)
 async function works(h, agent) { const asked = h.model.requests.length; h.play(agent.id, FOREVER); agent.followup(message('work', BY)); await until(() => h.model.requests.length > asked) }
 const timer = (h, agent) => h.timer(agent)
 
-test('answers to a session that a person stopped wait, say so, and each turn after the person\'s message acts for the right people', async (t) => {
+test('answers to a session that a person stopped wait, say so, and each turn after it acts for the right people', async (t) => {
   const { h, a, b } = await organization(t)
   await send(h, b, 'a', byPerson(admin)); await until(() => starts(h, a) === 1 && a.status === 'idle')
   await works(h, a)
@@ -160,15 +205,55 @@ test('answers to a session that a person stopped wait, say so, and each turn aft
   await pause(); assert.equal(starts(h, a), 2)
   for (const { receipt } of [first, second]) assert.deepEqual(RECEIPT(receipt), ['accepted', true])
   assert.match(first.receipt.note, /somebody stopped the recipient.*Do not send it again/)
-  h.play('a', [[SEND, { operationId: 'back-1', sessionId: 'b', message: 'x' }]], 'done', [[SEND, { operationId: 'back-2', sessionId: 'b', message: 'x' }]], 'done')
+  for (const n of [1, 2, 3]) h.play('a', [[SEND, { operationId: `back-${n}`, sessionId: 'b', message: 'x' }]], 'done')
   a.followup(message('do X instead', BY)); await until(() => h.events(a, 'turn/end').length === 5); await idle(a)
   const texts = taken(h, a).slice(2)
-  assert.equal(texts[0][0], 'do X instead')
-  for (const [index, { args }] of [first, second].entries()) assert.ok(texts[index + 1][0].includes(args.message), 'in order, one turn each')
+  assert.equal(texts[2][0], 'do X instead')
+  for (const [index, { args }] of [first, second].entries()) assert.ok(texts[index][0].includes(args.message), 'in order, one turn each')
   const actors = [...h.table('receipts').entries()].map(([, row]) => row).filter(row => row.sender === 'a').map(row => row.actors.map(({ subjectId }) => subjectId))
-  assert.deepEqual(actors, [[MEMBER], [ADMIN]])
+  assert.deepEqual(actors, [[ADMIN], [ADMIN], [MEMBER]])
   // The receipt no longer says that it waits.
   assert.deepEqual(RECEIPT((await send(h, b, 'a', timer(h, b), first.args)).receipt), ['accepted', false])
+})
+
+/** The line about the stop in each turn, or `undefined`. */
+const linesOf = (h, agent) => {
+  const turns = []
+  for (const { type, data } of h.events(agent)) { if (type === 'turn/start') turns.push(undefined); if (type === 'user/message' && data.source.summary === 'The earlier order was stopped') turns[turns.length - 1] = data.content[0].text }
+  return turns
+}
+test('a person stops and writes "do X instead" while three messages wait: every turn before theirs has the line and says that a newer message follows', async (t) => {
+  for (const by of ['user', 'parent']) {
+    const h = await startRealHost(t, { permissions: true }); h.request(MEMBER, 'member')
+    const top = await h.session('a'), CREATE = 'create_workspace_session'
+    h.play('a', [[CREATE, { operationId: 'child', child: true, title: 'A child' }]], 'done'); top.followup(message('x', BY))
+    await until(() => h.answers(top, CREATE).length === 1 && top.status === 'idle')
+    const a = h.agents.get(h.answers(top, CREATE)[0].sessionId)
+    await works(h, a); waits(a, 'one'); a.cancel({ kind: by }, { keepInbox: true }); await idle(a); waits(a, 'two'); waits(a, 'three')
+    a.followup(message('forget that, do X instead', BY)); await until(() => starts(h, a) === 5); await idle(a)
+    assert.deepEqual(taken(h, a).slice(1), [['one'], ['two'], ['three'], ['forget that, do X instead']])
+    const [, ...lines] = linesOf(h, a)
+    for (const line of lines.slice(0, 3)) {
+      assert.match(line, by === 'user' ? /^A person stopped an earlier turn here\. / : /^A session above this one stopped an earlier turn here/)
+      assert.match(line, /do not take it up again.* A person has written a newer message here\. It comes after the messages that waited before it/)
+    }
+    assert.equal(lines[3], undefined, 'their own turn: its text is the order, and the lines are in the history')
+    // The model has the line of its own turn at the end of what it reads.
+    for (const { messages } of h.model.requests.filter(({ sessionId }) => sessionId === a.id).slice(1, 4)) assert.match(JSON.stringify(messages.slice(-3)), /A person has written a newer message here/)
+    // Later turns are ordinary ones.
+    a.followup(message('later')); await until(() => starts(h, a) === 6); await idle(a)
+    assert.equal(linesOf(h, a).at(-1), undefined)
+    await h.stop()
+  }
+})
+test('the person writes only while a message that waited runs already: the turns after it say that a newer one follows', async (t) => {
+  const { h, a } = await working(t)
+  waits(a, 'one'); waits(a, 'two'); stop(a); await idle(a)
+  h.play('a', 'done'); let wrote = false
+  h.ctx.on('agent/turn-stopping', () => { if (starts(h, a) === 2 && !wrote) { wrote = true; a.followup(message('do X instead', PERSON)) } })
+  a.followup(message('three')); await until(() => starts(h, a) === 5); await idle(a)
+  assert.deepEqual(taken(h, a).slice(1), [['one'], ['two'], ['three'], ['do X instead']])
+  assert.deepEqual(linesOf(h, a).slice(1).map(line => line && /newer message here/.test(line)), [false, true, true, undefined])
 })
 
 const notes = (h, agent) => h.events(agent, 'user/message').filter(({ data }) => data.source.summary === 'The earlier order was stopped')
@@ -191,9 +276,9 @@ test('a stopped order is not taken up again: a child\'s answer starts nothing, a
   h.play('a', [['list_workspace_sessions', {}]], 'done')
   a.followup(message('What did the child say?', BY)); await until(() => starts(h, a) === before[0] + 2 && a.status === 'idle')
   const [, note] = notes(h, a); assert.equal(notes(h, a).length, 2, 'once for each stop')
-  assert.match(note.data.content[0].text, /^A person stopped the turn before this one\. .*do not take it up again/)
+  assert.match(note.data.content[0].text, /^A person stopped an earlier turn here\. .*do not take it up again/)
   assert.equal(ran(), 1)
-  // The model has the line in the turn of the person and still in the one of the answer.
+  // The model has the line in the turn of the answer and still in the one of the person.
   for (const { messages } of h.model.requests.filter(({ sessionId }) => sessionId === 'a').slice(-2)) assert.ok(messages.some(({ id }) => id === note.data.id))
 })
 
