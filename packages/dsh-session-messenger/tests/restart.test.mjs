@@ -76,6 +76,35 @@ test('after two stops each waiting message still acts for the people behind it, 
   assert.deepEqual(actors, [[ADMIN], [MEMBER], [MEMBER]])
 })
 
+test('a repeated call after a stop of the Host says as long as the message waits that it does, and opens no session', async (t) => {
+  const SEND = 'send_session_message'
+  let h = await start(t), a = await h.session('a'), b = await h.session('b')
+  const send = async (to = 'a') => {
+    const before = h.answers(b, SEND).length
+    h.play('b', [[SEND, { operationId: `op-${to}`, sessionId: to, message: `for ${to}` }]], 'done'); b.followup(say('x'))
+    await until(() => h.answers(b, SEND).length > before && b.status === 'idle')
+    const { status, duplicate, waiting, note } = h.answers(b, SEND).at(-1)
+    return [status, duplicate, waiting, /somebody stopped/.test(note) ? 'stopped' : /does not work now/.test(note) ? 'idle' : 'plain']
+  }
+  // `a` is stopped by a person. `c` works when the Host stops, and nobody stopped it.
+  const c = await h.session('c')
+  for (const agent of [a, c]) { h.play(agent.id, FOREVER); agent.followup(say('work')) }
+  await until(() => h.model.requests.length === 2)
+  for (const duplicate of [false, true]) assert.deepEqual([await send('a'), await send('c')], Array(2).fill(['accepted', duplicate, undefined, 'plain']), 'they work, so they read it by themselves')
+  a.cancel({ kind: 'user' }, { keepInbox: true }); await idle(a); assert.deepEqual(await send('a'), ['accepted', true, true, 'stopped'])
+  await h.stop()
+  h = await start(t, { home: h.copy(), attached: h.own.sessionIds }); b = await h.session('b', true)
+  assert.deepEqual([await send('a'), await send('c')], [['accepted', true, true, 'stopped'], ['accepted', true, true, 'idle']])
+  assert.deepEqual([h.ctx.agents.get('a'), h.ctx.agents.get('c')].map(Boolean), [false, false], 'their logs were only read')
+  a = await h.session('a', true); const open = await h.session('c', true)
+  assert.deepEqual([await send('a'), await send('c')], [['accepted', true, true, 'stopped'], ['accepted', true, true, 'idle']], 'the same when they are open')
+  for (const agent of [a, open]) { const turns = count(h, agent, 'turn/end'); agent.followup(say('go on')); await until(() => count(h, agent, 'turn/end') === turns + 2); await idle(agent) }
+  assert.deepEqual([await send('a'), await send('c')], [['accepted', true, undefined, 'plain'], ['accepted', true, undefined, 'plain']], 'read')
+  await h.stop()
+  h = await start(t, { home: h.copy(), attached: h.own.sessionIds }); b = await h.session('b', true)
+  assert.deepEqual(await send('a'), ['accepted', true, undefined, 'plain'], 'read, and not loaded')
+})
+
 test('a queue that is full stays exactly full', async (t) => {
   let h = await start(t), a = await h.session('a'), b
   a.followup(say('work')); await until(() => count(h, a, 'turn/end') === 1); await idle(a)

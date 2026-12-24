@@ -66,10 +66,32 @@ export function createMessagingService(ctx, { table, createUserMessage, freezeMe
     if (places?.refuses(limits.runningPerHost, from, to)) fail(`running-limit: sessions that agents created work in all ${limits.runningPerHost} places on this Host, and this message would start one more. Nothing was sent and nothing is lost: this session still has the text, and when one of them is done, the same call works. That also holds for a result for the session that created this one. Do not retry now. Say so and wait.`)
   }
   const wakesNow = (target, acting, sender) => wakes(target, { id: sender.id, person: acting.person, above: aboveOf(target.id) })
-  /** Whether this message lies unread in a session that somebody stopped. Asked anew for every receipt. */
+  const lies = (queue, row) => queue.some(({ id }) => id === row.messageId)
+  /** `stopped` if this message lies unread in a session that somebody stopped. Asked anew for every receipt. */
   function waitsStopped(row) {
     const target = ctx.agents.get(row.target)
-    return target?.status === 'idle' && target.inbox.nextTurn.some(({ id }) => id === row.messageId) && stoppedBy(target.session) !== undefined
+    return target?.status === 'idle' && lies(target.inbox.nextTurn, row) && stoppedBy(target.session) !== undefined ? 'stopped' : undefined
+  }
+  /**
+   * The same for a repeated call, long after the message went out. By then a session can also be idle with it because the Host stopped,
+   * or not be loaded at all: `idle`. Its log is only read; the session stays as it is.
+   */
+  async function stillWaits(row, signal) {
+    if (row.status !== 'accepted') return undefined
+    const inLive = ({ status, inbox, session }) => status !== 'idle' || !lies(inbox.nextTurn, row) ? undefined : stoppedBy(session) ? 'stopped' : 'idle'
+    let target = ctx.agents.get(row.target)
+    if (target) return inLive(target)
+    let found
+    try {
+      const seen = await ctx.sessionQuery.observeSession(row.target, { projectionMode: 'all', signal })
+      try {
+        const { header, inheritedEventCount, events } = seen
+        if (lies(seen.projections?.values?.inbox?.['next-turn'] ?? [], row)) found = stoppedBy({ header, inheritedEventCount, snapshotEvents: from => events.slice(from) }) ? 'stopped' : 'idle'
+      } finally { seen[Symbol.dispose]() }
+    } catch { signal?.throwIfAborted() }
+    // Somebody may have opened it meanwhile.
+    target = ctx.agents.get(row.target)
+    return target ? inLive(target) : found
   }
   let closed = false, poisoned = false, waiting = 0
   let tail = Promise.resolve()
@@ -103,13 +125,12 @@ export function createMessagingService(ctx, { table, createUserMessage, freezeMe
     return { sender, workspace: { id: w.id, createdAt: w.createdAt, sessionIds: [...w.sessionIds] } }
   }
 
-  function receipt(row, duplicate = false) {
-    const waits = row.status === 'accepted' && waitsStopped(row)
+  function receipt(row, duplicate = false, waits = row.status === 'accepted' ? waitsStopped(row) : undefined) {
     return { messageId: row.messageId, senderSessionId: row.sender, targetSessionId: row.target,
       workspaceId: row.workspaceId, status: row.status === 'reserved' ? 'unknown' : row.status,
       duplicate, depth: row.depth, ...(row.replyTo ? { replyTo: row.replyTo } : {}),
       ...(row.reason ? { reason: row.reason } : {}), ...(waits ? { waiting: true } : {}),
-      note: waits ? 'Durably accepted, but somebody stopped the recipient, so this did not start it. The message waits there, normally until a person writes in that session. Do not send it again and do not wait for an answer; if you need one, say so to a person.' : row.status === 'accepted' ? 'Durably accepted by the target inbox; not proof of reading or an answer. An answer would arrive as a new message.' : row.status === 'rejected' ? 'The recipient did not get this message, because something changed before it was read. If it still makes sense, send it once more with a new operationId.' : 'Do not resend with a new operationId. The outcome may be unknown; reuse this operationId only to read its receipt.' }
+      note: waits === 'idle' ? 'Durably accepted, but the recipient has not read this yet and does not work now, for example because dsh was restarted. The message waits there and is read when the next turn starts in that session. That is not yours to start: do not send it again, send nothing else to wake that session, and do not wait for an answer; if you need one, say so to a person.' : waits ? 'Durably accepted, but somebody stopped the recipient, so this did not start it. The message waits there, normally until a person writes in that session. Do not send it again and do not wait for an answer; if you need one, say so to a person.' : row.status === 'accepted' ? 'Durably accepted by the target inbox; not proof of reading or an answer. An answer would arrive as a new message.' : row.status === 'rejected' ? 'The recipient did not get this message, because something changed before it was read. If it still makes sense, send it once more with a new operationId.' : 'Do not resend with a new operationId. The outcome may be unknown; reuse this operationId only to read its receipt.' }
   }
 
   async function save(key, row) {
@@ -177,7 +198,7 @@ export function createMessagingService(ctx, { table, createUserMessage, freezeMe
     const previous = table.get(key)
     if (previous) {
       if (previous.signature !== signature) fail('operation-id-reused-with-different-message')
-      return receipt(previous, true)
+      return receipt(previous, true, await stillWaits(previous, exec.signal) ?? null)
     }
     try { await prune(acting.policy.limits.receiptDays, now()) }
     catch { poisoned = true; fail('storage-uncertain-reload-required') }

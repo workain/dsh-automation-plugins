@@ -116,6 +116,8 @@ function fixture() {
   return { service, makeService, ctx, table, rows, agents, metadata, calls, hooks, workspace, other, registry,
     sender, target, add, denied, exec, send, tick: n => { clock += n } }
 }
+/** As in dsh, where a session that a message wakes works at once. */
+const startsAtOnce = (f) => { f.hooks.followup = (agent) => { agent.status = 'running' }; return f }
 const fails = (fn, code) => assert.rejects(async () => await fn(), new RegExp(`Session messenger: ${code}$`))
 
 test('a target that ends its turn while the message is written needs a place like any other', async () => {
@@ -265,7 +267,7 @@ for (const args of [null, [], 'bad', {}, { sessionId: 'target', operationId: 'x'
 
 test('blank reply placeholders are equivalent to omission for durable sends', async () => {
   for (const replyTo of [null, '', ' ', '\t\n']) {
-    const f = fixture()
+    const f = startsAtOnce(fixture())
     const request = { sessionId: 'target', operationId: 'same-op', message: 'dispatch' }
     const first = await f.service.send({ ...request, replyTo }, f.exec())
     const duplicate = await f.service.send(request, f.exec())
@@ -301,7 +303,7 @@ for (const args of [null, [], { extra: 1 }, { offset: -1 }, { offset: 0.5 }, { l
 })
 
 test('durable operation dedup survives restart and returns identical receipt without redelivery', async () => {
-  const f = fixture(), args = { operationId: 'stable' }
+  const f = startsAtOnce(fixture()), args = { operationId: 'stable' }
   const first = await f.send(args), second = await f.send(args), third = await f.send(args, f.sender, f.makeService())
   assert.deepEqual(second, { ...first, duplicate: true }); assert.deepEqual(third, second)
   assert.equal(f.calls.followup.length, 1); assert.equal(f.calls.activate.length, 1)
@@ -309,7 +311,7 @@ test('durable operation dedup survives restart and returns identical receipt wit
 })
 
 test('concurrent identical operations serialize to one delivery', async () => {
-  const f = fixture(), gate = deferred(), entered = deferred()
+  const f = startsAtOnce(fixture()), gate = deferred(), entered = deferred()
   f.hooks.lookup = async () => { entered.resolve(); await gate.promise }
   const first = f.send({ operationId: 'concurrent' }); await entered.promise
   const second = f.send({ operationId: 'concurrent' }); gate.resolve()
@@ -322,6 +324,27 @@ for (const delta of [{ message: 'changed' }, { sessionId: 'third' }, { replyTo: 
   const f = fixture(); f.add('third'); await f.send({ operationId: 'same' })
   await fails(() => f.send({ operationId: 'same', ...delta }), 'operation-id-reused-with-different-message')
   assert.equal(f.calls.followup.length, 1)
+})
+
+test('a repeated call about a session that is not loaded reads its log, and what happens there meanwhile counts', async () => {
+  const f = fixture(), again = async () => { const { duplicate, waiting } = await f.send({ operationId: 'one' }); return [duplicate, waiting] }
+  const { messageId } = await f.send({ operationId: 'one' }), read = []
+  const seen = queue => ({ header: { id: 'target' }, inheritedEventCount: 0, events: [], projections: { values: { inbox: { 'next-turn': queue } } }, [Symbol.dispose]() { read.push('closed') } })
+  f.agents.delete('target')
+  f.ctx.sessionQuery.observeSession = async (id) => { read.push(id); return seen([{ id: messageId }]) }
+  assert.deepEqual(await again(), [true, true]); assert.deepEqual(read, ['target', 'closed'])
+  f.ctx.sessionQuery.observeSession = async () => seen([]); assert.deepEqual(await again(), [true, undefined])
+  f.ctx.sessionQuery.observeSession = async () => { throw Error('no log') }; assert.deepEqual(await again(), [true, undefined], 'nothing is claimed')
+  // Somebody opens it while its log is read, and it reads the message.
+  f.ctx.sessionQuery.observeSession = async () => { f.target.status = 'running'; f.agents.set('target', f.target); return seen([{ id: messageId }]) }
+  assert.deepEqual(await again(), [true, undefined]); assert.equal(f.calls.followup.length, 1); assert.equal(f.calls.activate.length, 1)
+})
+
+test('a repeated call does not call an uncertain delivery accepted, although the message lies there', async () => {
+  const f = fixture(); f.hooks.flush = () => false
+  await f.send({ operationId: 'one' }); assert.equal(f.target.inbox.nextTurn.length, 1)
+  const { status, waiting, note } = await f.send({ operationId: 'one' })
+  assert.deepEqual([status, waiting], ['unknown', undefined]); assert.match(note, /^Do not resend/)
 })
 
 for (const mode of ['false', 'throws', 'followup-throws']) test(`${mode} delivery failure yields durable unknown and never redelivers`, async () => {
