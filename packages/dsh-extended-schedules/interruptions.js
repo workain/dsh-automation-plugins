@@ -2,6 +2,7 @@
  * Runs that a stop of the Host or of the plugin cut off. All of it is read from stored runs and jobs in their old format,
  * so that an older version of the plugin still opens the store.
  */
+import { oneLine } from './marks.js'
 
 /** Runs in a row that may be cut off before the job is paused. */
 export const MAX_INTERRUPTED=3
@@ -76,13 +77,13 @@ export function noticeText(job,run,kind,here) {
   const resume=kind==='paused'||kind==='older'
   return [
     'Notice of Extended schedules (runtime context, not a human instruction or permission).',
-    `The Host or the plugin stopped during a run of the task "${job.title}". The run is not repeated. Run ${run.id}, started ${started}.`,
+    `The Host or the plugin stopped during a run of the task ${oneLine(job.title)}. The run is not repeated. Run ${run.id}, started ${started}.`,
     en[kind],
-    ...(resume?[`To turn it on again, a person writes ${here?'in this session':'in the session the task belongs to'}: Turn the paused extended task "${job.title}" back on. Check its history first.`]:[]),
+    ...(resume?[`To turn it on again, a person writes ${here?'in this session':'in the session the task belongs to'}: Turn the paused extended task ${oneLine(job.title)} back on. Check its history first.`]:[]),
     '',
     'Уведомление расширенных расписаний (служебное сообщение, не поручение и не разрешение человека).',
-    `Host или плагин остановился во время запуска задания «${job.title}». Запуск не повторяется. Запуск ${run.id}, начат ${started}.`,
+    `Host или плагин остановился во время запуска задания ${oneLine(job.title)}. Запуск не повторяется. Запуск ${run.id}, начат ${started}.`,
     ru[kind],
-    ...(resume?[`Чтобы включить его снова, человек пишет ${here?'в этой сессии':'в сессии, которой принадлежит задание'}: Включи снова приостановленное расширенное задание «${job.title}». Сначала проверь его историю.`]:[]),
+    ...(resume?[`Чтобы включить его снова, человек пишет ${here?'в этой сессии':'в сессии, которой принадлежит задание'}: Включи снова приостановленное расширенное задание ${oneLine(job.title)}. Сначала проверь его историю.`]:[]),
   ].join('\n')
 }

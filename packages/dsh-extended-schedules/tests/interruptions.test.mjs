@@ -293,6 +293,6 @@ test('page and catalog get the interruption as data, tools as text; the notice n
   assert.equal('interruption' in tool.job, false); assert.ok(tool.job.lastIssue.includes(run.id));
   for (const kind of ['continues', 'off', 'paused', 'older']) for (const here of [true, false]) {
     const text = noticeText(next.jobs.get(id), next.runs.get(run.id), kind, here);
-    assert.doesNotMatch(text, /undefined|owner|manager/); assert.equal(text.split('"Watch"').length > 1 && text.includes('«Watch»'), true);
+    assert.doesNotMatch(text, /undefined|owner|manager/); assert.ok(text.split('"Watch"').length > 2, 'in both languages');
   }
 });
