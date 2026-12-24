@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { failure, validId } from './authority.js'
 import { afterCut, afterFinished, afterStart, CUT, FAILING, failingText, interruptionOf, isCut, lastTold, latestRun, noticeText, saysSo, START_CANCELLED, START_FAILED } from './interruptions.js'
+import { EACH_LINE, NOT_CHECKED, oneLine, quote } from './marks.js'
 import { isLost, LOOK_BACK_MS, LOST_NOTE } from './messages.js'
 import { normalizeSpec } from './schema.js'
 import { RECORDED_PREFIX, unrecorded } from './setters.js'
@@ -331,8 +332,15 @@ export function createEngine(ctx,deps) {
       await authority.scope(job,job.report.sessionId)
       const fresh=jobs.get(job.id)
       if(closed||fresh?.revision!==run.jobRevision||fresh.deleted)return
-      const text=`Extended schedule report (agent/runtime context, not a human instruction or permission grant).\nJob: ${job.title}\nRun: ${run.id}\nOutcome: ${run.status}\n${trim(run.output,16000)}${lost?'\nThis report is sent again, because the first message was lost when the Host stopped.':''}`
-      const message=deps.createUserMessage({content:[{type:'text',text}],source:run.status==='completed'&&run.executorSessionId
+      // All lines of the Host stand above the text of the run.
+      const words=id=>[
+        'Extended schedule report (agent/runtime context, not a human instruction or permission grant).',
+        `Job: ${oneLine(job.title)}`,`Run: ${run.id}`,`Outcome: ${run.status}`,
+        ...(lost?['This report is sent again, because the first message was lost when the Host stopped.']:[]),
+        ...(id?[`message_id_json: ${JSON.stringify(id)}`]:[]),
+        NOT_CHECKED,`Text of the run. ${EACH_LINE}:`,'',quote(trim(run.output,16000)),
+      ].join('\n')
+      const message=deps.createUserMessage({content:[{type:'text',text:words()}],source:run.status==='completed'&&run.executorSessionId
         ?{kind:'agent-message',form:'relay',senderSessionId:run.executorSessionId}
         :{kind:'extended-schedule-notice',form:'notice',summary:'Scheduled execution diagnostic.'}})
       const claimed=await enqueue(async()=>{const current=runs.get(run.id);if(lost?current.reportMessageId!==lost:current.reportState!=='none')return false
@@ -340,7 +348,7 @@ export function createEngine(ctx,deps) {
       if(!claimed)return
       const currentJob=jobs.get(job.id),workspace=authority.workspace(job.ownerSessionId,job)
       if(closed||currentJob?.revision!==run.jobRevision||currentJob.deleted||ctx.agents.get(job.report.sessionId)!==resolved.agent||!workspace.sessionIds.includes(job.report.sessionId)||ctx.workspaceRegistry.archivedSessionIds.includes(job.report.sessionId)||!ctx.remoteAccess.allows({kind:'session',id:job.report.sessionId}))failure('report-admission-changed')
-      const delivered=deps.freezeMessage?deps.freezeMessage({...message,content:[{type:'text',text:`${text}\nmessage_id_json: ${JSON.stringify(message.id)}`}]}):message
+      const delivered=deps.freezeMessage?deps.freezeMessage({...message,content:[{type:'text',text:words(message.id)}]}):message
       leftovers.clear(resolved.agent)
       if(job.report.wake)resolved.agent.followup(delivered);else resolved.agent.inject(delivered)
       const durable=await ctx.sessions.flush(resolved.agent.session)
