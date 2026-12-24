@@ -198,7 +198,11 @@ export function createMessagingService(ctx, { table, createUserMessage, freezeMe
     const previous = table.get(key)
     if (previous) {
       if (previous.signature !== signature) fail('operation-id-reused-with-different-message')
-      return receipt(previous, true, await stillWaits(previous, exec.signal) ?? null)
+      const waits = await stillWaits(previous, exec.signal) ?? null
+      // Reading the log of a session that is not loaded takes a moment. The answer is only for somebody who may still have it.
+      access.require(sender, 'send', subject, false)
+      scope(exec, workspace, a.sessionId)
+      return receipt(previous, true, waits)
     }
     try { await prune(acting.policy.limits.receiptDays, now()) }
     catch { poisoned = true; fail('storage-uncertain-reload-required') }

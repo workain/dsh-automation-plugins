@@ -340,6 +340,25 @@ test('a repeated call about a session that is not loaded reads its log, and what
   assert.deepEqual(await again(), [true, undefined]); assert.equal(f.calls.followup.length, 1); assert.equal(f.calls.activate.length, 1)
 })
 
+test('a repeated call decides again after it has read the log: whoever may no longer send there gets no answer', async () => {
+  const f = fixture(), access = ownerAccess(session => session.events.reduce(turnStateDefinition.apply, turnStateDefinition.init()), f.table)
+  let ended = false; const asked = []
+  const service = createMessagingService(f.ctx, { table: f.table, ...factories, access: { ...access, require: (agent, tool, ...rest) => {
+    asked.push(tool); if (ended) throw Error('Session access: ended'); return access.require(agent, tool, ...rest)
+  } } })
+  const { messageId } = await f.send({ operationId: 'one' }); f.agents.delete('target')
+  const whileRead = (change) => { f.ctx.sessionQuery.observeSession = async () => {
+    await change?.(); return { header: { id: 'target' }, inheritedEventCount: 0, events: [], projections: { values: { inbox: { 'next-turn': [{ id: messageId }] } } }, [Symbol.dispose]() {} }
+  } }
+  const again = () => f.send({ operationId: 'one' }, f.sender, service)
+  whileRead(); assert.equal((await again()).waiting, true); assert.deepEqual(asked, ['send', 'send'])
+  whileRead(() => { ended = true }); await assert.rejects(again, { message: 'Session access: ended' }); ended = false
+  whileRead(() => { f.registry.archivedSessionIds.push('target') }); await fails(again, 'target-archived'); f.registry.archivedSessionIds.length = 0
+  whileRead(() => { f.denied.add('target') }); await fails(again, 'access-denied'); f.denied.clear()
+  whileRead(() => { f.workspace.sessionIds = ['sender'] }); await fails(again, 'target-not-in-current-workspace')
+  assert.equal(f.calls.followup.length, 1, 'and nothing went out')
+})
+
 test('a repeated call does not call an uncertain delivery accepted, although the message lies there', async () => {
   const f = fixture(); f.hooks.flush = () => false
   await f.send({ operationId: 'one' }); assert.equal(f.target.inbox.nextTurn.length, 1)
