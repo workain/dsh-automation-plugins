@@ -623,7 +623,7 @@ async function waitingPrompt(t) {
     composeAgent: async agentPreset => ({ agentPreset, setup: async child => { agents.installModelSelection(child); await f.ctx.agentPresets.mount(child, agentPreset); } }) }, f.dir);
   /** What the model saw of a job, without the two tools of a run only. */
   const loose = () => f.provider.requests.filter(r => JSON.stringify(r.messages).includes('Scheduled instruction') && r.tools.some(tool => !HELPERS.includes(tool.name)));
-  const over = () => until(async () => { const run = await runOf(f, id, runId), { job } = await f.invoke('view', { id }); return run.finishedAt !== undefined && { run, job }; }, 'the run is over');
+  const over = () => until(async () => { const run = await runOf(f, id, runId), { job } = await f.invoke('view', { id }); return run.finishedAt !== undefined && job.activeRunId !== runId && { run, job }; }, 'the run is over');
   return { f, id, runId, prompt, commands, loose, over, free };
 }
 
