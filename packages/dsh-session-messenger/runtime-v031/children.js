@@ -10,8 +10,6 @@ import { hasMessage } from './tasks.js'
  */
 export const ORIGIN_RECORD = 'plugin:workain-session-messenger/origin'
 export const ORIGIN_KEY = 'workainSession/origin'
-/** Until children may have children (slice B7), whatever the policy says. */
-export const MAX_DEPTH = 1
 const fail = code => { throw new Error(`Session lifecycle: ${code}`) }
 
 /** What the ledger row of a created session keeps for the record and for the limits. */
@@ -169,8 +167,40 @@ export function createChildren(ctx, { operations, rowOf, recordOf, readTurnState
     return (rowOf(session.id)?.origin?.preset ?? null) !== null && !recordOf(session) && personWrote(session) !== true
   }
 
-  /** The depth in the record and in the row can differ after damage. Then the higher one counts. */
-  const depthOf = session => Math.max(recordOf(session)?.depth ?? 0, rowOf(session.id)?.origin?.depth ?? 0)
+  const depthOf = session => rowOf(session.id)?.origin?.depth ?? 0
+
+  /**
+   * Who created this session, from its ledger row and the record in its own log only: `person` if it has neither, `agent` with
+   * the id of the creator if they agree, otherwise `unclear`. A row from before 0.5.0 has no `origin`, and its session no record.
+   */
+  function creatorOf(session) {
+    const row = rowOf(session.id), record = recordOf(session), origin = row?.origin
+    // A record that cannot be read is not the same as none.
+    const written = record !== null || session.snapshotEvents(session.inheritedEventCount).some(({ type }) => type === ORIGIN_RECORD)
+    if (!written && !origin) return row ? { by: 'agent', id: row.sender } : { by: 'person' }
+    const agree = origin && record && record.parentSessionId === row.sender && record.workspaceId === row.workspaceId
+      && ['child', 'depth', 'operationId'].every(key => record[key] === origin[key])
+    return agree ? { by: 'agent', id: row.sender } : { by: 'unclear' }
+  }
+
+  /**
+   * Why this session may not create children, or `undefined`: only a person's session and one that a person's session created may.
+   * The depth does not show it, because an ordinary session that a person asked for has depth 0. Who created a session never changes,
+   * so the answer stays true while a creation waits.
+   */
+  async function childless(session, signal) {
+    const own = creatorOf(session)
+    if (own.by !== 'agent') return own.by === 'person' ? undefined : 'unclear'
+    try {
+      const open = ctx.sessions.get(own.id)
+      const { by } = open ? creatorOf(open) : await ctx.sessionQuery.inspectSession(own.id, stored => creatorOf(stored), signal)
+      return by === 'person' ? undefined : by
+    } catch (error) {
+      signal.throwIfAborted()
+      warn(`the creator of session ${session.id} could not be read: ${error.message}`)
+      return 'unclear'
+    }
+  }
 
   /** The headers of these sessions by id. One search for all, because each one goes through every stored session. */
   async function headersOf(ids) {
@@ -219,7 +249,8 @@ export function createChildren(ctx, { operations, rowOf, recordOf, readTurnState
     /**
      * Whether a message must not go out, because it would start one more session that an agent created. A session that works
      * already has its place. The exception is a session that counts (`origin.counted`): it may always write to its creator.
-     * Its creator has a lower depth, so with a depth of 1 that one has no such way up itself, and at most twice the limit work.
+     * The creator of its creator is a person's session (`childless`), which takes no place, or the creator is an ordinary one without
+     * this exception. So each session that works wakes one more at most, and at most twice the limit work.
      * An ordinary session that a person asked for has depth 0 whatever created it, so chains of them have no end.
      */
     refuses(limit, senderId, targetId) {
@@ -300,7 +331,7 @@ export function createChildren(ctx, { operations, rowOf, recordOf, readTurnState
   let settled = Promise.resolve(), repaired = Promise.resolve()
   return {
     recorded: session => recordOf(session) !== null,
-    permissionsFor, finish, finishOpened, unfinished, depthOf, requireUnchanged, confirmPermissions, places,
+    permissionsFor, finish, finishOpened, unfinished, depthOf, childless, requireUnchanged, confirmPermissions, places,
     /** Create or finish a session. `changed` is called if its creator does not have the reserved permissions any more, or nobody can tell. */
     async during(sessionId, changed, run) {
       creating.set(sessionId, changed)

@@ -1,6 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { createHash, randomUUID } from 'node:crypto'
-import { MAX_DEPTH } from './children.js'
 import { createLimitReached, createPruning, inUse, liveChildren, recordOfOperation } from './ledger.js'
 import { validText } from './service.js'
 import { validateNaming, prepareNaming, applyNaming } from './naming.js'
@@ -19,9 +18,8 @@ const NAMED = 8
  * task get other permissions than the Host's default: those of their creator (children.js).
  * @param tasks the first messages of the new sessions (tasks.js).
  * @param reserve runs one reservation at a time, together with those of the messages.
- * @param maxDepth for tests of what comes after slice B7 only.
  */
-export function createLifecycleService(ctx, { table, access, children, tasks, reserve = run => run(), maxDepth = MAX_DEPTH, normalizeTitle, now = Date.now, mint = () => `session-${randomUUID()}` }) {
+export function createLifecycleService(ctx, { table, access, children, tasks, reserve = run => run(), normalizeTitle, now = Date.now, mint = () => `session-${randomUUID()}` }) {
   let closed = false, poisoned = false, waiting = 0
   let tail = Promise.resolve()
   const archiveAdmission = new AsyncLocalStorage()
@@ -29,10 +27,18 @@ export function createLifecycleService(ctx, { table, access, children, tasks, re
     if (createLimitReached(table, acting)) fail('create-limit: the sessions that one request may create are used up. Stop, do not retry; say so and wait for a person.')
   }
 
-  /** Where the new session stands. Without a person in the turn, leaving out `child` must not be a way around the limits. */
-  function place(sender, acting, child, task) {
+  /** What a session that cannot have children can do instead. */
+  const instead = ({ person }) => person ? 'Do not retry. Tell the person: they can ask for it in a session above this one, or have an ordinary session created here, without child.'
+    : 'Stop, do not retry and do not look for a way around it. Do the work here, or tell the session that created this one what is missing; or say so and wait for a person.'
+  /**
+   * Where the new session stands. Without a person in the turn, leaving out `child` must not be a way around the limits.
+   * @param childless why the sender may not create children (children.js).
+   */
+  function place(sender, acting, child, task, childless) {
     const counted = child || !acting.person, depth = counted ? children.depthOf(sender.session) + 1 : 0
-    if (depth > Math.min(acting.policy.limits.depth, maxDepth)) fail('depth-limit: a session that an agent created cannot create sessions of its own here. Stop, do not retry; say so and wait for a person.')
+    if (counted && childless === 'unclear') fail(`origin-unclear: the stored records do not say for certain who created this session, or the one that created it, so it cannot create sessions of its own. ${instead(acting)}`)
+    if (counted && childless) fail(`depth-limit: the session that created this one was itself created by an agent, so this one cannot create sessions of its own. ${instead(acting)}`)
+    if (depth > acting.policy.limits.depth) fail(`depth-limit: the settings of this Host allow no further level of sessions here. ${instead(acting)}`)
     if (counted && liveChildren(table, ctx.workspaceRegistry, sender.id).length >= acting.policy.limits.liveChildren) throw new ChildLimit()
     // A blank session that a person asked for does not work yet.
     if ((counted || task) && children.places.full(acting.policy.limits.runningPerHost)) fail(`running-limit: sessions that agents created work in all ${acting.policy.limits.runningPerHost} places on this Host. Nothing was created. Do not retry now; when one of them is done, the same call works. Say so and wait.`)
@@ -192,7 +198,8 @@ export function createLifecycleService(ctx, { table, access, children, tasks, re
     const recent = [...table.entries()].map(([, row]) => row).filter(row => row.sender === sender.id && now() - row.createdAt < 60000 && row.kind === kind)
     if (recent.length >= (kind === 'create' ? acting.policy.limits.createsPerMinute : 12)) fail('rate-limit')
     const child = args.child === true
-    if (kind === 'create') { requireRoom(acting); place(sender, acting, child, withTask) }
+    const childless = kind === 'create' ? await children.childless(sender.session, exec.signal) : undefined
+    if (kind === 'create') { requireRoom(acting); place(sender, acting, child, withTask, childless) }
 
     if (kind === 'archive') {
       await archiveObservation(args.sessionId, exec.signal)
@@ -218,7 +225,7 @@ export function createLifecycleService(ctx, { table, access, children, tasks, re
       requireSend(false)
       if (kind === 'create') {
         requireRoom(reserving)
-        origin = { ...place(sender, reserving, child, withTask), operationId: args.operationId, ...permissions(reserving), ...(message ? { taskMessageId: message.id } : {}) }
+        origin = { ...place(sender, reserving, child, withTask, childless), operationId: args.operationId, ...permissions(reserving), ...(message ? { taskMessageId: message.id } : {}) }
       }
       if (message) { tasks.requireRoom(reserving, sender.id, sessionId); cleanup.push(children.places.hold(sessionId)) }
       row = { kind, sender: sender.id, sessionId, workspaceId: workspace.id, incarnation: workspace.createdAt,
