@@ -107,6 +107,47 @@ test('a repeated call after a stop of the Host says as long as the message waits
   assert.deepEqual(await send('a'), ['accepted', true, undefined, 'plain'], 'read, and not loaded')
 })
 
+/** A member's message waits in session `a` on a Host that was started again, and `a` is not open. `reads` lists whose log was read, `during` runs after a read. */
+async function waitingUnopened(t, after) {
+  const SEND = 'send_session_message', LISTED = { members: { [ADMIN]: 'admin', [MEMBER]: 'member' } }, files = more => ({ 'agent-policy.json': { version: 1, ...LISTED, ...more } })
+  let h = await start(t, { tenancy: true, files: files() }); h.request(ADMIN, 'admin'); h.request(MEMBER, 'member')
+  const call = async (operationId = 'one') => {
+    const b = h.ctx.agents.get('b'), before = h.answers(b, SEND).length
+    h.play('b', [[SEND, { operationId, sessionId: 'a', message: 'text' }]], 'done'); b.followup(say('x', byPerson(member)))
+    await until(() => h.answers(b, SEND).length > before && b.status === 'idle'); return h.answers(b, SEND).at(-1)
+  }
+  const a = await h.session('a'); await h.session('b')
+  h.play('a', FOREVER); a.followup(say('work', byPerson(admin))); await until(() => h.model.requests.length === 1)
+  const { messageId } = await call(); await h.stop()
+  h = await start(t, { tenancy: true, files: files(after), home: h.copy(), attached: h.own.sessionIds }); h.request(ADMIN, 'admin'); if (!after) h.request(MEMBER, 'member')
+  const f = { h, call, messageId, reads: [], during() {}, stopMember: () => { h.policy({ ...LISTED, stoppedPeople: [MEMBER] }) } }
+  const { sessionQuery } = h.ctx, { observeSession } = sessionQuery
+  sessionQuery.observeSession = async function (id, ...rest) { const seen = await observeSession.call(this, id, ...rest); f.reads.push(id); f.during(); return seen }
+  await h.session('b', true); return f
+}
+const saysNothing = (answer, code) => { assert.match(answer.refused, code); assert.doesNotMatch(JSON.stringify(answer), /waiting|messageId/) }
+
+test('a repeated call about a session that was archived meanwhile is refused, and its log is not read', async (t) => {
+  const f = await waitingUnopened(t), first = await f.call()
+  assert.deepEqual([first.messageId, first.duplicate, first.waiting, f.h.ctx.agents.get('a'), f.reads], [f.messageId, true, true, undefined, ['a']])
+  f.h.archived.push('a'); f.reads.length = 0
+  saysNothing(await f.call(), /target-archived/); assert.deepEqual(f.reads, [])
+})
+
+test('a repeated call of a person who was stopped meanwhile gets the same answer as a new one, and no log is read', async (t) => {
+  const f = await waitingUnopened(t, { stoppedPeople: [MEMBER] }), known = await f.call()
+  saysNothing(known, /person|stopped/i); assert.deepEqual([await f.call('never-sent'), f.reads], [known, []])
+})
+
+for (const [what, change, code] of [
+  ['the session is archived', (f) => { f.h.archived.push('a') }, /target-archived/],
+  ['the person is stopped', (f) => { f.stopMember() }, /person|stopped/i],
+]) test(`${what} while a repeated call reads its log: refused, and nothing is said about the message`, async (t) => {
+  const f = await waitingUnopened(t); let done = false
+  f.during = () => { if (!done) { done = true; change(f) } }
+  saysNothing(await f.call(), code); assert.deepEqual(f.reads, ['a'])
+})
+
 test('a queue that is full stays exactly full', async (t) => {
   let h = await start(t), a = await h.session('a'), b
   a.followup(say('work')); await until(() => count(h, a, 'turn/end') === 1); await idle(a)
@@ -156,15 +197,18 @@ for (const [where, put] of Object.entries(PLACES)) test(`a turn that is cut ${wh
   assert.deepEqual(taken(h, a).filter(turn => turn.length > 0), [['taken'], ['waits'], ['last'], ['last'], ['go on']])
 })
 
+/**
+ * dsh's own compaction. It runs at the start of a turn that follows a long one, and dsh writes its summary into the log before the
+ * message that this turn took. The turn then waits until it is cut, as long as `hold.on` is set.
+ */
+const compacting = hold => async (ctx) => {
+  const { resolveModelInfo } = ctx.llm
+  ctx.llm.resolveModelInfo = async function (...args) { return { ...await resolveModelInfo.apply(this, args), context: { contextWindow: 40000 } } }
+  await ctx.plugin(TokenMeter, {}); await ctx.plugin(Compaction, { thresholdRatio: 0.5, headroomTokens: 100, retainTokens: 1, maxTokens: 100 })
+  PLACES['while the request is prepared'](ctx, hold)
+}
 for (const stop of ['the stop button', 'a stop of the Host']) test(`a compaction at the start of the turn, then ${stop}: the message is back in the queue once`, async (t) => {
-  // dsh's own compaction. It runs at the start of the second turn, because the first one is long, and dsh writes its summary into the log
-  // before the message that this turn took.
-  const hold = {}, options = { mount: async (ctx) => {
-    const { resolveModelInfo } = ctx.llm
-    ctx.llm.resolveModelInfo = async function (...args) { return { ...await resolveModelInfo.apply(this, args), context: { contextWindow: 40000 } } }
-    await ctx.plugin(TokenMeter, {}); await ctx.plugin(Compaction, { thresholdRatio: 0.5, headroomTokens: 100, retainTokens: 1, maxTokens: 100 })
-    PLACES['while the request is prepared'](ctx, hold)
-  } }
+  const hold = {}, options = { mount: compacting(hold) }
   let h = await start(t, options), a = await h.session('a')
   a.followup(say('long '.repeat(20000))); await until(() => count(h, a, 'turn/end') === 1); await idle(a)
   h.play('a', 'the summary'); hold.on = true; a.followup(relay('taken')); wait(a, 'waits'); await until(() => hold.asked)
@@ -174,6 +218,15 @@ for (const stop of ['the stop button', 'a stop of the Host']) test(`a compaction
   ;({ h, a } = await again(t, h, options)); assert.deepEqual([pending(a), a.status], [['taken', 'waits'], 'idle'])
   hold.on = false; const turns = count(h, a, 'turn/end'); a.followup(say('go on')); await until(() => count(h, a, 'turn/end') === turns + 3); await idle(a)
   assert.deepEqual(taken(h, a).filter(turn => turn.length > 0).slice(1), [['taken'], ['waits'], ['go on']])
+})
+
+test('a compaction at the start of the turn, then an archive with a stop: the message does not come back, also after a start of the Host', async (t) => {
+  const hold = {}, options = { mount: compacting(hold) }
+  let h = await start(t, options), a = await h.session('a')
+  a.followup(say('long '.repeat(20000))); await until(() => count(h, a, 'turn/end') === 1); await idle(a)
+  h.play('a', 'the summary'); hold.on = true; a.followup(relay('taken')); await until(() => hold.asked); assert.equal(count(h, a, 'compaction/summary'), 1)
+  h.archived.push('a'); a.cancel({ kind: 'user' }); await idle(a); assert.deepEqual([a.inbox.nextStep.length, pending(a)], [0, []])
+  hold.on = false; ({ h, a } = await again(t, h, options)); assert.deepEqual([a.inbox.nextStep.length, pending(a), a.status], [0, [], 'idle'])
 })
 
 test('what is in the history does not come back, and of a later step only what that step had taken', async (t) => {
