@@ -114,6 +114,13 @@ class Played extends LlmAdapter {
   }
 }
 
+/** Whether the installed dsh keeps a session's queue itself when it closes the session, as newer builds do. Seen in how it cancels at a stop. */
+export function watchStop(agent, seen) {
+  const { cancel } = agent
+  agent.cancel = (cause, options) => { if (cause.kind === 'disposed') seen.push(options?.keepInbox === true); return cancel.call(agent, cause, options) }
+}
+export const keepsQueue = seen => (ctx) => { ctx.on('agent/created', ({ agent }) => { watchStop(agent, seen) }) }
+
 /**
  * @param options.permissions mounts dsh's sandbox, approvals, permission presets, titles and the stored projections of its session list.
  * @param options.presets ids of agent presets, `{ [id]: broken? }`. Stand-in for dsh's registry with the two methods that are used of it.

@@ -1,7 +1,7 @@
 // A message that waited, when the people behind it lost their access meanwhile. On dsh's own agent loop and an organization's Host.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { startRealHost, until } from './real-host.mjs'
+import { startRealHost, until, watchStop } from './real-host.mjs'
 import { keepWaiting } from '../keep.js'
 import { withholdMessages } from '../withhold.js'
 import { stoppedBy } from '../stopped.js'
@@ -81,9 +81,13 @@ function hold(h, scope = now => ({ sessionIds: ['other'], fetchedAtMs: now })) {
 /** Wake `a` and wait until its turn has taken something. */
 const begin = async (h, a, text) => { const turns = h.events(a, 'turn/start').length; a.followup(say(text, byPerson(admin))); await until(() => h.events(a, 'turn/start').length > turns && a.inbox.nextStep.length === 0); await new Promise(resolve => { setTimeout(resolve, 100) }); assert.equal(a.status, 'running') }
 const press = async (a) => { a.cancel({ kind: 'user' }, { keepInbox: true }); await idle(a) }
+/** What the installed dsh did at each stop of a Host that `restart` stopped. */
+const seen = []
+/** What stays of a person's own waiting messages after a stop of the Host: all in a dsh that keeps the queue itself, else none. */
+const own = (...texts) => seen.at(-1) ? texts : []
 /** The Host after a stop. */
-async function restart(t, h) {
-  await h.stop()
+async function restart(t, h, a) {
+  watchStop(a, seen); await h.stop()
   const next = await startRealHost(t, { home: h.copy(), attached: h.own.sessionIds })
   return { h: next, a: await next.session('a', true) }
 }
@@ -95,19 +99,19 @@ test('a stop while the turn waits: what it had taken goes back to the front, as 
     await begin(h, a, text); queue = [...queue, text]; await press(a)
     assert.deepEqual([pending(a), a.status, stoppedBy(a.session)], [[[], queue], 'idle', 'person'])
   }
-  // At a stop of the Host too. What the person wrote is still lost if no turn had taken it (README).
+  // At a stop of the Host too. What the person wrote is still lost if no turn had taken it and dsh does not keep it (README).
   for (let i = 0; i < 2; i++) {
-    await begin(h, a, 'lost'); ({ h, a } = await restart(t, h))
-    assert.deepEqual([pending(a), a.status], [[[], ['SECRET one', 'SECRET two']], 'idle']); hold(h)
+    await begin(h, a, 'lost'); ({ h, a } = await restart(t, h, a)); queue = ['SECRET one', 'SECRET two', ...own(...queue.slice(2), 'lost')]
+    assert.deepEqual([pending(a), a.status], [[[], queue], 'idle']); hold(h)
   }
-  ;({ h, a } = await restart(t, h))
+  ;({ h, a } = await restart(t, h, a))
   // The next turn acts for the people behind the message, as if nothing had happened.
   h.play('a', [[SEND, { operationId: 'back', sessionId: 'b', message: 'x' }]], 'done')
-  const before = ends(h, a); a.followup(say('go on', byPerson(admin))); await until(() => ends(h, a) === before + 3); await idle(a)
-  assert.deepEqual(read(h, a).slice(1).map(short), ['SECRET one', 'SECRET two', 'go on'])
+  const before = ends(h, a); a.followup(say('go on', byPerson(admin))); await until(() => ends(h, a) === before + queue.length + 1); await idle(a)
+  assert.deepEqual(read(h, a).slice(1).map(short), [...queue, 'go on'])
   const row = [...h.table('receipts').entries()].map(([, value]) => value).find(({ sender }) => sender === 'a')
   assert.deepEqual(row.actors.map(({ subjectId }) => subjectId), [MEMBER])
-  ;({ h, a } = await restart(t, h)); assert.deepEqual(pending(a), [[], []], 'what was read does not come back')
+  ;({ h, a } = await restart(t, h, a)); assert.deepEqual(pending(a), [[], []], 'what was read does not come back')
 })
 
 test("a person's own message that the turn had taken with it goes back too, each to its own queue", async (t) => {
@@ -116,7 +120,7 @@ test("a person's own message that the turn had taken with it goes back too, each
   // One of another plugin stays lost as before: it looks itself whether its prompt ran.
   a.send(say('of a timer', { kind: 'schedule' }), 'next-step', false)
   await begin(h, a, 'go on'); await press(a); assert.deepEqual(pending(a), [['mine'], ['SECRET one', 'go on']])
-  await begin(h, a, 'more'); ({ h, a } = await restart(t, h)); assert.deepEqual(pending(a), [['mine'], ['SECRET one']])
+  await begin(h, a, 'more'); ({ h, a } = await restart(t, h, a)); assert.deepEqual(pending(a), [['mine'], ['SECRET one', ...own('go on', 'more')]])
 })
 
 test('an archive that stops the session drops what the turn had taken, like the rest of the queue', async (t) => {
@@ -130,7 +134,7 @@ test('the plugin is unloaded first, and then the Host stops: nothing that the tu
   let { h, a } = await waiting(t)
   hold(h); await begin(h, a, 'go on'); await h.plugin.dispose(); await new Promise(resolve => { setTimeout(resolve, 300) })
   assert.equal(a.status, 'running')
-  ;({ h, a } = await restart(t, h)); assert.deepEqual(pending(a), [[], ['SECRET one']])
+  ;({ h, a } = await restart(t, h, a)); assert.deepEqual(pending(a), [[], ['SECRET one', ...own('go on')]])
 })
 
 for (const [what, scope] of [

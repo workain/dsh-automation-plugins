@@ -1,7 +1,7 @@
 // Messages that wait in a session when its Host stops or goes to sleep, on dsh's own agent loop and its log on disk.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { FOREVER, startRealHost, until } from './real-host.mjs'
+import { FOREVER, keepsQueue, startRealHost, until } from './real-host.mjs'
 import { stoppedBy } from '../stopped.js'
 import { keepWaiting, takenBy } from '../keep.js'
 import * as copy from '../keep.js?copy'
@@ -29,11 +29,6 @@ async function again(t, h, { kill = false, ...options } = {}) {
   const next = await start(t, { ...options, home: h.copy(), attached: h.own.sessionIds })
   return { h: next, a: await next.session('a', true) }
 }
-/** Whether the installed dsh keeps a session's queue itself when it closes the session, as newer builds do. Seen in how it cancels at a stop. */
-const keepsQueue = (seen) => (ctx) => { ctx.on('agent/created', ({ agent }) => {
-  const { cancel } = agent
-  agent.cancel = (cause, options) => { if (cause.kind === 'disposed') seen.push(options?.keepInbox === true); return cancel.call(agent, cause, options) }
-}) }
 async function working(t, options) {
   const h = await start(t, options), a = await h.session('a')
   h.play('a', FOREVER); a.followup(say('work')); await until(() => h.model.requests.length === 1)
