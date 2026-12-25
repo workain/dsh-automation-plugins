@@ -1,8 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { failure, validId } from './authority.js'
 import { afterCut, afterFinished, afterStart, CUT, FAILING, failingText, interruptionOf, isCut, lastTold, latestRun, noticeText, saysSo, START_CANCELLED, START_FAILED } from './interruptions.js'
-import { NOT_CHECKED, ofRun, oneLine, quoteUpTo } from './marks.js'
+import { FOR_RECIPIENT, ofRun, oneLine, quoteUpTo } from './marks.js'
 import { isLost, LOOK_BACK_MS, LOST_NOTE } from './messages.js'
+import { afterRefusal, Refused, refusalNotice, refusalOf, sessionGone } from './readers.js'
 import { normalizeSpec } from './schema.js'
 import { RECORDED_PREFIX, unrecorded } from './setters.js'
 
@@ -13,6 +14,7 @@ const trim = (value,max=24000) => String(value ?? '').slice(0,max)
 const pauses = (operation,args) => operation==='edit'&&args.patch?.active===false&&Object.keys(args.patch).length===1
 /** A due job whose session is busy; the tools show this text, the page has its own. */
 const WAITING='Due. It starts as soon as the run of another task in its session is over.'
+const NOT_RUN='Not run: the message of this run was moved, changed or removed while it waited in the queue of its session.'
 const SKIPPED='Earlier due times were skipped; this run is for the latest one.'
 const CHANGES=['create','edit','run','cancel','delete']
 /** For an agent whose people may not do what it asks for. It names no session. */
@@ -26,9 +28,10 @@ function refuseEdit() {
 
 /** Durable admission and shared-clock source. Model execution never holds this store FIFO. */
 export function createEngine(ctx,deps) {
-  const {jobs,runs,operations,schema,authority,timing,setters=unrecorded,leftovers={clear(){},startedAgain:()=>false},now=()=>Date.now(),mint=prefix=>`${prefix}-${randomUUID()}`}=deps
+  const {jobs,runs,operations,schema,authority,timing,readers,setters=unrecorded,leftovers={clear(){},startedAgain:()=>false},now=()=>Date.now(),mint=prefix=>`${prefix}-${randomUUID()}`}=deps
   const live=new Map(), workerBindings=new Map()
-  let adapters, registration, closed=false, sealed=false, closePromise, poisoned=false, unannounced=[], doubtful=[], tail=Promise.resolve()
+  if(typeof readers?.of!=='function')throw new Error('Extended schedules requires the check of who may read what')
+  let adapters, registration, starting, closed=false, sealed=false, closePromise, poisoned=false, unannounced=[], doubtful=[], tail=Promise.resolve()
   const changed=()=>{registration?.changed();ctx.emit?.('schedule/changed')}
   const enqueue=fn=>{const p=tail.then(fn);tail=p.catch(()=>{});return p}
   const assertOpen=()=>{if(closed||poisoned)failure(closed?'plugin-unloaded':'storage-uncertain-reload-required')}
@@ -41,6 +44,8 @@ export function createEngine(ctx,deps) {
   }
   /** Nothing is stored about waiting: the job just keeps its due time, so it also survives a stop of the Host. */
   const waits=job=>job.active&&!job.activeRunId&&job.nextAt!==null&&job.nextAt<=now()&&sessionBusy(job)
+  /** Sessions whose text may still be in the session that this job goes on in, also if they were taken out of the job. */
+  const pastSources=job=>job.reusedSessionId?[...new Set([...runs.entries()].flatMap(([,run])=>run.jobId===job.id&&run.executorSessionId===job.reusedSessionId?Object.keys(run.context?.watermarks??{}):[]))]:[]
   /** The refusal for a job in a session that the people of this call may not see. An agent reads its own jobs anyway, so there it hears why. */
   const unseen=(job,a)=>a.kind==='agent'&&job.ownerSessionId===a.ownerSessionId?failure('access-denied',NOT_ALLOWED):failure('job-not-found')
   function jobOf(id,a,includeDeleted=false) {
@@ -90,9 +95,14 @@ export function createEngine(ctx,deps) {
   /** A stored job as the caller reads it. The page words an interruption in the reader's language; the tools have `lastIssue`. */
   function shown(job,a) {
     const interruption=a.kind==='human'?interruptionOf(runs,job):undefined
-    return {...(a.rights?a.rights.job(job):copy(job)),...(interruption?{interruption}:{}),...(waits(job)&&(!a.rights||a.rights.sees(sessionOf(job)))?{waiting:WAITING}:{})}
+    const refusal=refusalOf(job.lastIssue)
+    return {...(a.rights?a.rights.job(job):copy(job)),...(refusal?{refusal}:{}),...(interruption?{interruption}:{}),...(waits(job)&&(!a.rights||a.rights.sees(sessionOf(job)))?{waiting:WAITING}:{})}
   }
-  const shownRun=(run,job,a)=>a.rights?a.rights.run(run,job):copy(run)
+  /** The reason of a refusal names nobody and no session, so also somebody who may not read the run's sessions gets it. */
+  function shownRun(run,job,a) {
+    const refusal=refusalOf(run.reason)
+    return {...(a.rights?a.rights.run(run,job):copy(run)),...(refusal?{refusal}:{})}
+  }
   /** A change that fails before its receipt is stored has written nothing; the error says so with `refused`. */
   async function invoke(operation,args,inputActor) {
     try{return await perform(operation,args,inputActor)}
@@ -230,6 +240,7 @@ export function createEngine(ctx,deps) {
     await put(jobs,job.id,next)
     await put(runs,id,schema.run.parse(run))
     const controller=new AbortController(),entry={controller,handle:undefined,job:copy(job),context:undefined,skipped:run.reason===SKIPPED,attribution:setters.attribution(job,runBy)}
+    entry.guard=readers.of(entry.job,entry.attribution,{past:pastSources(job),lost:setters.lost===true})
     live.set(id,entry)
     entry.execution=Promise.resolve().then(()=>executeRun(id))
     void entry.execution.catch(error=>ctx.logger.warn(`extended schedule execution failed: ${trim(error.message,512)}`))
@@ -255,6 +266,8 @@ export function createEngine(ctx,deps) {
     let outcome,started=false
     try {
       let {job,entry}=checkRun(id)
+      // Before anything of another session is read.
+      await entry.guard.verify(entry.controller.signal)
       const context=await adapters.collectContext(job,entry.controller.signal)
       checkRun(id);entry.context=context
       await enqueue(async()=>{const run=runs.get(id);await put(runs,id,schema.run.parse({...run,context,status:'starting'}))})
@@ -266,6 +279,7 @@ export function createEngine(ctx,deps) {
       changed()
       outcome=await handle.completion
     } catch(error) {
+      if(sessionGone(error)&&!error.executionUnknown)live.get(id)?.guard.refuse('session-gone')
       if(error.executionUnknown&&!sealed&&!poisoned) {
         const entry=live.get(id)
         await enqueue(async()=>{const run=runs.get(id),job=jobs.get(run.jobId)
@@ -286,7 +300,7 @@ export function createEngine(ctx,deps) {
   }
   async function finish(id,outcome) {
     if(sealed){live.delete(id);return}
-    let toReport,failing=false
+    let toReport,toTell,failing=false
     await enqueue(async()=>{
       const run=runs.get(id),entry=live.get(id),job=run&&jobs.get(run.jobId)
       if(!run)return
@@ -295,27 +309,36 @@ export function createEngine(ctx,deps) {
       const cancelled=['aborted','cancelled','discarded','disposed'].includes(reasonKind)
       // Unloading aborts every run. One that a person or its deadline had ended before keeps that status.
       const cut=closed&&!entry?.superseded&&!successful&&!terminal.has(run.status)
-      const status=entry?.superseded||cut?'cancelled':terminal.has(run.status)?run.status:(successful?'completed':cancelled?'cancelled':'failed')
-      const reason=cut?CUT.cancelled:isCut(run)?run.reason:entry?.superseded?'Human input superseded this scheduled run.':
-        status==='cancelled'&&outcome.reason===START_FAILED?START_CANCELLED:typeof outcome.reason==='string'?outcome.reason:JSON.stringify(outcome.reason??{kind:'unknown'})
-      const output=entry?.superseded?'Scheduled result suppressed after human steering.':run.reportDraft??outcome.output
-      const done=schema.run.parse({...run,status,finishedAt:now(),output:trim(output),reason:entry?.skipped&&!isCut({reason})?`${trim(reason,1900)} (${SKIPPED})`:trim(reason,2048),...(outcome.usage?{usage:outcome.usage}:{})})
+      // Also if the agent ended its turn without an error: nothing of such a run goes anywhere.
+      const refusal=entry?.superseded||cut||terminal.has(run.status)?undefined:entry?.guard.refused
+      const status=refusal?'failed':entry?.superseded||cut?'cancelled':terminal.has(run.status)?run.status:(successful?'completed':cancelled?'cancelled':'failed')
+      const reason=refusal?new Refused(refusal).message:cut?CUT.cancelled:isCut(run)?run.reason:entry?.superseded?'Human input superseded this scheduled run.':
+        status==='cancelled'&&outcome.reason===START_FAILED?START_CANCELLED:reasonKind==='discarded'&&!terminal.has(run.status)?NOT_RUN:typeof outcome.reason==='string'?outcome.reason:JSON.stringify(outcome.reason??{kind:'unknown'})
+      const output=refusal?'':entry?.superseded?'Scheduled result suppressed after human steering.':run.reportDraft??outcome.output
+      const done=schema.run.parse({...run,status,finishedAt:now(),output:trim(output),reason:entry?.skipped&&!isCut({reason})?`${trim(reason,1900)} (${SKIPPED})`:trim(reason,2048),...(refusal?{reportState:'suppressed'}:{}),...(outcome.usage?{usage:outcome.usage}:{})})
       await put(runs,id,done)
       if(job?.activeRunId===id) {
-        const over=afterFinished(job),next={...(isCut(done)?over:afterStart(runs,over,done)),updatedAt:now()}
+        const over={...afterFinished(job)}
+        // The check has passed, whatever came after it. A failed start after that is counted like any other.
+        if(refusalOf(over.lastIssue)&&(status==='completed'||reason===START_FAILED))delete over.lastIssue
+        // A refused run is no failed start: it has its own reason and its own notice.
+        const next={...(refusal?afterRefusal(over,done,refusal):isCut(done)?over:afterStart(runs,over,done)),updatedAt:now()}
+        // Once per reason. A job that is refused at each due time must not fill its session or cost a turn each time.
+        if(refusal&&refusalOf(job.lastIssue)!==refusal)toTell={job:next,run:done,refusal}
         // Cut off by the stop, here or while it was starting: the job keeps its run id, as after a kill. The next start then
         // knows that it did not only wait. Without the id, a due time that has passed starts the job.
         if(!isCut(done))delete next.activeRunId
         failing=next.lastIssue===FAILING&&over.lastIssue!==FAILING
-        if(entry?.context?.cursorBySession&&successful)next.cursorBySession=copy(entry.context.cursorBySession)
+        if(entry?.context?.cursorBySession&&successful&&!refusal)next.cursorBySession=copy(entry.context.cursorBySession)
         if(job.executor.kind==='new_once'&&done.executorSessionId)next.reusedSessionId=done.executorSessionId
         await put(jobs,job.id,next)
-        if(!closed&&!entry?.superseded&&job.revision===run.jobRevision&&!job.deleted)toReport={job:next,run:done}
+        if(!refusal&&!closed&&!entry?.superseded&&job.revision===run.jobRevision&&!job.deleted)toReport={job:next,run:done,guard:entry?.guard,read:job.cursorBySession}
       }
       live.delete(id);for(const [agentId,binding]of workerBindings)if(binding.runId===id)workerBindings.delete(agentId)
       changed()
     })
-    if(toReport)await reportOver(toReport.job,toReport.run,failing)
+    if(toReport)await reportOver(toReport,failing)
+    if(toTell)await tellRefusal(toTell)
   }
   async function requestCancel(run,status) {
     const entry=live.get(run.id)
@@ -327,10 +350,45 @@ export function createEngine(ctx,deps) {
   async function recordUpdateCancellation(id,value) {
     await enqueue(async()=>{const run=runs.get(id);if(run)await put(runs,id,{...run,cancellationDisposition:trim(value?.disposition??'unknown',256)})})
   }
-  /** @param lost the id of the first message, if it was lost. */
-  async function deliverReport(job,run,lost) {
-    if(!job.actions.includes('report')||!job.report.sessionId||job.report.sessionId===run.executorSessionId)return
+  /** Tell the job's own session why. The one that would have got the report hears nothing. */
+  async function tellRefusal({job,run,refusal,late=false}) {
+    if(closed||poisoned)return
+    const target=job.ownerSessionId
     try {
+      await authority.scope(job,target)
+      const {agent,error}=await ctx.sessionController.resolveAgent(target)
+      if(!agent||error)failure('session-unavailable')
+      await authority.scope(job,target)
+      if(closed)return
+      const message=deps.createUserMessage({content:[{type:'text',text:refusalNotice(job,run,refusal,late)}],
+        source:{kind:'extended-schedule-notice',form:'notice',summary:'Scheduled run refused / Запуск по расписанию отклонён'}})
+      const delivered=deps.freezeMessage?deps.freezeMessage(message):message
+      leftovers.clear(agent)
+      // Never wakes the session: the order of the refused run may stand there, and nobody has to act before a person comes.
+      agent.inject(delivered)
+      await ctx.sessions.flush(agent.session)
+    } catch(error) {if(!closed&&!poisoned)ctx.logger.warn(`extended schedules: the notice about refused run ${run.id} was not sent: ${trim(error.message,512)}`)}
+  }
+  /** The run took place, and only then somebody lost a right: its report stays here. What it read (`read` is the state before) counts as unread again. */
+  async function refuseReport(job,run,refusal,read) {
+    let toTell
+    await enqueue(async()=>{
+      const row=runs.get(run.id),current=jobs.get(job.id)
+      if(row)await put(runs,run.id,{...row,status:'failed',reason:new Refused(refusal).message,reportState:'suppressed'})
+      if(!current||current.deleted||current.revision!==run.jobRevision)return
+      const next=afterRefusal({...current,...(current.activeRunId||!read?{}:{cursorBySession:read}),updatedAt:now()},run,refusal)
+      await put(jobs,job.id,next)
+      if(refusalOf(current.lastIssue)!==refusal)toTell={job:next,run,refusal,late:true}
+    })
+    changed()
+    if(toTell)await tellRefusal(toTell)
+  }
+  /** @param lost the id of the first message, if it was lost. */
+  async function deliverReport({job,run,guard,read},lost) {
+    if(!job.actions.includes('report')||!job.report.sessionId||job.report.sessionId===run.executorSessionId)return
+    let sent=false
+    try {
+      await guard.verify()
       await authority.scope(job,job.report.sessionId)
       const resolved=await ctx.sessionController.resolveAgent(job.report.sessionId)
       if(!resolved.agent||resolved.error)failure('report-recipient-unavailable')
@@ -343,7 +401,7 @@ export function createEngine(ctx,deps) {
         `Job: ${oneLine(job.title)}`,`Run: ${run.id}`,`Outcome: ${run.status}`,
         ...(lost?['This report is sent again, because the first message was lost when the Host stopped.']:[]),
         ...(id?[`message_id_json: ${JSON.stringify(id)}`]:[]),
-        NOT_CHECKED,ofRun(run.status),'',quoteUpTo(trim(run.output,16000),16000),
+        FOR_RECIPIENT[guard.basis],ofRun(run.status),'',quoteUpTo(trim(run.output,16000),16000),
       ].join('\n')
       const message=deps.createUserMessage({content:[{type:'text',text:words()}],source:run.status==='completed'&&run.executorSessionId
         ?{kind:'agent-message',form:'relay',senderSessionId:run.executorSessionId}
@@ -351,15 +409,20 @@ export function createEngine(ctx,deps) {
       const claimed=await enqueue(async()=>{const current=runs.get(run.id);if(lost?current.reportMessageId!==lost:current.reportState!=='none')return false
         await put(runs,run.id,{...current,reportState:'reserved',reportMessageId:message.id});return true})
       if(!claimed)return
+      await guard.verify()
       const currentJob=jobs.get(job.id),workspace=authority.workspace(job.ownerSessionId,job)
       if(closed||currentJob?.revision!==run.jobRevision||currentJob.deleted||ctx.agents.get(job.report.sessionId)!==resolved.agent||!workspace.sessionIds.includes(job.report.sessionId)||ctx.workspaceRegistry.archivedSessionIds.includes(job.report.sessionId)||!ctx.remoteAccess.allows({kind:'session',id:job.report.sessionId}))failure('report-admission-changed')
       const delivered=deps.freezeMessage?deps.freezeMessage({...message,content:[{type:'text',text:words(message.id)}]}):message
-      leftovers.clear(resolved.agent)
+      guard.assert()
+      leftovers.clear(resolved.agent);sent=true
       if(job.report.wake)resolved.agent.followup(delivered);else resolved.agent.inject(delivered)
       const durable=await ctx.sessions.flush(resolved.agent.session)
       await enqueue(async()=>{const current=runs.get(run.id);await put(runs,run.id,{...current,reportState:durable?'delivered':'unknown'})})
     } catch(error) {
       if(poisoned)return
+      // The rights that ended may be the reason for any error here.
+      if(sessionGone(error))guard.refuse('session-gone')
+      if(!closed&&guard.refused&&!sent){await refuseReport(job,run,guard.refused,read);return}
       await enqueue(async()=>{const current=runs.get(run.id);if(current)await put(runs,run.id,{...current,reportState:current.reportState==='reserved'?'unknown':'suppressed'})})
     }
   }
@@ -371,7 +434,7 @@ export function createEngine(ctx,deps) {
       let at
       if(job.activeRunId) {const run=runs.get(job.activeRunId);if(run&&!run.deadlineHandled)at=run.deadlineAt}
       // A waiting job sets no time, or the clock would fire without end. The end of the other run calls `changed`.
-      else if(job.active&&job.nextAt!==null&&!sessionBusy(job))at=Math.max(job.nextAt,(job.lastStartedAt??-60000)+60000)
+      else if(job.active&&job.nextAt!==null&&!sessionBusy(job)&&!readers.waits(job))at=Math.max(job.nextAt,(job.lastStartedAt??-60000)+60000)
       if(at!==undefined)earliest=earliest===undefined?at:Math.min(earliest,at)
     }
     return earliest
@@ -395,7 +458,7 @@ export function createEngine(ctx,deps) {
       for(const job of due.sort((a,b)=>a.nextAt-b.nextAt)) {
         signal.throwIfAborted();if(closed||poisoned)return
         if(count>=maxAdmissions)break
-        if(sessionBusy(job))continue
+        if(sessionBusy(job)||readers.waits(job))continue
         try{authority.workspace(job.ownerSessionId,job);await reserve(job,'scheduled',time);count++}
         catch(error){if(poisoned)throw error;await put(jobs,job.id,{...job,active:false,lastIssue:trim(error.message,512),updatedAt:now()})}
       }
@@ -404,6 +467,11 @@ export function createEngine(ctx,deps) {
   }}
   /** Take up jobs whose run was cut off, by this version or an older one. The run is never repeated. */
   async function initialize() {
+    // Due jobs wait until the Host can check; `changed` makes the clock ask for them again.
+    if(readers.starting()) {
+      starting=setInterval(()=>{if(readers.starting())return;clearInterval(starting);changed()},1000)
+      starting.unref()
+    }
     const time=now()
     for(const [,job]of jobs.entries()) {
       if(job.deleted)continue
@@ -479,11 +547,20 @@ export function createEngine(ctx,deps) {
     // Not once a later run has finished, or somebody has changed the job.
     if(!run||job.deleted||job.revision!==run.jobRevision||!lastTold(runs,job).some(one=>one.id===runId))return
     if(isCut(run))await announceCut(jobId,runId,lost)
-    else await reportOver(job,run,job.lastIssue===FAILING,lost)
+    else {
+      // Right after a start the Host may not be able to check yet.
+      while(readers.starting()&&!closed)await new Promise(resolve=>{setTimeout(resolve,1000).unref()})
+      const current=jobs.get(jobId)
+      if(closed||current.deleted||current.revision!==run.jobRevision||!lastTold(runs,current).some(one=>one.id===runId))return
+      // Asked again now. Who started a manual run is not stored, so only the people who set the job are asked.
+      const guard=readers.of(current,setters.attribution(current),{past:pastSources(current),lost:setters.lost===true})
+      await reportOver({job:current,run,guard},current.lastIssue===FAILING,lost)
+    }
   }
   /** Tell about a run that is over. `failing`: it was one failed start too many, so somebody has to hear of it. */
-  async function reportOver(job,run,failing,lost) {
-    await deliverReport(job,run,lost)
+  async function reportOver(report,failing,lost) {
+    const {job,run}=report
+    await deliverReport(report,lost)
     if(failing)await notify(job.id,run.id,{lost,targets:[job.ownerSessionId],free:['none','suppressed'],summary:'Scheduled task cannot start / Задание не запускается',
       text:fresh=>fresh.lastIssue===FAILING?failingText(fresh):undefined})
   }
@@ -495,7 +572,7 @@ export function createEngine(ctx,deps) {
       ctx.logger.warn(`extended schedules: session ${runs.get(runId).executorSessionId} started the prompt of interrupted run ${runId} again before the plugin was loaded`)
       return
     }
-    // The owner session is asked if the report session is gone. If both are, nobody is told, now or later.
+    // The owner session is asked if the report session is gone or may not get it. If both are gone, nobody is told, now or later.
     await notify(jobId,runId,{lost,targets:[...new Set([reported,first.ownerSessionId].filter(Boolean))],free:['none'],summary:'Scheduled run interrupted / Запуск по расписанию прерван',
       text:(job,target)=>{const kind=interruptionOf(runs,job)?.kind;return kind&&noticeText(job,runs.get(runId),kind,target===job.ownerSessionId)}})
   }
@@ -503,11 +580,19 @@ export function createEngine(ctx,deps) {
   const claim=(runId,free,lost,more)=>enqueue(async()=>{const run=runs.get(runId)
     if(closed||sealed||!run||!(lost?run.reportMessageId===lost:free.includes(run.reportState)))return false
     await put(runs,runId,{...run,...more});return true})
-  /** Send a notice to the first of the `targets` that can be reached. `text` gives nothing if it is not true any more. */
+  /**
+   * Send a notice to the first of the `targets` that can be reached. `text` gives nothing if it is not true any more. If the
+   * setters may not get a report now, only the job's own session hears it, and it starts no turn.
+   */
   async function notify(jobId,runId,{lost,targets,free,summary,text}) {
-    const first=jobs.get(jobId)
+    // Right after a start the Host may not be able to check yet.
+    while(readers.starting()&&!closed)await new Promise(resolve=>{setTimeout(resolve,1000).unref()})
+    if(closed)return
+    const first=jobs.get(jobId),guard=readers.of(first,setters.attribution(first),{past:pastSources(first),lost:setters.lost===true})
+    try{await guard.verify()}catch(error){if(!guard.refused)throw error}
     for(const target of targets) {
       let sent
+      if(target!==first.ownerSessionId&&guard.refused)continue
       try {
         await authority.scope(first,target)
         const {agent,error}=await ctx.sessionController.resolveAgent(target)
@@ -521,10 +606,16 @@ export function createEngine(ctx,deps) {
         if(!words){await claim(runId,free,lost,{reportState:'suppressed'});return}
         const message=deps.createUserMessage({content:[{type:'text',text:words}],source:{kind:'extended-schedule-notice',form:'notice',summary}})
         if(!await claim(runId,free,lost,{reportState:'reserved',reportMessageId:message.id}))return
+        try{guard.assert()}catch(error){if(!guard.refused)throw error}
+        // A right ended just now: the notice is free again, for the job's own session.
+        if(target!==job.ownerSessionId&&guard.refused) {
+          if(!await claim(runId,[],message.id,{reportState:'none'}))return
+          lost=undefined;continue
+        }
         sent=message.id
         if(ctx.agents.get(target)!==agent||!authority.workspace(job.ownerSessionId,job).sessionIds.includes(target)||ctx.workspaceRegistry.archivedSessionIds.includes(target))failure('report-admission-changed')
         const delivered=deps.freezeMessage?deps.freezeMessage(message):message
-        if(job.report.wake)agent.followup(delivered);else agent.inject(delivered)
+        if(job.report.wake&&!guard.refused)agent.followup(delivered);else agent.inject(delivered)
         await claim(runId,[],sent,{reportState:await ctx.sessions.flush(agent.session)?'delivered':'unknown'})
         return
       } catch(error) {
@@ -552,12 +643,12 @@ export function createEngine(ctx,deps) {
       return fn({...selected,save:async patch=>{const current=runs.get(selected.run.id);await put(runs,current.id,schema.run.parse({...current,...patch}));changed()}})
     })
   }
-  return {invoke,source,initialize,announce,recordUpdate,isLive:id=>live.has(id),waits,workerBindings,checkRun,supersede,forWorker,withWorker,
+  return {invoke,source,initialize,announce,recordUpdate,isLive:id=>live.has(id),waits,workerBindings,checkRun,supersede,forWorker,withWorker,guardOf:id=>checkRun(id).entry.guard,
     configure({executors,clockRegistration}){adapters=executors;registration=clockRegistration},
     async close(){
       if(closePromise)return closePromise
       closePromise=(async()=>{
-        closed=true;for(const entry of live.values())entry.controller.abort(new Error('plugin-unloaded'))
+        closed=true;clearInterval(starting);for(const entry of live.values())entry.controller.abort(new Error('plugin-unloaded'))
         const admitted=[...live.values()]
         const cancellations=await Promise.allSettled(admitted.map(entry=>entry.handle?.cancel()))
         await Promise.allSettled(admitted.filter((entry,index)=>cancellations[index].status==='fulfilled'&&['removed-pending','cancelled-owned','already-settled'].includes(cancellations[index].value?.disposition)).map(entry=>entry.execution))

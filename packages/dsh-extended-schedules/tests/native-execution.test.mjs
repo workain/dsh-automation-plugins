@@ -5,7 +5,7 @@ import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 import { cp, mkdtemp, realpath, rm, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join, resolve, isAbsolute, sep } from 'node:path';
+import { dirname, join, resolve, isAbsolute, sep } from 'node:path';
 import * as extension from '../index.js';
 import * as nativeClockLoader from '../clock-loader.js';
 import * as workerPolicy from '../worker-policy.js';
@@ -186,7 +186,7 @@ async function fixture(t, { lateHelpers = false, realClock = false, after, inPla
         await ctx.agentPresets.mount(child, agent.session.header.agentPreset);
       } });
   }
-  return { ctx, dir, created, provider, owner: ownerHandle?.agent, workspace, clock, install, unload, invoke, coldResume };
+  return { ctx, dir, created, provider, ownerHandle, owner: ownerHandle?.agent, workspace, clock, install, unload, invoke, coldResume };
 }
 const spec = kind => ({ title: `Native ${kind}`, instruction: 'Read context, store a report twice with the same key, then finish.',
   rrule: 'DTSTART:20990101T090000Z\nRRULE:FREQ=DAILY;INTERVAL=1',
@@ -656,25 +656,29 @@ for (const opened of [false, true]) test(`killed after a turn took the report an
   assert.equal((await runOf(last, id, runId)).reportMessageId, second, 'only once'); hook.release();
 });
 
-test('only prompts of stored runs that are over leave a queue', { timeout: 20000 }, async t => {
+test('every prompt without a waiting run leaves a queue, and nothing else does', { timeout: 20000 }, async t => {
   const f = await fixture(t, { lateHelpers: true }), scheduled = (runId, scheduleId = 'job') => said(`Scheduled instruction (schedule=${scheduleId}, run=${runId}). ...`, { kind: 'extended-schedule', scheduleId, runId, targetSessionId: 'owner' });
   const child = (runId, more = '') => said(`${more}Scheduled instruction (schedule=job, run=${runId}). ...`);
-  const over = scheduled('over'), childs = child('child'), stays = [scheduled('live'), scheduled('over'), scheduled('unknown'), scheduled('other-job', 'job-2'), child('over'), child('elsewhere'), child('child', 'Look: '),
+  const live = scheduled('live'), go = [scheduled('over'), scheduled('live'), scheduled('unknown'), scheduled('other-job', 'job-2'), child('child')], stays = [live, child('over'), child('elsewhere'), child('unknown'), child('child', 'Look: '),
     said('A person'), said('A report', { kind: 'agent-message', form: 'relay', senderSessionId: 'other' })];
-  const runs = new Map([['over', { messageId: over.id }], ['live', { messageId: stays[0].id }], ['other-job', { messageId: stays[3].id }],
+  const runs = new Map([['over', { messageId: go[0].id }], ['live', { messageId: live.id }], ['other-job', { messageId: go[3].id }],
     ['child', { initialSource: 'user', executorSessionId: 'owner' }], ['elsewhere', { initialSource: 'user', executorSessionId: 'other' }]].map(([id, run]) => [id, { id, jobId: 'job', ...run }]));
-  for (const message of [over, ...stays, childs]) f.owner.inject(message);
-  // Three runs of a subagent: its id is known, only its mark is, and one of an older version without either. Each time a
-  // person has quoted the prompt, the third time after it.
+  const binding = { agent: f.owner, runId: 'live', policy: { messageId: live.id }, active: false, turn: undefined };
+  for (const message of [...go, ...stays]) f.owner.inject(message);
+  // Three runs of a subagent: its id is known, only its mark is, and one of an older version without either. A person
+  // has quoted the first one. A whole copy of the second and whatever begins like the third are taken for the prompt.
   const quote = message => said(message.content[0].text), marked = run => { const { text, mark } = seal(`Scheduled instruction (schedule=job, run=${run}). ...`); return { message: said(text), mark }; };
-  const known = marked('known'), hashed = marked('hashed'), old = child('old');
+  const known = marked('known'), hashed = marked('hashed'), old = marked('old').message;
   runs.set('known', { id: 'known', jobId: 'job', initialSource: 'user', executorSessionId: 'owner', messageId: known.message.id });
   runs.set('hashed', { id: 'hashed', jobId: 'job', initialSource: 'user', executorSessionId: 'owner', messageId: hashed.mark });
   runs.set('old', { id: 'old', jobId: 'job', initialSource: 'user', executorSessionId: 'owner' });
   const others = [quote(known.message), child('hashed'), said(`${hashed.message.content[0].text.slice(0, -1)}x`), marked('hashed').message];
-  for (const message of [...others, known.message, hashed.message, old, quote(hashed.message), quote(old)]) { f.owner.inject(message); if (![known.message, hashed.message, old].includes(message)) stays.push(message); }
-  const leftovers = createLeftovers(f.ctx); leftovers.open(runs, id => id === 'live'); t.after(() => leftovers.close());
+  for (const message of [...others, known.message, hashed.message, old, quote(hashed.message), quote(old)]) { f.owner.inject(message); if (others.includes(message)) stays.push(message); }
+  const leftovers = createLeftovers(f.ctx); leftovers.open(runs, id => id === 'owner' ? binding : undefined); t.after(() => leftovers.close());
   assert.deepEqual(waiting(f.owner).map(m => m.id), stays.map(m => m.id));
+  for (const message of go) f.owner.inject(message); assert.deepEqual(waiting(f.owner).map(m => m.id), stays.map(m => m.id));
+  // Once its turn has taken it, it does not come back.
+  binding.turn = 1; leftovers.clear(f.owner); assert.deepEqual(waiting(f.owner).map(m => m.id), stays.slice(1).map(m => m.id));
 });
 
 // Where the prompt is when the Host stops: in a turn of its own session, in a turn of an existing one, or still in that one's queue.
@@ -757,4 +761,118 @@ test('a message with the opening line of the prompt, sent to the subagent before
   ({ id } = await f.invoke('create', { spec: spec('subagent'), operationId: 'create' })); const { runId } = await f.invoke('run', { id, expectedRevision: 1, operationId: 'run' });
   const run = await until(async () => { const one = await runOf(f, id, runId); return one.finishedAt !== undefined && one; }, 'run');
   assert.equal(run.status, 'cancelled'); assert.match(run.reason, /Human input superseded/); assert.equal(run.actions, undefined);
+});
+
+// Ways in which the prompt of a live run comes loose from its run while it waits in the queue. The queue and the copy are changed by dsh's own code.
+const { SessionCommandController } = await import(pathToFileURL(join(dirname(require.resolve('@deepseek-ai/dsh-api-session-controller')), 'types', 'commands.js')).href);
+/** The model answers only after `promise`, or stops with its turn. */
+const held = (promise, answer) => async function* ({ signal }) { await Promise.race([promise, new Promise(resolve => signal?.addEventListener('abort', resolve, { once: true }))]); signal?.throwIfAborted(); yield* text(answer); };
+/** An active daily job whose prompt waits, because its session is busy until `free`. */
+async function waitingPrompt(t) {
+  const f = await fixture(t), free = Promise.withResolvers();
+  f.provider.plans.push(held(free.promise, 'busy turn complete'));
+  f.owner.followup(said('Long work')); await until(() => f.provider.requests.length === 1, 'the session is busy');
+  const { id } = await f.invoke('create', { spec: { ...spec('existing'), active: true }, operationId: 'create' });
+  const { runId } = await f.invoke('run', { id, expectedRevision: 1, operationId: 'run' });
+  const prompt = await until(() => f.owner.inbox.nextTurn.find(m => m.source.runId === runId), 'the prompt waits');
+  f.ctx.provide('agentDefaultModel', { currentSelection: () => ({ provider: 'local-fake', model: 'ordinary' }) });
+  const commands = new SessionCommandController(f.ctx, { resolveAgent: async id => ({ agent: f.ctx.agents.get(id) }), presetForObservation: () => 'standard',
+    composeAgent: async agentPreset => ({ agentPreset, setup: async child => { agents.installModelSelection(child); await f.ctx.agentPresets.mount(child, agentPreset); } }) }, f.dir);
+  /** What the model saw of a job, without the two tools of a run only. */
+  const loose = () => f.provider.requests.filter(r => JSON.stringify(r.messages).includes('Scheduled instruction') && r.tools.some(tool => !HELPERS.includes(tool.name)));
+  const over = () => until(async () => { const run = await runOf(f, id, runId), { job } = await f.invoke('view', { id }); return run.finishedAt !== undefined && job.activeRunId !== runId && { run, job }; }, 'the run is over');
+  return { f, id, runId, prompt, commands, loose, over, free };
+}
+
+test('the waiting prompt is steered into a running turn: it does not run, and the job goes on at its next due time', { timeout: 20000 }, async t => {
+  const { f, prompt, commands, loose, over, free } = await waitingPrompt(t);
+  await commands.updateQueue({ sessionId: 'owner', itemId: prompt.id, action: { kind: 'steer' } }, { kind: 'tenant', tenantId: '3', subjectId: '7' });
+  for (let i = 0; i < 3; i++) f.provider.plans.push(() => text('ordinary')); free.resolve(); await f.owner.whenIdle();
+  assert.equal(loose().length, 0); assert.equal(f.provider.requests.length, 1); assert.ok(!entered(f.owner).some(isPrompt));
+  const { run, job } = await over(); assert.equal(run.status, 'cancelled'); assert.match(run.reason, /^Not run: the message of this run was moved, changed or removed/);
+  assert.equal(job.active, true); assert.ok(job.nextAt > Date.now()); assert.equal(job.activeRunId, undefined);
+  // The next run has its limits again.
+  const real = Date.now.bind(Date); t.mock.method(Date, 'now', () => real() + 61000); f.provider.plans.length = 0; f.provider.worker('ordinary', 768);
+  const { runId: next } = await f.invoke('run', { id: job.id, expectedRevision: 1, operationId: 'next' });
+  await until(async () => (await runOf(f, job.id, next)).status === 'completed', 'the next run');
+});
+
+test('the owner edits the waiting prompt: it does not run', { timeout: 20000 }, async t => {
+  const { f, prompt, commands, loose, over, free } = await waitingPrompt(t);
+  const edit = caller => commands.updateQueue({ sessionId: 'owner', itemId: prompt.id, action: { kind: 'edit', content: [{ type: 'text', text: `${prompt.content[0].text}\nAnd more.` }] } }, caller);
+  await assert.rejects(edit({ kind: 'tenant', tenantId: '3', subjectId: '7' }), /only the sender/); await edit();
+  for (let i = 0; i < 3; i++) f.provider.plans.push(() => text('ordinary')); free.resolve(); await f.owner.whenIdle();
+  assert.equal(loose().length, 0); assert.equal(f.provider.requests.length, 1); assert.match((await over()).run.reason, /^Not run: /);
+});
+
+test('the session is copied during the run: the copy does not run the prompt', { timeout: 20000 }, async t => {
+  const { f, runId, commands, loose, over, free } = await waitingPrompt(t), work = Promise.withResolvers();
+  f.provider.plans.push(held(work.promise, 'job done')); free.resolve();
+  await until(() => f.provider.requests.length === 2, 'the run has started');
+  const { sessionId } = await commands.fork({ sessionId: 'owner' }), copy = f.ctx.agents.get(sessionId);
+  assert.equal(copy.session.snapshotEvents().filter(e => e.type === 'agent/inbox/spliced' && e.data.inserted.some(m => m.source.runId === runId)).length, 1, 'it came along'); assert.equal(waiting(copy).length, 0);
+  for (let i = 0; i < 3; i++) f.provider.plans.push(() => text('ordinary')); copy.followup(said('Go on here')); await copy.whenIdle();
+  assert.equal(loose().length, 0); assert.ok(entered(copy).includes('Go on here')); work.resolve(); await f.owner.whenIdle(); assert.equal((await over()).run.status, 'completed');
+});
+
+test('a message of a person and the prompt start in one step: only the message runs', { timeout: 20000 }, async t => {
+  const { f, prompt, commands, loose, over } = await waitingPrompt(t);
+  // Steered, and then the turn is stopped before its next step: both wait.
+  f.owner.steer(said('Look at this first')); commands.cancel({ sessionId: 'owner' }); await f.owner.whenIdle();
+  assert.deepEqual(waiting(f.owner).map(m => m.id).includes(prompt.id), true);
+  for (let i = 0; i < 3; i++) f.provider.plans.push(() => text('ordinary')); f.owner.steer(said('Go on')); await f.owner.whenIdle();
+  assert.equal(loose().length, 0); assert.ok(entered(f.owner).includes('Look at this first')); assert.ok(entered(f.owner).includes('Go on'));
+  const { run, job } = await over(); assert.equal(run.status, 'cancelled'); assert.match(run.reason, /^Human input superseded/); assert.equal(job.active, true);
+});
+
+test('the session is closed and opened again during the run: the prompt does not run', { timeout: 20000 }, async t => {
+  const { f, prompt, loose, over } = await waitingPrompt(t);
+  // As if the queue on disk still had it: dsh empties the queue when it closes a session, unless it is killed.
+  f.ctx.on('agent/disposed', () => {}); await f.ctx.sessions.flush(f.owner.session);
+  const other = await f.ctx.agents.create({ sessionId: 'reopened', seed: [], meta: { cwd: f.dir, agentPreset: 'standard' }, agentOptions: { provider: 'local-fake', model: 'ordinary', maxTokens: 768 },
+    setup: async (child, agent) => { agents.installModelSelection(child); await f.ctx.agentPresets.mount(child, 'standard'); agent.inbox.append('next-turn', prompt); } });
+  assert.equal(waiting(other.agent).length, 0);
+  f.provider.plans.push(() => text('ordinary')); other.agent.followup(said('Go on')); await other.agent.whenIdle();
+  assert.equal(loose().length, 0); assert.ok(entered(other.agent).includes('Go on')); assert.ok(!entered(other.agent).some(isPrompt));
+  await f.ownerHandle.dispose(); assert.equal((await over()).run.status, 'cancelled');
+  const owner = (await f.coldResume('owner')).agent; f.provider.plans.push(() => text('ordinary')); owner.followup(said('Again')); await owner.whenIdle();
+  assert.equal(loose().length, 0); assert.ok(!entered(owner).some(isPrompt));
+});
+
+test('a prompt that another plugin puts back or adds to a step does not reach the model, in any step of any turn', { timeout: 20000 }, async t => {
+  const { f, prompt, loose, over, free } = await waitingPrompt(t); let add = false;
+  f.ctx.on('agent/pre-step', async ({ agent }, next) => { const decision = await next(); return add && agent === f.owner && decision.kind === 'enter' ? { ...decision, messages: [...decision.messages, prompt] } : decision; });
+  f.provider.worker('ordinary', 768); free.resolve(); assert.equal((await over()).run.status, 'completed'); await f.owner.whenIdle();
+  const ran = entered(f.owner).filter(isPrompt).length, before = f.provider.requests.length; assert.equal(ran, 1);
+  f.owner.inbox.prepend('next-step', prompt); assert.equal(waiting(f.owner).length, 0, 'put back after its turn');
+  add = true; f.provider.plans.push(() => toolCall('one', 'ordinary_tool', {}), () => text('ordinary')); f.owner.followup(said('Two steps')); await f.owner.whenIdle();
+  assert.equal(f.provider.requests.length - before, 2); assert.equal(entered(f.owner).filter(isPrompt).length, ran); assert.ok(entered(f.owner).includes('Two steps'));
+  // Its turn with nothing else in it does not start.
+  add = false; f.owner.followup(prompt); await f.owner.whenIdle(); assert.equal(f.provider.requests.length - before, 2); assert.equal(loose().filter(r => !JSON.stringify(r.messages).includes('Finished ordinary')).length, 0);
+});
+
+test('a prompt that cannot be taken out of the queue is held back: a running turn goes on without it, and it starts none', { timeout: 20000 }, async t => {
+  const f = await fixture(t, { lateHelpers: true }), seen = []; let add;
+  // Another plugin that was there first: it too gets the step without the prompt.
+  f.ctx.on('agent/pre-step', async ({ agent }, next) => { const decision = await next(); if (agent === f.owner && decision.kind === 'enter' && add) return { ...decision, messages: [...decision.messages, add] }; return decision; });
+  await f.install();
+  const prompt = said('Scheduled instruction (schedule=job, run=gone). ...', { kind: 'extended-schedule', scheduleId: 'job', runId: 'gone', targetSessionId: 'owner' });
+  t.mock.method(f.owner.inbox, 'remove', () => false);
+  f.provider.plans.push(() => { f.owner.steer(prompt); return toolCall('one', 'ordinary_tool', {}); }, options => { seen.push(options); return text('goes on'); });
+  f.owner.followup(said('Work')); await f.owner.whenIdle();
+  assert.equal(f.provider.requests.length, 2); assert.equal(seen.length, 1); assert.ok(!entered(f.owner).some(isPrompt)); assert.equal(waiting(f.owner).length, 0);
+  assert.equal(f.owner.session.snapshotEvents().findLast(e => e.type === 'turn/end').data.reason.kind, 'completed');
+  f.owner.followup(prompt); await f.owner.whenIdle(); assert.equal(f.provider.requests.length, 2);
+  add = prompt; f.provider.plans.push(() => text('ordinary')); f.owner.followup(said('More')); await f.owner.whenIdle(); assert.ok(!entered(f.owner).some(isPrompt));
+});
+
+test('a waiting prompt that only changes its place in the queue runs with the limits of its job', { timeout: 20000 }, async t => {
+  const { f, prompt, over, free } = await waitingPrompt(t), later = said('A later message'); f.owner.followup(later);
+  // One event with the same messages removed and inserted, and nothing told to the listeners, as dsh moves a waiting message.
+  assert.deepEqual(f.owner.inbox.nextTurn.map(m => m.id), [prompt.id, later.id]);
+  f.owner.session.append('agent/inbox/spliced', { target: 'next-turn', start: 0, removedCount: 2, inserted: [later, prompt], outcome: 'canceled' });
+  assert.deepEqual(f.owner.inbox.nextTurn.map(m => m.id), [later.id, prompt.id]);
+  f.provider.plans.push(() => text('answer to the later message')); f.provider.worker('ordinary', 768); free.resolve();
+  const { run, job } = await over(); await f.owner.whenIdle(); assert.equal(run.status, 'completed', run.reason); assert.equal(job.active, true);
+  assert.deepEqual(entered(f.owner).filter(one => one === 'A later message' || isPrompt(one)).map(isPrompt), [false, true]);
 });

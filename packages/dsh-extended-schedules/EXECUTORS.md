@@ -26,8 +26,9 @@ The three other modules export implementation helpers only.
 ## Host dependencies (integration additions)
 
 Contract dependencies remain `createUserMessage`, `freezeMessage`,
-`assertScope(job, sessionId, signal)`, `recordUpdate(runId, patch)`, and
-`requestChanged()`. The last three are required at construction.
+`assertScope(job, sessionId, signal)`, `recordUpdate(runId, patch)`,
+`guardOf(runId)` (the check of the setters' rights, `readers.js`), and
+`requestChanged()`. The last four are required at construction.
 Canonical message functions and `installModelSelection` may be passed directly;
 otherwise they are imported using Node `createRequire` rooted at the trusted
 absolute `ctx.profileContext.installAnchor`. The installed **main** LLM export

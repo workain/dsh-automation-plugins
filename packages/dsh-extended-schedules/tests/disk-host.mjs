@@ -1,4 +1,5 @@
 /** The engine with its real stores on disk, a clock the test sets, and sessions that only collect what they are sent. */
+import { readers } from './one-person.mjs'
 import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 import { schemas, normalizeSpec } from '../schema.js';
@@ -22,7 +23,7 @@ const MINUTE = 60_000;
  * @param options.sessionLogs the log of each session. @param options.leftovers what removes the prompts of cut runs from the queues.
  * @param options.onNotice called when a notice is written. @param options.engine another engine.js, for a comparison.
  */
-export async function diskHost(root, { time = START, cancel = 'cannot-cancel-safely', missing = [], stuck = false, sessionLogs = {}, leftovers, onNotice, engine: file = '../engine.js' } = {}) {
+export async function diskHost(root, { time = START, cancel = 'cannot-cancel-safely', missing = [], stuck = false, sessionLogs = {}, leftovers, onNotice, readers: check = readers, engine: file = '../engine.js' } = {}) {
   const { createEngine } = await import(file);
   const ctx = new Context(), sent = [], logs = [], starts = [], opened = [], givingUp = [], read = [];
   new Storage(ctx);
@@ -40,7 +41,7 @@ export async function diskHost(root, { time = START, cancel = 'cannot-cancel-saf
   const setters = await openSetters(engineCtx, { z, principalOf });
   let onChanged;
   let serial = Math.floor(Math.random() * 1e9);
-  const engine = createEngine(engineCtx, { jobs, runs, operations, schema, setters, ...(leftovers ? { leftovers } : {}), now: () => time,
+  const engine = createEngine(engineCtx, { readers: check, jobs, runs, operations, schema, setters, ...(leftovers ? { leftovers } : {}), now: () => time,
     createUserMessage: input => { onNotice?.(); return { ...input, id: `message-${++serial}` }; },
     authority: { actor: async input => ({ ...input, ownerSessionId: 'owner', workspaceId: 'workspace', workspaceCreatedAt: 'one' }), workspace: () => { if (workspace.gone) throw new Error('workspace-registration-changed'); return workspace; }, visible() {},
       scope: async (_job, id) => { if (missing.includes(id)) throw new Error(`session ${id} is archived`); return {}; } },
