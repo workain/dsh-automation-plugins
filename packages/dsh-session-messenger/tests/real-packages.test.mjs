@@ -456,8 +456,9 @@ for (const [name, get] of Object.entries(SCHEDULERS)) test(`contract: ${name} qu
     Date.now = () => system() + ms
     // A new one makes the scheduler look at what is due.
     await make({ kind: 'after', after_seconds: 3600 }, title); await turns(h, a, turn)
-    // This build says nothing about who set them, and creating them again would not help.
-    assert.deepEqual(h.answers(a, 'send_session_message').at(-1), { refused: 'Session access: timer-host-too-old' })
+    // No session set them here. A dsh that does not record who sets a timer cannot say so, and creating them again would not help there.
+    const { refused } = h.answers(a, 'send_session_message').at(-1)
+    assert.match(refused, schedule.recordsSetters === true ? /^Session access: timer-set-by-no-person\b/ : /^Session access: timer-host-too-old$/)
     assert.deepEqual(from(h, a, 'session-messenger-notice'), [])
   }
   // Both schedules are due: one message for both, in a turn of its own, which is a schedule's turn.

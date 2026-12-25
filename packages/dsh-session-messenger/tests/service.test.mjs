@@ -340,6 +340,12 @@ test('a repeated call about a session that is not loaded reads its log, and what
   assert.deepEqual(await again(), [true, undefined]); assert.equal(f.calls.followup.length, 1); assert.equal(f.calls.activate.length, 1)
 })
 
+test('a repeated call that is cancelled while the log is read gets no answer', async () => {
+  const f = fixture(), stop = new AbortController(); await f.send({ operationId: 'one' }); f.agents.delete('target')
+  f.ctx.sessionQuery.observeSession = async (_id, { signal }) => { stop.abort(Error('cancelled')); signal.throwIfAborted() }
+  await assert.rejects(f.service.send({ sessionId: 'target', operationId: 'one', message: 'hello' }, f.exec(f.sender, stop.signal)), { message: 'cancelled' })
+})
+
 test('a repeated call decides again after it has read the log: whoever may no longer send there gets no answer', async () => {
   const f = fixture(), access = ownerAccess(session => session.events.reduce(turnStateDefinition.apply, turnStateDefinition.init()), f.table)
   let ended = false; const asked = []
