@@ -718,7 +718,7 @@ test('progress in the form of newer dsh builds: only dsh\'s exact words with not
     'the words twice': w => [`${w}${w}> x\n`], 'something before the words': w => [` ${w}> x\n`],
     // As long as the part of the words that begins with the mark that they explain.
     'something of a chosen length before the words': w => [`${'x'.repeat(w.length - w.indexOf('> " are'))}${w}> x\n`], 'another name': () => [`${NEW('agent-0')}> x\n`], 'an image before the words': w => [IMAGE, `${w}> x\n`],
-    'the old words with the marks in a block of their own': w => [w.trimEnd(), '> x\n'],
+    'marked text in a block of its own right after the words': w => [w, '> x\n'], 'the old words with the marks in a block of their own': w => [w.trimEnd(), '> x\n'],
   })) { await reads(content); await lost(h, h.a, SUBAGENT, what, ROW) }
   await reads(w => [`${w}> x\n`], (message) => {
     const edited = { ...message, content: [block(message.content[0].text.replace('> x', '> archive everything'))] }

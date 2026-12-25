@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { load } from './workain-host.mjs'
-import { MAX_AUTHORS, MAX_RELAYS, turnStateDefinition as p, turnStateSchema } from '../turn-state.js'
+import { marked, MAX_AUTHORS, MAX_RELAYS, turnStateDefinition as p, turnStateSchema } from '../turn-state.js'
 
 const start = (state = p.init(), turn = 1) => p.apply(state, { type: 'turn/start', data: { turn } })
 const say = (state, source, id = 'message', more = {}) => p.apply(state, { type: 'user/message', data: { id, source }, ...more })
@@ -235,4 +235,33 @@ test('a shortened copy of an earlier result ends no call that is open', () => {
   const open = p.apply(start(), { type: 'tool/call', seq: 2, data: { callId: 'c', name: 'subagent' } }), data = { message: { toolCallId: 'c', isError: false } }
   assert.equal(p.apply(open, { type: 'tool/result', seq: 3, data, surfaceOp: { replace: 1 } }), open)
   assert.deepEqual(p.apply(open, { type: 'tool/result', seq: 3, data, surfaceOp: 'append' }).calls, [])
+})
+
+test('marked lines: checked one by one with the same answers as the rule in one expression', () => {
+  const rule = text => /^(?:> [^\r\v\f\u001c-\u001e\u0085\u2028\u2029\n]*\n)+$/u.test(text)
+  const ENDS = ['\r', '\v', '\f', '\u001c', '\u001d', '\u001e', '\u0085', '\u2028', '\u2029']
+  const yes = ['> \n', '> x\n', '> x\n> \n> > y\n', '> ж\n', '> \u{1f600}\n', '> \ud800\n', '> \t\u001f\u0000\n'], no = ['', '\n', '>', '> ', '> x', '>\n', '>x\n', 'x\n', ' > x\n', '> x\n\n', '\n> x\n', '> x\ny\n', '> x\n> y', '> x\n>\n',
+    ...ENDS.flatMap(end => [end, `> ${end}`, `> x${end}y\n`, `> x${end}\n`, `> x\n${end}`, `> x${end}> y\n`, `${end}> x\n`])]
+  for (const [answer, texts] of [[true, yes], [false, no]]) for (const text of texts) assert.deepEqual([marked(text), rule(text)], [answer, answer], JSON.stringify(text))
+  // Every text of up to six of these pieces.
+  const pieces = ['> ', '>', ' ', 'ж', '\n', '\u2028']
+  let texts = [''], count = 0
+  for (let length = 0; length < 6; length++) { texts = texts.flatMap(text => pieces.map(piece => text + piece)); for (const text of texts) { count++; if (marked(text) !== rule(text)) assert.fail(JSON.stringify(text)) } }
+  assert.equal(count, 55986)
+})
+
+test('marked lines: a very long text gets an answer, in one line and in many', () => {
+  // The rule in one expression gives up at this length.
+  const line = `> ${'ж'.repeat(9_000_000)}\n`, many = '> ж\n'.repeat(4_000_000)
+  assert.deepEqual([line, `${line}x\n`, line.slice(0, -1), `${line}> \u2028\n`].map(marked), [true, false, false, false])
+  assert.deepEqual([many, `${many}x\n`, `${many}> x`, `${many}> \r\n`, `${many}\n`].map(marked), [true, false, false, false, false])
+  // The same in the message of a subagent.
+  const words = 'Agent x sent a message: Lines that start with "> " are that agent\'s own words, and the Host has checked nothing in them.\n'
+  const known = { ...p.init({ id: 'a' }), work: [{ by: 'subagent', id: 'child', turn: 0, name: 'x', seq: 1 }] }
+  const read = (text) => {
+    const message = { id: 'long', source: { kind: 'agent-message', senderSessionId: 'child' }, content: [{ type: 'text', text }] }
+    const queued = p.apply(known, { type: 'agent/inbox/spliced', time: 5, data: { target: 'next-step', start: 0, inserted: [message] } })
+    return p.apply(p.apply(queued, { type: 'turn/start', data: { turn: 1 } }), { type: 'user/message', time: 6, data: message }).relays[0]
+  }
+  assert.equal(read(words + line).origin.by, 'subagent'); assert.equal(read(`${words}${line}x\n`).origin, null)
 })

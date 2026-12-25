@@ -221,11 +221,18 @@ const arrival = (state, id, time) => seen(state, id)?.time ?? (turnNumber(time) 
 
 /** What newer builds of dsh add to their words: from there on each line of the agent's text is marked (dsh, packages/subagent/subagent/src/agent-words.ts at 180059e3). */
 const MARKS = 'Lines that start with "> " are that agent\'s own words, and the Host has checked nothing in them.'
-/** Every line is marked and ended by dsh, and nothing in it could be taken for the end of a line. */
-const marked = text => /^(?:> [^\r\v\f\u001c-\u001e\u0085\u2028\u2029\n]*\n)+$/u.test(text)
+/** What dsh also takes for the end of a line. It leaves only "\n" in a marked text. */
+const OTHER_END = /[\r\v\f\u001c-\u001e\u0085\u2028\u2029]/
+/** Every line is marked and ended by dsh, and nothing in it could be taken for the end of a line. Line by line, because the text can be of any length. */
+export function marked(text) {
+  if (!text.endsWith('\n') || OTHER_END.test(text)) return false
+  for (let at = 0; at < text.length; at = text.indexOf('\n', at) + 1) if (!text.startsWith('> ', at)) return false
+  return true
+}
 /**
  * Whether dsh put this subagent's text into words of its own, in one of the two forms that it has. In the older one these words are a
- * block, and the agent's text follows in others. In the newer one the marked text stands in the same block.
+ * block, and the agent's text follows in others. In the newer one the marked text stands in the same block, which ends early only before something
+ * that is not text.
  */
 function framed([first, ...rest], name) {
   const words = `Agent ${name} sent a message: `
@@ -234,7 +241,7 @@ function framed([first, ...rest], name) {
   const start = `${words}${MARKS}\n`
   if (!first.text.startsWith(start)) return false
   const own = first.text.slice(start.length)
-  return (own === '' ? rest.length > 0 : marked(own)) && rest.every(block => block?.type !== 'text' || (typeof block.text === 'string' && marked(block.text)))
+  return (own === '' ? rest.length > 0 && rest[0]?.type !== 'text' : marked(own)) && rest.every(block => block?.type !== 'text' || (typeof block.text === 'string' && marked(block.text)))
 }
 
 /**
