@@ -46,7 +46,7 @@ test('messages in a stopped session survive many stops of the Host: once, in ord
     assert.deepEqual([a.inbox.nextTurn.map(({ id }) => id), a.status, count(h, a, 'turn/start'), stoppedBy(a.session)], [ids, 'idle', 1, 'person'], `after stop ${i}`)
   }
   a.followup(say('do X instead')); await until(() => count(h, a, 'turn/end') === 5); await idle(a)
-  assert.deepEqual(taken(h, a).slice(1), [['one'], ['two'], ['three'], ['do X instead']])
+  assert.deepEqual(taken(h, a).slice(1), [['do X instead'], ['one'], ['two'], ['three']])
   // What ran does not come back.
   ;({ h, a } = await again(t, h)); assert.deepEqual([pending(a), count(h, a, 'turn/start')], [[], 5])
 })
@@ -75,7 +75,8 @@ test('after two stops each waiting message still acts for the people behind it, 
   for (const i of [1, 2, 3]) h.play('a', [[SEND, { operationId: `back-${i}`, sessionId: 'b', message: 'x' }]], 'done')
   a.followup(say('go on', byPerson(member))); await until(() => count(h, a, 'turn/end') === 4); await idle(a)
   const actors = [...h.table('receipts').entries()].map(([, row]) => row).filter(row => row.sender === 'a').map(row => row.actors.map(({ subjectId }) => subjectId))
-  assert.deepEqual(actors, [[ADMIN], [MEMBER], [MEMBER]])
+  // First the person's own turn, then those of the messages.
+  assert.deepEqual(actors, [[MEMBER], [ADMIN], [MEMBER]])
 })
 
 test('a repeated call after a stop of the Host says as long as the message waits that it does, and opens no session', async (t) => {
@@ -194,7 +195,7 @@ for (const [where, put] of Object.entries(PLACES)) test(`a turn that is cut ${wh
     assert.deepEqual([pending(a), a.status], [['taken', 'waits', ...first ? ['last', 'last'] : ['last']], 'idle'])
   }
   hold.on = false; const turns = count(h, a, 'turn/end'); a.followup(say('go on')); await until(() => count(h, a, 'turn/end') === turns + 5); await idle(a)
-  assert.deepEqual(taken(h, a).filter(turn => turn.length > 0), [['taken'], ['waits'], ['last'], ['last'], ['go on']])
+  assert.deepEqual(taken(h, a).filter(turn => turn.length > 0), [['go on'], ['taken'], ['waits'], ['last'], ['last']])
 })
 
 /**
@@ -217,7 +218,8 @@ for (const stop of ['the stop button', 'a stop of the Host']) test(`a compaction
   if (stop === 'the stop button') { a.cancel({ kind: 'user' }, { keepInbox: true }); await idle(a); assert.deepEqual(pending(a), ['taken', 'waits']) }
   ;({ h, a } = await again(t, h, options)); assert.deepEqual([pending(a), a.status], [['taken', 'waits'], 'idle'])
   hold.on = false; const turns = count(h, a, 'turn/end'); a.followup(say('go on')); await until(() => count(h, a, 'turn/end') === turns + 3); await idle(a)
-  assert.deepEqual(taken(h, a).filter(turn => turn.length > 0).slice(1), [['taken'], ['waits'], ['go on']])
+  // At a stop of the Host nobody stopped the session, so dsh's order stays.
+  assert.deepEqual(taken(h, a).filter(turn => turn.length > 0).slice(1), stop === 'the stop button' ? [['go on'], ['taken'], ['waits']] : [['taken'], ['waits'], ['go on']])
 })
 
 test('a compaction at the start of the turn, then an archive with a stop: the message does not come back, also after a start of the Host', async (t) => {
