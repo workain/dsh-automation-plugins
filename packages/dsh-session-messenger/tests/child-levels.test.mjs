@@ -295,12 +295,12 @@ for (const [name, get] of Object.entries(CLOCKS)) for (const kind of ['new', 'ne
   assert.equal(opened.length, 1)
 })
 for (const setBy of [[{ sessionId: 'a', turn: 1 }], [{ principal: admin }], undefined]) test(`the same for a session that an extended schedule opened, ${setBy ? `set by ${setBy[0].principal ? 'a person' : 'an agent'}` : 'without a record of who set it'}`, async (t) => {
-  const { createExecutors } = await import(new URL('executors.js', SCHEDULES)), h = await organization(t, { presets: { main: false } }), a = await h.session('a')
+  const { createExecutors } = await import(new URL('executors.js', SCHEDULES)), { guard } = await import(new URL('tests/one-person.mjs', SCHEDULES)), h = await organization(t, { presets: { main: false } }), a = await h.session('a')
   h.play('a', 'done'); a.followup(message(byPerson(admin))); await until(() => h.events(a, 'turn/end').length === 1 && a.status === 'idle')
   h.ctx.agentPresets.mount = async () => {}
   const route = { provider: 'played', model: 'played' }, seen = [], ok = async () => {}
-  // The real executor. Stand-ins are the parts that ask the plugin's own storage and settings.
-  const executors = createExecutors(h.ctx, { assertScope: ok, assertAdmission: ok, resolveAgent: async id => ({ agent: h.agents.get(id) }), recordUpdate: ok, requestChanged() {},
+  // The real executor. Stand-ins are the parts that ask the plugin's own storage and settings, and its check of the setters' rights.
+  const executors = createExecutors(h.ctx, { assertScope: ok, assertAdmission: ok, resolveAgent: async id => ({ agent: h.agents.get(id) }), recordUpdate: ok, requestChanged() {}, guardOf: () => guard,
     workerReady: async () => ({ tools: true, maxSteps: true, maxOutputTokens: true, preStepGates: true, scheduledTurn: true }), readModelPolicy: async () => ({ enabled: true, routes: [route] }), resolveCwd: async () => h.own.path,
     async bindWorker(agent) { seen.push(agent.id); h.model.roots.add(agent.id); h.own.sessionIds.push(agent.id); h.play(agent.id, ...TRIES()); return { async dispose() {} } } })
   const job = { id: 'job-1', ownerSessionId: 'a', title: 'x', instruction: 'x', executor: { kind: 'new', agentPreset: 'main', ...route }, context: { sessionIds: ['a'], maxEvents: 2, maxChars: 1000 },
