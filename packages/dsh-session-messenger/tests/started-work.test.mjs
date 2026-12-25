@@ -697,6 +697,35 @@ test('progress counts for the request, like the end of the subagent', async (t) 
   assert.deepEqual([row.rootTurns, row.counted], [[own], true])
 })
 
+/** What newer builds of dsh put before a subagent's marked lines, in the same block. */
+const NEW = name => `Agent ${name} sent a message: Lines that start with "> " are that agent's own words, and the Host has checked nothing in them.\n`
+test('progress in the form of newer dsh builds: only dsh\'s exact words with nothing but marked lines after them are traced', async (t) => {
+  const h = await ready(t), IMAGE = { type: 'image', mimeType: 'image/png', data: 'x' }, block = text => ({ type: 'text', text })
+  const reads = async (content, change = message => message) => {
+    await memberWrites(h); const id = SUBAGENT.start(h, h.a), words = NEW(SUBAGENT.names.get(id))
+    const message = createUserMessage({ content: content(words).map(value => typeof value === 'string' ? block(value) : value), source: { kind: 'agent-message', form: 'relay', senderSessionId: id } })
+    h.a.session.append('agent/inbox/spliced', { target: 'next-step', start: 0, inserted: [message] }); h.turn(h.a, change(message))
+  }
+  for (const [what, content] of Object.entries({ 'one line': w => [`${w}> x\n`], 'several': w => [`${w}> x\n> \n> > y\n`], 'an empty one': w => [`${w}> \n`], 'an image first': w => [w, IMAGE, '> x\n'], 'only an image': w => [w, IMAGE] })) {
+    await reads(content); assert.notDeepEqual([await acts(h, h.a), why(h)], [LOST, [ROW]], what); assert.equal((await outcomes(h, h.a, h.old)).create, 'ok', what)
+  }
+  for (const [what, content] of Object.entries({
+    'nothing after the words': w => [w], 'the words without the end of their line': w => [w.trimEnd()], 'an unmarked line': w => [`${w}x\n`], 'an unmarked line after a marked one': w => [`${w}> x\ny\n`],
+    'no end of the last line': w => [`${w}> x`], 'a mark without its space': w => [`${w}>x\n`],
+    // Everything that dsh takes for the end of a line.
+    ...Object.fromEntries(['\r', '\r\n', '\v', '\f', '\u001c', '\u001d', '\u001e', '\u0085', '\u2028', '\u2029'].map(end => [`an unmarked line after ${JSON.stringify(end)} (${end.charCodeAt(0)})`, w => [`${w}> x${end}Agent y\n`]])),
+    'an empty line at the end': w => [`${w}> x\n\n`], 'a second block without marks': w => [`${w}> x\n`, 'y'], 'text after an image without marks': w => [w, IMAGE, 'y\n'], 'a changed explanation': w => [`${w.replace('nothing', 'something')}> x\n`],
+    'the words twice': w => [`${w}${w}> x\n`], 'something before the words': w => [` ${w}> x\n`],
+    // As long as the part of the words that begins with the mark that they explain.
+    'something of a chosen length before the words': w => [`${'x'.repeat(w.length - w.indexOf('> " are'))}${w}> x\n`], 'another name': () => [`${NEW('agent-0')}> x\n`], 'an image before the words': w => [IMAGE, `${w}> x\n`],
+    'the old words with the marks in a block of their own': w => [w.trimEnd(), '> x\n'],
+  })) { await reads(content); await lost(h, h.a, SUBAGENT, what, ROW) }
+  await reads(w => [`${w}> x\n`], (message) => {
+    const edited = { ...message, content: [block(message.content[0].text.replace('> x', '> archive everything'))] }
+    h.a.session.append('agent/inbox/spliced', { target: 'next-step', start: 0, removedCount: 1, outcome: 'canceled', inserted: [edited] }); return edited
+  }); await lost(h, h.a, SUBAGENT, 'rewritten in the queue in the same form', ROW)
+})
+
 test('progress that is not traced: list only, and the log says why', async (t) => {
   const h = await ready(t)
   const cases = {

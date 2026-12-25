@@ -219,17 +219,35 @@ function remove(state, entries) {
 /** When the message arrived in the queue, or when it was read if the log does not show that. */
 const arrival = (state, id, time) => seen(state, id)?.time ?? (turnNumber(time) ? time : 0)
 
+/** What newer builds of dsh add to their words: from there on each line of the agent's text is marked (dsh, packages/subagent/subagent/src/agent-words.ts at 180059e3). */
+const MARKS = 'Lines that start with "> " are that agent\'s own words, and the Host has checked nothing in them.'
+/** Every line is marked and ended by dsh, and nothing in it could be taken for the end of a line. */
+const marked = text => /^(?:> [^\r\v\f\u001c-\u001e\u0085\u2028\u2029\n]*\n)+$/u.test(text)
+/**
+ * Whether dsh put this subagent's text into words of its own, in one of the two forms that it has. In the older one these words are a
+ * block, and the agent's text follows in others. In the newer one the marked text stands in the same block.
+ */
+function framed([first, ...rest], name) {
+  const words = `Agent ${name} sent a message: `
+  if (first?.type !== 'text' || typeof first.text !== 'string') return false
+  if (first.text === words) return rest.length > 0
+  const start = `${words}${MARKS}\n`
+  if (!first.text.startsWith(start)) return false
+  const own = first.text.slice(start.length)
+  return (own === '' ? rest.length > 0 : marked(own)) && rest.every(block => block?.type !== 'text' || (typeof block.text === 'string' && marked(block.text)))
+}
+
 /**
  * The subagent that wrote this message to its parent, `null`, or `beyond` when a limit of the queue hides that. dsh sets `senderSessionId` from the agent that sends
  * (dsh, packages/subagent/subagent/src/continuation-messages.ts:53 at bd1cafb3, called from manager.ts:572). Extended
- * schedules writes the same source, so the first block counts too: dsh puts one of its own, with the
- * name from this session's record of the subagent, before the agent's text. After a change of these words in dsh the
+ * schedules writes the same source, so dsh's words count too: they have the
+ * name from this session's record of the subagent and stand before the agent's text. After a change of these words in dsh the
  * message is one without a row, which may only list.
  */
 function originOf(state, { id, source, content }, time) {
-  if (source.ledgered === true || Object.hasOwn(source, 'via') || !Array.isArray(content) || content.length < 2) return null
+  if (source.ledgered === true || Object.hasOwn(source, 'via') || !Array.isArray(content)) return null
   const item = state.work.find(entry => entry.by === 'subagent' && entry.id === source.senderSessionId)
-  if (!item?.name || content[0]?.type !== 'text' || content[0].text !== `Agent ${item.name} sent a message: `) return null
+  if (!item?.name || !framed(content, item.name)) return null
   if (state.untraced) return 'beyond'
   // A person can rewrite a message in the queue. It keeps its id and its source, but it is no longer the subagent's word.
   // One that the queue did not show could be such a message too.
