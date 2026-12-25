@@ -54,10 +54,11 @@ export const validText = text => typeof text === 'string' && text.trim() !== '' 
 
 /**
  * @param aboveOf reads the ids of the sessions above another one (children.js).
+ * @param parentOf reads the parent and the depth of a child from the header of a session (children.js).
  * @param reserve runs one reservation at a time, also those of created sessions with a task, which count in the same ledger.
  * Live runtime dependencies are injected so tests use the exact service without a second implementation.
  */
-export function createMessagingService(ctx, { table, createUserMessage, freezeMessage, access, unfinished = () => false, aboveOf = () => [], places, reserve = run => run(), now = Date.now }) {
+export function createMessagingService(ctx, { table, createUserMessage, freezeMessage, access, unfinished = () => false, aboveOf = () => [], parentOf = () => null, places, reserve = run => run(), now = Date.now }) {
   if (typeof access?.require !== 'function') fail('access-check-required')
   const prune = createPruning(table)
   /** Refuse a message that would start one more session than may work on this Host. Nothing is written, so the same call works later. */
@@ -133,14 +134,29 @@ export function createMessagingService(ctx, { table, createUserMessage, freezeMe
     const titles = page.length ? await ctx.sessionQuery.readTitleSnapshots(page, exec.signal) : []
     const fresh = scope(exec, workspace).workspace
     const current = access.require(sender, 'list', { workspaceId: workspace.id }, false)
+    // Nothing is awaited from here on, so one decision per session is enough, also for a parent of many.
+    const decided = new Map()
+    const sees = (id) => {
+      if (!decided.has(id)) decided.set(id, ctx.remoteAccess.allows({ kind: 'session', id }) && access.visible(current, sender.id, id))
+      return decided.get(id)
+    }
+    /** What a row says about the parent. One that the person may not see is not named, and nothing else is said about it. */
+    const family = (header) => {
+      const parent = parentOf(header)
+      if (!parent) return {}
+      const { parentSessionId, depth } = parent
+      if (!sees(parentSessionId)) return { child: true }
+      const missing = ctx.workspaceRegistry.archivedSessionIds.includes(parentSessionId) ? 'archived' : fresh.sessionIds.includes(parentSessionId) ? undefined
+        : ctx.workspaceRegistry.list().some(({ sessionIds }) => sessionIds.includes(parentSessionId)) ? 'other-workspace' : 'not-found'
+      return { child: true, parentSessionId, depth, ...(missing ? { parentMissing: missing } : {}) }
+    }
     const sessions = []
     for (let i = 0; i < page.length; i++) {
       const id = page[i], title = titles[i]
-      if (!fresh.sessionIds.includes(id) || ctx.workspaceRegistry.archivedSessionIds.includes(id)
-        || !ctx.remoteAccess.allows({ kind: 'session', id }) || !access.visible(current, sender.id, id)) continue
+      if (!fresh.sessionIds.includes(id) || ctx.workspaceRegistry.archivedSessionIds.includes(id) || !sees(id)) continue
       if (title?.status !== 'fulfilled' || title.value.session?.id !== id || title.value.session.origin === 'subagent') continue
       sessions.push({ sessionId: id, title: (title.value.title?.title ?? '').slice(0, 240),
-        self: id === sender.id, status: ctx.agents.get(id)?.status ?? 'inactive' })
+        self: id === sender.id, status: ctx.agents.get(id)?.status ?? 'inactive', ...family(title.value.session) })
     }
     return { workspaceId: workspace.id, callerSessionId: sender.id, sessions,
       nextOffset: a.offset + a.limit < ids.length ? a.offset + a.limit : null,

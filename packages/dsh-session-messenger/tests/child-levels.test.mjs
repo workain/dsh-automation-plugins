@@ -257,7 +257,8 @@ async function copied(t, file, change = text => text) {
   return import(pathToFileURL(join(folder, 'scheduler.mjs')).href)
 }
 const { buildClock } = await import(new URL('build-clock.mjs', SCHEDULES))
-const CLOCKS = { 'dsh\'s own schedules, which do not say who set them': () => load('@deepseek-ai/dsh-schedule'),
+// Whether the installed ones say who set them depends on the dsh.
+const CLOCKS = { 'dsh\'s own schedules': () => load('@deepseek-ai/dsh-schedule'),
   'dsh\'s schedules of build 53, which do': t => copied(t, 'tests/fixtures/schedule-core-53.js'),
   'the clock of the extended schedules, which does': t => copied(t, 'tests/fixtures/schedule-core-54.js', buildClock) }
 const TRIES = () => [[call(CREATE, CHILD)], [call(CREATE)], [call(CREATE, { ...CHILD, task: 'x' })], 'done']
@@ -289,7 +290,8 @@ for (const [name, get] of Object.entries(CLOCKS)) for (const kind of ['new', 'ne
   await until(() => opened.length > 0, 'the new session')
   const agent = await nothingMade(h, opened[0])
   const [{ data: { source } }] = h.events(agent, 'user/message').filter(event => event.data.source.kind === 'schedule')
-  assert.deepEqual(source.setBy, name.endsWith('do not say who set them') ? undefined : [{ sessionId: 'a', turn: 1 }])
+  if (name !== 'dsh\'s own schedules') assert.equal(schedule.recordsSetters, true)
+  assert.deepEqual(source.setBy, schedule.recordsSetters === true ? [{ sessionId: 'a', turn: 1 }] : undefined)
   assert.equal(opened.length, 1)
 })
 for (const setBy of [[{ sessionId: 'a', turn: 1 }], [{ principal: admin }], undefined]) test(`the same for a session that an extended schedule opened, ${setBy ? `set by ${setBy[0].principal ? 'a person' : 'an agent'}` : 'without a record of who set it'}`, async (t) => {

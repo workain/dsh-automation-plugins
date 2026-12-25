@@ -476,3 +476,21 @@ test('list decides no further than the first row after the page', async () => {
   const all = await service.list({ limit: 100 }, f.exec())
   assert.equal(all.nextOffset, null); assert.equal(all.sessions.length, 52)
 })
+
+test('list decides once about a parent, however many children it has, and only for the page', async () => {
+  const f = fixture(), kids = Array.from({ length: 20 }, (_, i) => f.add(`kid-${i}`).id)
+  f.add('far', { foreign: true })
+  const parents = Object.fromEntries(kids.map((id, i) => [id, { parentSessionId: i < 10 ? 'far' : 'target', depth: 1 }])), decided = []
+  const access = ownerAccess(session => session.events.reduce(turnStateDefinition.apply, turnStateDefinition.init()), f.table)
+  const service = createMessagingService(f.ctx, { table: f.table, ...factories, parentOf: ({ id }) => parents[id] ?? null,
+    access: { ...access, visible: (acting, self, id) => { decided.push(id); return id !== 'far' && access.visible(acting, self, id) } } })
+  const all = await service.list({ limit: 100 }, f.exec())
+  assert.deepEqual(all.sessions.slice(2).map(({ child, parentSessionId }) => [child, parentSessionId]), kids.map((_, i) => [true, i < 10 ? undefined : 'target']))
+  // Every row twice, as before, and `far` once.
+  assert.deepEqual([decided.length, decided.filter(id => id === 'far').length], [45, 1])
+  decided.length = 0; await service.list({ limit: 2 }, f.exec())
+  assert.equal(decided.includes('far'), false)
+  // Dsh's own check applies to a parent as it does to a row.
+  f.denied.add('target')
+  assert.deepEqual((await service.list({ limit: 100 }, f.exec())).sessions.at(-1), { sessionId: 'kid-19', title: 'Title kid-19', self: false, status: 'idle', child: true })
+})
