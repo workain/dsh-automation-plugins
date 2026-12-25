@@ -35,6 +35,11 @@ export function createRights(ctx,invocation) {
         &&[job.executor.sessionId,job.executor.parentSessionId,job.reusedSessionId,job.report.sessionId,...(talks?job.context.sessionIds:[])].filter(Boolean).every(writes)
         &&job.context.sessionIds.every(reads)
     },
+    /**
+     * Whether this person may let the job carry text between its sessions: start it, read everything it takes text from, and
+     * read and write the session that gets the report. `past` are sessions whose text an earlier run may have left behind.
+     */
+    carries:(job,past=[])=>rights.runs(job)&&[job.executor.sessionId,job.reusedSessionId,job.report.sessionId,...past].filter(Boolean).every(reads),
     /** The job without the ids of sessions that the person may not see. `restricted` says that they cannot start or change it. */
     job(job) {
       const shown=structuredClone(job)

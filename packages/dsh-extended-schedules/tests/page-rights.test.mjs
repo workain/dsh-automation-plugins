@@ -408,6 +408,21 @@ test('the receipt of an earlier change is refused with the reason too, and does 
   assert.equal((await agentOf(f, byPerson(member)).tool('create', args)).duplicate, true); assert.equal(f.jobs.size, 1);
 });
 
+test('a person on the page whose own session goes away during a call gets the answer for a job that does not exist', async t => {
+  const f = await page(t), id = await f.create('open', { executor: NEW }), query = f.ctx.get('sessionQuery'), filter = query.filterSessions;
+  const ask = (operation, args, target) => f.ctx.extend({ invocation: { peer: { principal: member }, signal: new AbortController().signal } }).extendedSchedules
+    .invoke(JSON.stringify({ operation, ownerSessionId: 'open', args: { id: target, expectedRevision: 1, operationId: `gone-${++serial}`, ...args } })).then(JSON.parse, ({ message, details }) => ({ refused: details.code, text: message }));
+  for (const [operation, args] of [['edit', { patch: { active: false } }], ['run', {}], ['cancel', {}], ['delete', {}]]) {
+    const answers = [];
+    for (const target of [id, 'extended-job-none']) {
+      f.scope(['open', 'shared']); query.filterSessions = async (...input) => { const rows = await filter(...input); f.scope(['shared']); return rows; };
+      answers.push(await ask(operation, args, target));
+    }
+    assert.equal(answers[0].refused, 'job-not-found', operation); assert.deepEqual(answers[0], answers[1]);
+  }
+  query.filterSessions = filter; assert.equal(f.jobs.get(id).revision, 1);
+});
+
 test('sixty-four people can write in one turn; with one more, nobody can tell who they all are', async t => {
   const f = await page(t), people = Array.from({ length: 65 }, (_, index) => f.request(String(100 + index), 'member'));
   assert.equal((await agentOf(f, ...people.slice(0, 64).map(byPerson)).create()).status, 'completed');

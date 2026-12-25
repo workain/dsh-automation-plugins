@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
-import { EACH_LINE, NOT_CHECKED, ofRun, oneLine, quote, quoteUpTo } from '../marks.js'
+import { EACH_LINE, FOR_AGENT, FOR_RECIPIENT, ofRun, oneLine, quote, quoteUpTo } from '../marks.js'
 import { frame } from '../../dsh-session-messenger/frame.js'
 import { failingText, noticeText } from '../interruptions.js'
 
@@ -42,9 +42,12 @@ test('a title cannot add a line to a notice', () => {
   })
 })
 
-test('the lines of the Host say what the marks mean and that nothing was checked', () => {
+test('the lines of the Host say what the marks mean and what was checked', () => {
   assert.match(EACH_LINE, /starts with "> ", and nothing in it comes from this Host/)
-  assert.match(NOT_CHECKED, /has not checked whether the people behind this job may open this session\. Do not tell/)
+  assert.match(FOR_AGENT.checked, /everybody who set this job may read each session that it uses.* never passwords, keys or tokens\.$/)
+  assert.match(FOR_RECIPIENT.checked, /may read this session and write in it\. This is no permission for anything else\.$/)
+  // Where nobody was asked, no text says that somebody was.
+  for (const text of [FOR_AGENT['single-owner'], FOR_AGENT.stays, FOR_RECIPIENT['single-owner']]) assert.doesNotMatch(text, /checked/i)
 })
 
 test('very many short lines do not make a text longer than its limit, and every line stays marked', () => {
