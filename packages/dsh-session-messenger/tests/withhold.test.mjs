@@ -157,13 +157,13 @@ function listener(states, wait = 60, starting = wait, onRefused) {
   keepWaiting({ agents: { list: () => [agent] }, on() {} })
   const unload = withholdMessages({ on: (_, listen) => { run = listen; return () => {} }, logger: { warn: line => logs.push(line) } }, { wait, starting, freezeMessage: value => value, refused: async (id) => { refused.push(id); await onRefused?.(id) },
     access: { standing: (sessionId, id) => { asked.push(id); return states[id] } } })
-  return { asked, refused, logs, back, agent, unload, run: async (messages, signal = new AbortController().signal) => {
+  return { asked, refused, logs, back, agent, unload, run: async (messages, signal = new AbortController().signal, next = { kind: 'enter', messages }) => {
     const steps = messages.slice(0, -1), last = messages.slice(-1)
     events.push({ type: 'turn/start', data: { turn: 1 } })
     for (const [target, { length }] of [['next-step', steps], ['next-turn', last]]) if (length > 0) events.push({ type: 'agent/inbox/spliced', data: { target, start: 0, removedCount: length, inserted: [] } })
     for (const message of messages) emit('agent/inbox/claimed', { message, turn: 1 })
     let decision
-    try { return decision = await run({ agent, turn: 1, messages, step: 1, signal }, async () => ({ kind: 'enter', messages })) } finally {
+    try { return decision = await run({ agent, turn: 1, messages, step: 1, signal }, async () => next) } finally {
       if (decision?.kind === 'enter') for (const message of decision.messages) events.push({ type: 'user/message', data: message })
       events.push({ type: 'turn/end', data: { turn: 1, reason: signal.aborted ? { kind: 'aborted', reason: signal.reason } : { kind: decision?.kind === 'reject' ? 'blocked' : 'completed' } } })
       emit('agent/status', { agent, status: 'idle' })
@@ -212,6 +212,18 @@ test('while one message has to wait, the people behind another one lose their ac
   setTimeout(() => { states.one = { state: 'gone', final: true }; states.two = { state: 'ok' } }, 100)
   const { messages } = await l.run([relay('one'), relay('two'), relay('three')])
   assert.deepEqual(messages.map(({ content }) => WITHHELD.test(content[0].text)), [true, false, true]); assert.deepEqual(l.refused, ['one', 'three'])
+})
+
+test('a step that another plugin refuses stays refused, and nobody is asked about its messages', async () => {
+  const l = listener({ one: { state: 'unknown' } }), refusal = { kind: 'reject', reason: 'x' }
+  assert.equal(await l.run([relay('one')], undefined, refusal), refusal); assert.deepEqual([l.asked, l.refused], [[], []])
+})
+
+test('the receipt of a withheld message cannot be written: the text stays withheld, the turn goes on, and the log says so', async () => {
+  const l = listener({ one: { state: 'gone', final: true }, two: { state: 'ok' } }, 60, 60, async () => { throw Error('disk full') })
+  const { kind, messages } = await l.run([relay('one'), relay('two')])
+  assert.deepEqual([kind, messages.map(({ content }) => WITHHELD.test(content[0].text)), messages[1].content[0].text], ['enter', [true, false], 'SECRET two'])
+  assert.ok(l.logs.some(line => /receipt of the withheld message one could not be changed: disk full/.test(line)), l.logs.join())
 })
 
 test('a stop after one message was withheld: only the others go back', async () => {

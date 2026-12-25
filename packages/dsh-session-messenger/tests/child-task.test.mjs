@@ -4,7 +4,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { FOREVER, startRealHost, until } from './real-host.mjs'
+import { FOREVER, startRealHost, until, untilStill } from './real-host.mjs'
 import { ADMIN, byPerson, createUserMessage, load, MEMBER, member, messenger, ORG } from './workain-host.mjs'
 
 const { setApprovalPolicy } = await load('@deepseek-ai/dsh-user-approval')
@@ -380,7 +380,10 @@ test('20 chains of ordinary sessions with a child at the end: at most twice the 
   for (const chain of chains) chain[4].followup(message(byPerson(member)))
   await until(() => chains.every(chain => h.events(chain[4], 'tool/call').length === 1)); open()
   // Each chain ends with a refusal, or at its first session.
-  await until(() => chains.every(chain => chain[0].status === 'running' || chain.some(agent => h.answers(agent, SEND).some(({ refused }) => refused))), 'the end of all chains')
+  const over = chain => chain[0].status === 'running' || chain.some(agent => h.answers(agent, SEND).some(({ refused }) => refused))
+  // The events of all sessions, and for each chain that goes on how many of its sessions have an answer.
+  const progress = () => `${chains.flat().reduce((sum, agent) => sum + h.events(agent).length, 0)} events; open chains: ${chains.flatMap((chain, index) => over(chain) ? [] : [`${index} (${chain.filter(agent => h.answers(agent, SEND).length > 0).length} of 4 sent)`]).join(', ') || 'none'}`
+  await untilStill(() => chains.every(over), progress, 'the end of all chains')
   const answers = at => chains.map(chain => reason(h.answers(chain[at], SEND)[0] ?? {}))
   assert.deepEqual([4, 3].map(at => [...new Set(answers(at))]), [['accepted'], ['running-limit']])
   assert.equal(chains.flat().filter(agent => agent.status !== 'idle').length, 40)
