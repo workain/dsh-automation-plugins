@@ -1,7 +1,7 @@
 // A message that waited, when the people behind it lost their access meanwhile. On dsh's own agent loop and an organization's Host.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { startRealHost, until, watchStop } from './real-host.mjs'
+import { startRealHost, until } from './real-host.mjs'
 import { keepWaiting } from '../keep.js'
 import { withholdMessages } from '../withhold.js'
 import { stoppedBy } from '../stopped.js'
@@ -48,10 +48,10 @@ for (const [what, options, line] of [
   ['was stopped', { policy: { ...LISTED, stoppedPeople: [MEMBER] } }, WITHHELD],
   ['is not a member any more', { policy: { members: { [ADMIN]: 'admin' } } }, WITHHELD],
   ['was not here for long', { files: { 'last-seen.json': { v: 1, ws: '3', since: Date.now() - 90 * DAY, seen: { [MEMBER]: Date.now() - 90 * DAY } } } }, null],
-]) test(`the sender's person ${what}: the text ${line ? 'is withheld' : 'arrives'}, and the person's own message comes after it`, async (t) => {
+]) test(`the sender's person ${what}: the text ${line ? 'is withheld' : 'arrives'}, and the person's own message comes before it`, async (t) => {
   const { h, a, first } = await waiting(t, options), start = Date.now()
   await wake(h, a)
-  const [, message, own] = read(h, a)
+  const [, own, message] = read(h, a)
   if (line) { assert.match(message, line); assert.ok(!message.includes('SECRET')) } else assert.match(message, /SECRET one/)
   assert.equal(own, 'go on'); assert.ok(Date.now() - start < 5000, 'nothing to wait for')
   assert.ok(!h.model.requests.some(({ messages }) => line && JSON.stringify(messages).includes('SECRET')))
@@ -63,10 +63,10 @@ test('a Host that does not know the people yet waits for them, and only a turn w
   const { h, a } = await waiting(t, { before: {}, policy: null })
   a.followup(say('go on', byPerson(admin)))
   await new Promise(resolve => { setTimeout(resolve, 700) })
-  assert.deepEqual([a.status, read(h, a).length], ['running', 1])
-  const c = await h.session('c'); c.followup(say('hello', byPerson(admin))); await until(() => ends(h, c) === 1); assert.equal(read(h, a).length, 1, 'the other one still waits')
+  assert.deepEqual([a.status, read(h, a).slice(1)], ['running', ['go on']], 'the person does not wait for this')
+  const c = await h.session('c'); c.followup(say('hello', byPerson(admin))); await until(() => ends(h, c) === 1); assert.equal(read(h, a).length, 2, 'the other one still waits')
   h.request(MEMBER, 'member'); await until(() => read(h, a).length === 3)
-  assert.match(read(h, a)[1], /SECRET one/)
+  assert.match(read(h, a)[2], /SECRET one/)
 })
 
 const short = text => /SECRET \w+/.exec(text)?.[0] ?? text
@@ -81,46 +81,46 @@ function hold(h, scope = now => ({ sessionIds: ['other'], fetchedAtMs: now })) {
 /** Wake `a` and wait until its turn has taken something. */
 const begin = async (h, a, text) => { const turns = h.events(a, 'turn/start').length; a.followup(say(text, byPerson(admin))); await until(() => h.events(a, 'turn/start').length > turns && a.inbox.nextStep.length === 0); await new Promise(resolve => { setTimeout(resolve, 100) }); assert.equal(a.status, 'running') }
 const press = async (a) => { a.cancel({ kind: 'user' }, { keepInbox: true }); await idle(a) }
-/** What the installed dsh did at each stop of a Host that `restart` stopped. */
-const seen = []
-/** What stays of a person's own waiting messages after a stop of the Host: all in a dsh that keeps the queue itself, else none. */
-const own = (...texts) => seen.at(-1) ? texts : []
 /** The Host after a stop. */
-async function restart(t, h, a) {
-  watchStop(a, seen); await h.stop()
+async function restart(t, h) {
+  await h.stop()
   const next = await startRealHost(t, { home: h.copy(), attached: h.own.sessionIds })
   return { h: next, a: await next.session('a', true) }
 }
 
 test('a stop while the turn waits: what it had taken goes back to the front, as often as it happens, and is read once', async (t) => {
-  let { h, a } = await waiting(t, { more: ['SECRET two'] }), queue = ['SECRET one', 'SECRET two']
+  let { h, a } = await waiting(t, { more: ['SECRET two'] })
+  const queue = ['SECRET one', 'SECRET two']
   hold(h)
   for (const text of ['go on', 'and now', 'again']) {
-    await begin(h, a, text); queue = [...queue, text]; await press(a)
+    // The person's message has its turn, and the one after it waits.
+    await begin(h, a, text); assert.equal(read(h, a).at(-1), text); await press(a)
     assert.deepEqual([pending(a), a.status, stoppedBy(a.session)], [[[], queue], 'idle', 'person'])
   }
-  // At a stop of the Host too. What the person wrote is still lost if no turn had taken it and dsh does not keep it (README).
+  // At a stop of the Host too.
   for (let i = 0; i < 2; i++) {
-    await begin(h, a, 'lost'); ({ h, a } = await restart(t, h, a)); queue = ['SECRET one', 'SECRET two', ...own(...queue.slice(2), 'lost')]
+    await begin(h, a, 'and then'); ({ h, a } = await restart(t, h))
     assert.deepEqual([pending(a), a.status], [[[], queue], 'idle']); hold(h)
   }
-  ;({ h, a } = await restart(t, h, a))
-  // The next turn acts for the people behind the message, as if nothing had happened.
-  h.play('a', [[SEND, { operationId: 'back', sessionId: 'b', message: 'x' }]], 'done')
-  const before = ends(h, a); a.followup(say('go on', byPerson(admin))); await until(() => ends(h, a) === before + queue.length + 1); await idle(a)
-  assert.deepEqual(read(h, a).slice(1).map(short), [...queue, 'go on'])
+  ;({ h, a } = await restart(t, h))
+  // The turn of the message acts for the people behind it, as if nothing had happened.
+  h.play('a', 'done', [[SEND, { operationId: 'back', sessionId: 'b', message: 'x' }]], 'done')
+  const before = ends(h, a); a.followup(say('go on', byPerson(admin))); await until(() => ends(h, a) === before + 3); await idle(a)
+  assert.deepEqual(read(h, a).slice(1).map(short), ['go on', 'and now', 'again', 'and then', 'and then', 'go on', 'SECRET one', 'SECRET two'])
   const row = [...h.table('receipts').entries()].map(([, value]) => value).find(({ sender }) => sender === 'a')
   assert.deepEqual(row.actors.map(({ subjectId }) => subjectId), [MEMBER])
-  ;({ h, a } = await restart(t, h, a)); assert.deepEqual(pending(a), [[], []], 'what was read does not come back')
+  ;({ h, a } = await restart(t, h)); assert.deepEqual(pending(a), [[], []], 'what was read does not come back')
 })
 
 test("a person's own message that the turn had taken with it goes back too, each to its own queue", async (t) => {
   let { h, a } = await waiting(t)
-  hold(h); a.send(say('mine', byPerson(admin)), 'next-step', false)
+  // The person writes into the next step (steer), so the same turn takes that and the first message that waits.
+  const steer = async (text) => { const turns = h.events(a, 'turn/start').length; a.steer(say(text, byPerson(admin))); await until(() => h.events(a, 'turn/start').length > turns && a.inbox.nextStep.length === 0); await new Promise(resolve => { setTimeout(resolve, 100) }); assert.equal(a.status, 'running') }
+  hold(h)
   // One of another plugin stays lost as before: it looks itself whether its prompt ran.
   a.send(say('of a timer', { kind: 'schedule' }), 'next-step', false)
-  await begin(h, a, 'go on'); await press(a); assert.deepEqual(pending(a), [['mine'], ['SECRET one', 'go on']])
-  await begin(h, a, 'more'); ({ h, a } = await restart(t, h, a)); assert.deepEqual(pending(a), [['mine'], ['SECRET one', ...own('go on', 'more')]])
+  await steer('mine'); await press(a); assert.deepEqual(pending(a), [['mine'], ['SECRET one']])
+  await steer('more'); ({ h, a } = await restart(t, h)); assert.deepEqual(pending(a), [['mine', 'more'], ['SECRET one']])
 })
 
 test('an archive that stops the session drops what the turn had taken, like the rest of the queue', async (t) => {
@@ -134,7 +134,7 @@ test('the plugin is unloaded first, and then the Host stops: nothing that the tu
   let { h, a } = await waiting(t)
   hold(h); await begin(h, a, 'go on'); await h.plugin.dispose(); await new Promise(resolve => { setTimeout(resolve, 300) })
   assert.equal(a.status, 'running')
-  ;({ h, a } = await restart(t, h, a)); assert.deepEqual(pending(a), [[], ['SECRET one', ...own('go on')]])
+  ;({ h, a } = await restart(t, h)); assert.deepEqual(pending(a), [[], ['SECRET one']])
 })
 
 for (const [what, scope] of [
@@ -144,10 +144,10 @@ for (const [what, scope] of [
   const { h, a, first } = await waiting(t), release = hold(h, scope)
   a.followup(say('go on', byPerson(admin)))
   await new Promise(resolve => { setTimeout(resolve, 700) })
-  assert.deepEqual([a.status, read(h, a).length], ['running', 1])
+  assert.deepEqual([a.status, read(h, a).slice(1)], ['running', ['go on']], 'the person does not wait for this')
   release()
   await until(() => read(h, a).length === 3); await idle(a)
-  assert.match(read(h, a)[1], /SECRET one/)
+  assert.match(read(h, a)[2], /SECRET one/)
   assert.equal([...h.table('receipts').entries()].map(([, value]) => value).find(({ messageId }) => messageId === first.receipt.messageId).status, 'accepted')
 })
 

@@ -13,7 +13,7 @@ import { keepWaiting } from './keep.js'
 import { createLifecycleService } from './lifecycle.js'
 import { noticeOldTimers } from './notice.js'
 import { guardEdits, nameSetters } from './schedules.js'
-import { noteStop } from './stopped.js'
+import { noteStop, personFirst } from './stopped.js'
 import { withholdMessages } from './withhold.js'
 
 export const name = 'workspace-session-messenger'
@@ -91,6 +91,7 @@ export async function apply(ctx, config) {
         for (const [key, row] of receipts.entries()) if (row.messageId === messageId) await receipts.put(key, { ...row, status: 'rejected', reason: 'admission-changed-before-enqueue' })
       } }))
       disposers.push(noteStop(ctx, { createUserMessage, aboveOf: children.above }))
+      disposers.push(personFirst(ctx))
       disposers.push(noticeOldTimers(ctx, { hostType, readTurnState, recordsSetters, createUserMessage }))
       disposers.push(nameSetters(ctx, { access, hostType, freezeMessage }))
       disposers.push(guardEdits(ctx, { access }))
