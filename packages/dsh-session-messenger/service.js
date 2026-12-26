@@ -88,7 +88,7 @@ export function createMessagingService(ctx, { table, createUserMessage, freezeMe
         const { header, inheritedEventCount, events } = seen
         if (lies(seen.projections?.values?.inbox?.['next-turn'] ?? [], row)) found = stoppedBy({ header, inheritedEventCount, snapshotEvents: from => events.slice(from) }) ? 'stopped' : 'idle'
       } finally { seen[Symbol.dispose]() }
-    } catch { signal?.throwIfAborted() }
+    } catch { /* Nothing is claimed then. A call that was cancelled ends at the next check of its caller. */ }
     // Somebody may have opened it meanwhile.
     target = ctx.agents.get(row.target)
     return target ? inLive(target) : found
@@ -130,7 +130,7 @@ export function createMessagingService(ctx, { table, createUserMessage, freezeMe
       workspaceId: row.workspaceId, status: row.status === 'reserved' ? 'unknown' : row.status,
       duplicate, depth: row.depth, ...(row.replyTo ? { replyTo: row.replyTo } : {}),
       ...(row.reason ? { reason: row.reason } : {}), ...(waits ? { waiting: true } : {}),
-      note: waits === 'idle' ? 'Durably accepted, but the recipient has not read this yet and does not work now, for example because dsh was restarted. The message waits there and is read when the next turn starts in that session. That is not yours to start: do not send it again, send nothing else to wake that session, and do not wait for an answer; if you need one, say so to a person.' : waits ? 'Durably accepted, but somebody stopped the recipient, so this did not start it. The message waits there, normally until a person writes in that session. Do not send it again and do not wait for an answer; if you need one, say so to a person.' : row.status === 'accepted' ? 'Durably accepted by the target inbox; not proof of reading or an answer. An answer would arrive as a new message.' : row.status === 'rejected' ? 'The recipient did not get this message, because something changed before it was read. If it still makes sense, send it once more with a new operationId.' : 'Do not resend with a new operationId. The outcome may be unknown; reuse this operationId only to read its receipt.' }
+      note: waits === 'idle' ? 'Durably accepted, but the recipient has not read this yet, and no turn runs there now. The message waits there and is read when the next turn starts in that session. If its history is just being compacted, dsh may start that turn by itself afterwards; if dsh was restarted, a person starts it. In both cases it is not yours to start: do not send it again, send nothing else to wake that session, and do not wait for an answer; if you need one, say so to a person.' : waits ? 'Durably accepted, but somebody stopped the recipient, so this did not start it. The message waits there, normally until a person writes in that session. Do not send it again and do not wait for an answer; if you need one, say so to a person.' : row.status === 'accepted' ? 'Durably accepted by the target inbox; not proof of reading or an answer. An answer would arrive as a new message.' : row.status === 'rejected' ? 'The recipient did not get this message, because something changed before it was read. If it still makes sense, send it once more with a new operationId.' : 'Do not resend with a new operationId. The outcome may be unknown; reuse this operationId only to read its receipt.' }
   }
 
   async function save(key, row) {

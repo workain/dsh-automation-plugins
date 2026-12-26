@@ -1,7 +1,7 @@
 // Messages that wait in a session when its Host stops or goes to sleep, on dsh's own agent loop and its log on disk.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { FOREVER, startRealHost, until } from './real-host.mjs'
+import { FOREVER, keepsQueue, startRealHost, until } from './real-host.mjs'
 import { stoppedBy } from '../stopped.js'
 import { keepWaiting, takenBy } from '../keep.js'
 import * as copy from '../keep.js?copy'
@@ -87,7 +87,7 @@ test('a repeated call after a stop of the Host says as long as the message waits
     h.play('b', [[SEND, { operationId: `op-${to}`, sessionId: to, message: `for ${to}` }]], 'done'); b.followup(say('x'))
     await until(() => h.answers(b, SEND).length > before && b.status === 'idle')
     const { status, duplicate, waiting, note } = h.answers(b, SEND).at(-1)
-    return [status, duplicate, waiting, /somebody stopped/.test(note) ? 'stopped' : /does not work now/.test(note) ? 'idle' : 'plain']
+    return [status, duplicate, waiting, /somebody stopped/.test(note) ? 'stopped' : /no turn runs there now/.test(note) ? 'idle' : 'plain']
   }
   // `a` is stopped by a person. `c` works when the Host stops, and nobody stopped it.
   const c = await h.session('c')
@@ -106,6 +106,21 @@ test('a repeated call after a stop of the Host says as long as the message waits
   await h.stop()
   h = await start(t, { home: h.copy(), attached: h.own.sessionIds }); b = await h.session('b', true)
   assert.deepEqual(await send('a'), ['accepted', true, undefined, 'plain'], 'read, and not loaded')
+})
+
+test('a repeated call while the history of the recipient is compacted by hand: the message waits, and dsh starts the turn itself', async (t) => {
+  const SEND = 'send_session_message', h = await start(t), a = await h.session('a'), b = await h.session('b'), done = Promise.withResolvers()
+  const send = async () => {
+    const before = h.answers(b, SEND).length
+    h.play('b', [[SEND, { operationId: 'one', sessionId: 'a', message: 'text' }]], 'done'); b.followup(say('x'))
+    await until(() => h.answers(b, SEND).length > before && b.status === 'idle'); return h.answers(b, SEND).at(-1)
+  }
+  // What dsh runs such a compaction in.
+  const compaction = a.runMaintenance(() => done.promise); await send()
+  const { waiting, note } = await send(); assert.deepEqual([a.status, waiting], ['idle', true])
+  assert.match(note, /If its history is just being compacted, dsh may start that turn by itself afterwards; if dsh was restarted, a person starts it\. In both cases it is not yours to start/)
+  done.resolve(); await compaction; await until(() => count(h, a, 'turn/end') === 1); await idle(a)
+  assert.deepEqual([taken(h, a).length, (await send()).waiting], [1, undefined], 'read without anybody doing something')
 })
 
 /** A member's message waits in session `a` on a Host that was started again, and `a` is not open. `reads` lists whose log was read, `during` runs after a read. */
@@ -331,9 +346,11 @@ test('an archived session keeps its messages, and none of them runs', async (t) 
 })
 
 test('messages of others are left to dsh', async (t) => {
-  let h = await start(t), a = await h.session('a')
+  const seen = []
+  let h = await start(t, { mount: keepsQueue(seen) }), a = await h.session('a')
   a.send(say('of a person'), 'next-turn', false); wait(a, 'waits'); a.send(say('of another plugin', { kind: 'agent-message', form: 'relay', senderSessionId: 'b' }), 'next-turn', false)
-  ;({ h, a } = await again(t, h)); assert.deepEqual(pending(a), ['waits'])
+  ;({ h, a } = await again(t, h)); assert.equal(seen.length, 1)
+  assert.deepEqual(pending(a), seen[0] ? ['of a person', 'waits', 'of another plugin'] : ['waits'])
 })
 
 for (const [when, change] of Object.entries({
@@ -363,10 +380,11 @@ test('a dsh that keeps the queue itself: nothing is put in again', async (t) => 
 })
 
 test('a dsh without the signal: nothing is put back, and the log says it once', async (t) => {
-  const LINE = /does not show when it closes a session/
-  let h = await start(t, { mount: (ctx) => { ctx.on('agent/created', ({ agent }) => { delete agent.lifetimeSignal }) } }), a = await h.session('a'); await h.session('b')
+  const LINE = /does not show when it closes a session/, seen = []
+  let h = await start(t, { mount: (ctx) => { keepsQueue(seen)(ctx); ctx.on('agent/created', ({ agent }) => { delete agent.lifetimeSignal }) } }), a = await h.session('a'); await h.session('b')
   wait(a, 'one'); assert.equal(h.logs.filter(line => LINE.test(line)).length, 1)
-  ;({ h, a } = await again(t, h)); assert.deepEqual(pending(a), []); assert.ok(!h.logs.some(line => LINE.test(line)))
+  ;({ h, a } = await again(t, h)); assert.equal(seen.length, 2)
+  assert.deepEqual(pending(a), seen[0] ? ['one'] : [], 'as this dsh leaves it'); assert.ok(!h.logs.some(line => LINE.test(line)))
 })
 
 for (const [what, meta, kept] of [['an ordinary session', {}, ['waits']], ['a subagent', { origin: 'subagent' }, []]]) test(`${what}: closed on purpose its queue ends, and at a stop of the Host ${kept.length ? 'it stays' : 'it ends too'}`, async (t) => {

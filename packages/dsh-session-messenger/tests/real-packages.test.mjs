@@ -435,6 +435,8 @@ for (const [name, get] of Object.entries(SCHEDULERS)) test(`contract: ${name} qu
   const queued = () => h.events(a, 'agent/inbox/spliced').flatMap(({ data }) => data.inserted.filter(({ source }) => source.kind === 'schedule')
     .map(({ source, content }) => [data.target, content[0].text.split('\n')[0], Object.keys(source).join()]))
   const NOTE = ['next-step', '[SCHEDULE CHANGE]', 'kind']
+  // A dsh that records who sets a schedule says so in each reminder.
+  const FIELDS = schedule.recordsSetters === true ? 'kind,setBy' : 'kind'
   const repeated = [await make({ kind: 'every', every_seconds: 60 }, 'one'), await make({ kind: 'every', every_seconds: 60 }, 'two')]
   await until(() => a.inbox.nextStep.length === 2, 'the notes')
   assert.deepEqual(queued(), [NOTE, NOTE]); assert.equal(a.status, 'idle', 'a note starts nothing')
@@ -456,17 +458,18 @@ for (const [name, get] of Object.entries(SCHEDULERS)) test(`contract: ${name} qu
     Date.now = () => system() + ms
     // A new one makes the scheduler look at what is due.
     await make({ kind: 'after', after_seconds: 3600 }, title); await turns(h, a, turn)
-    // This build says nothing about who set them, and creating them again would not help.
-    assert.deepEqual(h.answers(a, 'send_session_message').at(-1), { refused: 'Session access: timer-host-too-old' })
+    // No session set them here. A dsh that does not record who sets a timer cannot say so, and creating them again would not help there.
+    const { refused } = h.answers(a, 'send_session_message').at(-1)
+    assert.match(refused, schedule.recordsSetters === true ? /^Session access: timer-set-by-no-person\b/ : /^Session access: timer-host-too-old$/)
     assert.deepEqual(from(h, a, 'session-messenger-notice'), [])
   }
   // Both schedules are due: one message for both, in a turn of its own, which is a schedule's turn.
   await fires(61000, 'three', 3)
-  assert.deepEqual(queued().filter(([target]) => target === 'next-turn'), [['next-turn', '[SCHEDULE REMINDER BATCH]', 'kind']])
+  assert.deepEqual(queued().filter(([target]) => target === 'next-turn'), [['next-turn', '[SCHEDULE REMINDER BATCH]', FIELDS]])
   // And a single one.
   for (const { id } of repeated) await schedule.edit({ id, action: 'delete' }, 'b')
   await fires(3700000, 'four', 4)
-  assert.deepEqual(queued().filter(([target]) => target === 'next-turn').at(-1), ['next-turn', '[SCHEDULE REMINDER]', 'kind'])
+  assert.deepEqual(queued().filter(([target]) => target === 'next-turn').at(-1), ['next-turn', '[SCHEDULE REMINDER]', FIELDS])
   assert.ok(queued().every(([target, first]) => (target === 'next-step') === (first === '[SCHEDULE CHANGE]')))
 })
 

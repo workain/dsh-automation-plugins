@@ -10,7 +10,7 @@ import { pathToFileURL } from 'node:url'
 import { FOREVER, startRealHost, until } from './real-host.mjs'
 import { ADMIN, admin, byPerson, createUserMessage, load, MEMBER, member, ORG } from './workain-host.mjs'
 
-const { appendPluginRecord } = await load('@deepseek-ai/dsh-session')
+const { appendPluginRecord } = await load('@deepseek-ai/dsh-session'), { z } = await load('zod')
 const KEY = 'workainSession/origin', RECORD = 'plugin:workain-session-messenger/origin'
 const OWNER = { kind: 'user' }, CREATE = 'create_workspace_session', SEND = 'send_session_message', ARCHIVE = 'archive_workspace_session'
 const start = (t, options = {}) => startRealHost(t, { tenancy: false, permissions: true, ...options })
@@ -294,20 +294,32 @@ for (const [name, get] of Object.entries(CLOCKS)) for (const kind of ['new', 'ne
   assert.deepEqual(source.setBy, schedule.recordsSetters === true ? [{ sessionId: 'a', turn: 1 }] : undefined)
   assert.equal(opened.length, 1)
 })
-for (const setBy of [[{ sessionId: 'a', turn: 1 }], [{ principal: admin }], undefined]) test(`the same for a session that an extended schedule opened, ${setBy ? `set by ${setBy[0].principal ? 'a person' : 'an agent'}` : 'without a record of who set it'}`, async (t) => {
-  const { createExecutors } = await import(new URL('executors.js', SCHEDULES)), { guard } = await import(new URL('tests/one-person.mjs', SCHEDULES)), h = await organization(t, { presets: { main: false } }), a = await h.session('a')
+/** The run of an extended schedule. `check` makes its check of the setters' rights; without one it is the real check of an organization's Host. */
+async function extendedRun(t, setBy, check) {
+  const { createExecutors } = await import(new URL('executors.js', SCHEDULES)), { createReaders } = await import(new URL('readers.js', SCHEDULES)), h = await organization(t, { presets: { main: false } }), a = await h.session('a')
   h.play('a', 'done'); a.followup(message(byPerson(admin))); await until(() => h.events(a, 'turn/end').length === 1 && a.status === 'idle')
   h.ctx.agentPresets.mount = async () => {}
   const route = { provider: 'played', model: 'played' }, seen = [], ok = async () => {}
-  // The real executor. Stand-ins are the parts that ask the plugin's own storage and settings, and its check of the setters' rights.
-  const executors = createExecutors(h.ctx, { assertScope: ok, assertAdmission: ok, resolveAgent: async id => ({ agent: h.agents.get(id) }), recordUpdate: ok, requestChanged() {}, guardOf: () => guard,
+  // The real executor. Stand-ins are the parts that ask the plugin's own storage and settings.
+  const executors = createExecutors(h.ctx, { assertScope: ok, assertAdmission: ok, resolveAgent: async id => ({ agent: h.agents.get(id) }), recordUpdate: ok, requestChanged() {}, guardOf: () => guard ??= check?.() ?? createReaders(h.ctx, { hostType: () => 'tenancy', z }).of(job, { setBy: setBy ?? [] }),
     workerReady: async () => ({ tools: true, maxSteps: true, maxOutputTokens: true, preStepGates: true, scheduledTurn: true }), readModelPolicy: async () => ({ enabled: true, routes: [route] }), resolveCwd: async () => h.own.path,
     async bindWorker(agent) { seen.push(agent.id); h.model.roots.add(agent.id); h.own.sessionIds.push(agent.id); h.play(agent.id, ...TRIES()); return { async dispose() {} } } })
-  const job = { id: 'job-1', ownerSessionId: 'a', title: 'x', instruction: 'x', executor: { kind: 'new', agentPreset: 'main', ...route }, context: { sessionIds: ['a'], maxEvents: 2, maxChars: 1000 },
+  let guard
+  const job = { id: 'job-1', ownerSessionId: 'a', workspaceId: 'workspace-1', actions: [], report: {}, title: 'x', instruction: 'x', executor: { kind: 'new', agentPreset: 'main', ...route }, context: { sessionIds: ['a'], maxEvents: 2, maxChars: 1000 },
     limits: { timeoutSeconds: 30, maxSteps: 9, maxOutputTokens: 128, cooldownSeconds: 60 }, cursorBySession: {} }
-  await executors.start(job, { id: 'run-1' }, { text: 'UNTRUSTED x', watermarks: {}, cursorBySession: {} }, undefined, setBy && { setBy })
+  t.after(() => executors.close())
+  return { h, seen, run: () => executors.start(job, { id: 'run-1' }, { text: 'UNTRUSTED x', watermarks: {}, cursorBySession: {} }, undefined, setBy && { setBy }) }
+}
+// Without a record the real check refuses. Older versions of the extended schedules did not check, so such a session can exist.
+for (const [what, setBy, check] of [['set by an agent', [{ sessionId: 'a', turn: 1 }]], ['set by a person', [{ principal: admin }]],
+  ['without a record of who set it, by a version that does not check', undefined, () => ({ basis: 'single-owner', assert() {}, async verify() {} })]]) test(`the same for a session that an extended schedule opened, ${what}`, async (t) => {
+  const { h, seen, run } = await extendedRun(t, setBy, check); await run()
   const agent = await nothingMade(h, seen[0])
   const [{ data: { source } }] = h.events(agent, 'user/message').filter(event => event.data.source.kind === 'extended-schedule')
   assert.deepEqual(source.setBy, setBy ?? [])
-  await executors.close()
+})
+test('an extended schedule without a record of who set it opens no session on an organization\'s Host', async (t) => {
+  const { h, seen, run } = await extendedRun(t), made = h.calls.create.length
+  await assert.rejects(run(), { code: 'run-refused', refusal: 'setter-unknown' })
+  assert.deepEqual([seen, h.calls.create.length, h.agents.get('a').status], [[], made, 'idle'])
 })
