@@ -219,7 +219,7 @@ function remove(state, entries) {
 /** When the message arrived in the queue, or when it was read if the log does not show that. */
 const arrival = (state, id, time) => seen(state, id)?.time ?? (turnNumber(time) ? time : 0)
 
-/** What newer builds of dsh add to their words: from there on each line of the agent's text is marked (dsh, packages/subagent/subagent/src/agent-words.ts at 180059e3). */
+/** What dsh (from build 60) adds to its words: from there on each line of the agent's text is marked (dsh, packages/subagent/subagent/src/agent-words.ts at 180059e3). */
 const MARKS = 'Lines that start with "> " are that agent\'s own words, and the Host has checked nothing in them.'
 /** What dsh also takes for the end of a line. It leaves only "\n" in a marked text. */
 const OTHER_END = /[\r\v\f\u001c-\u001e\u0085\u2028\u2029]/
@@ -230,16 +230,12 @@ export function marked(text) {
   return true
 }
 /**
- * Whether dsh put this subagent's text into words of its own, in one of the two forms that it has. In the older one these words are a
- * block, and the agent's text follows in others. In the newer one the marked text stands in the same block, which ends early only before something
- * that is not text.
+ * Whether dsh put this subagent's text into words of its own: the marked text stands behind them in the same block, which ends early only
+ * before something that is not text.
  */
 function framed([first, ...rest], name) {
-  const words = `Agent ${name} sent a message: `
-  if (first?.type !== 'text' || typeof first.text !== 'string') return false
-  if (first.text === words) return rest.length > 0
-  const start = `${words}${MARKS}\n`
-  if (!first.text.startsWith(start)) return false
+  const start = `Agent ${name} sent a message: ${MARKS}\n`
+  if (first?.type !== 'text' || typeof first.text !== 'string' || !first.text.startsWith(start)) return false
   const own = first.text.slice(start.length)
   return (own === '' ? rest.length > 0 && rest[0]?.type !== 'text' : marked(own)) && rest.every(block => block?.type !== 'text' || (typeof block.text === 'string' && marked(block.text)))
 }
@@ -337,7 +333,7 @@ function closeCall(state, test, isError, meta) {
 
 export const turnStateDefinition = {
   key: 'workspaceSessionMessengerTurn',
-  stateVersion: 9,
+  stateVersion: 10,
   init: (header, inherited = 0) => ({ ...idle, session: { id: header?.id ?? null, inherited }, work: [], queue: { 'next-turn': [], 'next-step': [] }, taken: [], removed: [], untraced: null, fired: [], kept: [],
     owner: { writer: null, local: false, webhook: null, via: null } }),
   apply(state, event) {

@@ -49,6 +49,8 @@ async function memberWrites(h, to = h.a) {
   for (const [key, row] of h.table('receipts').entries()) await h.table('receipts').put(key, { ...row, createdAt: 1 + row.createdAt - 120000 })
 }
 
+/** What dsh puts before a subagent's marked lines, in the same block. */
+const WORDS = name => `Agent ${name} sent a message: Lines that start with "> " are that agent's own words, and the Host has checked nothing in them.\n`
 let ids = 0
 const call = (agent, id, name) => { agent.session.append('tool/call', { turn: 1, step: 1, callId: id, name, arguments: '{}' }) }
 const result = (agent, id, { meta, isError = false } = {}) => {
@@ -91,7 +93,7 @@ const SUBAGENT = {
   },
   queue(session, message) { session.append('agent/inbox/spliced', { target: 'next-turn', start: 0, inserted: [message] }) },
   /** What dsh's `send_message` puts into the parent's queue. */
-  progress(h, agent, id, { first = `Agent ${SUBAGENT.names.get(id)} sent a message: `, blocks = [first, 'half done'], source = {} } = {}) {
+  progress(h, agent, id, { first = WORDS(SUBAGENT.names.get(id)), blocks = [`${first}> half done\n`], source = {} } = {}) {
     const message = createUserMessage({ content: blocks.map(value => ({ type: 'text', text: value })), source: { kind: 'agent-message', form: 'relay', senderSessionId: id, ...source } })
     agent.session.append('agent/inbox/spliced', { target: 'next-step', start: 0, inserted: [message] })
     return message
@@ -697,12 +699,10 @@ test('progress counts for the request, like the end of the subagent', async (t) 
   assert.deepEqual([row.rootTurns, row.counted], [[own], true])
 })
 
-/** What newer builds of dsh put before a subagent's marked lines, in the same block. */
-const NEW = name => `Agent ${name} sent a message: Lines that start with "> " are that agent's own words, and the Host has checked nothing in them.\n`
-test('progress in the form of newer dsh builds: only dsh\'s exact words with nothing but marked lines after them are traced', async (t) => {
+test('progress: only dsh\'s exact words with nothing but marked lines after them are traced', async (t) => {
   const h = await ready(t), IMAGE = { type: 'image', mimeType: 'image/png', data: 'x' }, block = text => ({ type: 'text', text })
   const reads = async (content, change = message => message) => {
-    await memberWrites(h); const id = SUBAGENT.start(h, h.a), words = NEW(SUBAGENT.names.get(id))
+    await memberWrites(h); const id = SUBAGENT.start(h, h.a), words = WORDS(SUBAGENT.names.get(id))
     const message = createUserMessage({ content: content(words).map(value => typeof value === 'string' ? block(value) : value), source: { kind: 'agent-message', form: 'relay', senderSessionId: id } })
     h.a.session.append('agent/inbox/spliced', { target: 'next-step', start: 0, inserted: [message] }); h.turn(h.a, change(message))
   }
@@ -717,7 +717,7 @@ test('progress in the form of newer dsh builds: only dsh\'s exact words with not
     'an empty line at the end': w => [`${w}> x\n\n`], 'a second block without marks': w => [`${w}> x\n`, 'y'], 'text after an image without marks': w => [w, IMAGE, 'y\n'], 'a changed explanation': w => [`${w.replace('nothing', 'something')}> x\n`],
     'the words twice': w => [`${w}${w}> x\n`], 'something before the words': w => [` ${w}> x\n`],
     // As long as the part of the words that begins with the mark that they explain.
-    'something of a chosen length before the words': w => [`${'x'.repeat(w.length - w.indexOf('> " are'))}${w}> x\n`], 'another name': () => [`${NEW('agent-0')}> x\n`], 'an image before the words': w => [IMAGE, `${w}> x\n`],
+    'something of a chosen length before the words': w => [`${'x'.repeat(w.length - w.indexOf('> " are'))}${w}> x\n`], 'another name': () => [`${WORDS('agent-0')}> x\n`], 'an image before the words': w => [IMAGE, `${w}> x\n`],
     'marked text in a block of its own right after the words': w => [w, '> x\n'], 'the old words with the marks in a block of their own': w => [w.trimEnd(), '> x\n'],
   })) { await reads(content); await lost(h, h.a, SUBAGENT, what, ROW) }
   await reads(w => [`${w}> x\n`], (message) => {
@@ -733,14 +733,15 @@ test('progress that is not traced: list only, and the log says why', async (t) =
     'a name in the text only': [ROW, () => { const id = SUBAGENT.start(h, h.a); h.turn(h.a, SUBAGENT.progress(h, h.a, id, { source: { senderSessionId: 'b' } })) }],
     'all in one block, as dsh-extended-schedules writes it': [ROW, () => { const id = SUBAGENT.start(h, h.a); h.turn(h.a, SUBAGENT.progress(h, h.a, id, { blocks: ['[Scheduled agent notification] x'] })) }],
     'dsh\'s words and the text in one block': [ROW, () => { const id = SUBAGENT.start(h, h.a); h.turn(h.a, SUBAGENT.progress(h, h.a, id, { blocks: [`Agent ${SUBAGENT.names.get(id)} sent a message: x`] })) }],
-    'the words of dsh alone, as after somebody edited it in the queue': [ROW, () => { const id = SUBAGENT.start(h, h.a); h.turn(h.a, SUBAGENT.progress(h, h.a, id, { blocks: [`Agent ${SUBAGENT.names.get(id)} sent a message: `] })) }],
-    'other words': [ROW, () => { const id = SUBAGENT.start(h, h.a); h.turn(h.a, SUBAGENT.progress(h, h.a, id, { first: `Agent ${SUBAGENT.names.get(id)} wrote: ` })) }],
-    'the name of another subagent': [ROW, () => { const other = SUBAGENT.names.get(SUBAGENT.start(h, h.a)); reports(h, h.a, {}, { first: `Agent ${other} sent a message: ` }) }],
-    'words around it': [ROW, () => { reports(h, h.a, { name: 'x' }, { first: 'Note. Agent x sent a message: ' }) }],
+    'the form of dsh before build 60, its words in a block of their own': [ROW, () => { const id = SUBAGENT.start(h, h.a); h.turn(h.a, SUBAGENT.progress(h, h.a, id, { blocks: [`Agent ${SUBAGENT.names.get(id)} sent a message: `, 'half done'] })) }],
+    'the words of dsh alone, as after somebody edited it in the queue': [ROW, () => { const id = SUBAGENT.start(h, h.a); h.turn(h.a, SUBAGENT.progress(h, h.a, id, { blocks: [WORDS(SUBAGENT.names.get(id))] })) }],
+    'other words': [ROW, () => { const id = SUBAGENT.start(h, h.a); h.turn(h.a, SUBAGENT.progress(h, h.a, id, { first: WORDS(SUBAGENT.names.get(id)).replace('sent a message', 'wrote') })) }],
+    'the name of another subagent': [ROW, () => { const other = SUBAGENT.names.get(SUBAGENT.start(h, h.a)); reports(h, h.a, {}, { first: WORDS(other) }) }],
+    'words around it': [ROW, () => { reports(h, h.a, { name: 'x' }, { first: `Note. ${WORDS('x')}` }) }],
     'no name in the record': [ROW, () => { reports(h, h.a, { name: null, says: 'agent-0' }) }],
     'marked as queued by a plugin': [ROW, () => { reports(h, h.a, {}, { source: { via: 'agent' } }) }],
     'rewritten in the queue, dsh\'s first block kept': [ROW, () => {
-      const id = SUBAGENT.start(h, h.a), message = SUBAGENT.progress(h, h.a, id), edited = { ...message, content: [message.content[0], { type: 'text', text: 'something else' }] }
+      const id = SUBAGENT.start(h, h.a), message = SUBAGENT.progress(h, h.a, id), edited = rewritten(message)
       h.a.session.append('agent/inbox/spliced', { target: 'next-step', start: 0, inserted: [edited] }); h.turn(h.a, edited)
     }],
     'a child that the tool did not start': [START, () => { reports(h, h.a, { says: 'agent-0' }) }],
@@ -835,7 +836,8 @@ const WAITS = {
   message: (h, id) => SUBAGENT.progress(h, h.a, id),
   end: (h, id) => { splice(h.a, 'next-step', 0, 0, [text('Background subagent agent-1 finished.', { kind: 'subagent-settled', form: 'notice', summary: 's', stopReason: 'end', senderSessionId: id })]) },
 }
-const rewritten = message => ({ ...message, content: [message.content[0], { type: 'text', text: 'something else' }] })
+/** Still in dsh's form, so only the queue shows that somebody changed it. */
+const rewritten = message => ({ ...message, content: [message.content[0], { type: 'text', text: '> something else\n' }] })
 const TRACED = [['ok', `person ${ADMIN}`, 'subagent'], []], UNTRACED = [LOST, [ROW]]
 /** A subagent of the admin's turn writes, `steps` happen to its message in the queue, and a turn reads it. */
 async function waited(t, steps) {
@@ -871,7 +873,7 @@ for (const count of [0, 255, 256, 300]) test(`a rewritten subagent message is ne
 
 test('waiting messages of subagents are not forgotten, however long the queue is', async (t) => {
   const h = await ready(t), id = SUBAGENT.start(h, h.a)
-  const all = Array.from({ length: 400 }, () => createUserMessage({ content: [`Agent ${SUBAGENT.names.get(id)} sent a message: `, 'x'].map(value => ({ type: 'text', text: value })), source: { kind: 'agent-message', form: 'relay', senderSessionId: id } }))
+  const all = Array.from({ length: 400 }, () => createUserMessage({ content: [{ type: 'text', text: `${WORDS(SUBAGENT.names.get(id))}> x\n` }], source: { kind: 'agent-message', form: 'relay', senderSessionId: id } }))
   for (const [index, message] of all.entries()) splice(h.a, 'next-turn', index, 0, [message])
   const edited = rewritten(all[1]); splice(h.a, 'next-turn', 1, 1, [edited])
   for (const [message, expected] of [[all[0], TRACED], [edited, UNTRACED]]) {
