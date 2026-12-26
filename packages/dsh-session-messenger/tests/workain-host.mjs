@@ -112,11 +112,11 @@ export async function startHost(t, { tenancy = true, settle = true, entries, con
   }
   if (!stack) {
     ctx.provide('agents', { get: id => agents.get(id) })
-    // Stand-ins: one permission preset, which every session has. real-host.mjs can mount dsh's own.
-    const overrideOf = session => session.snapshotEvents().findLast(({ type }) => type === 'approval/policy')?.data.policy, preset = { sandbox: 'danger-full-access', approval: 'ask' }
+    // Stand-ins: one permission preset, which every session has and which has no folder. real-host.mjs can mount dsh's own.
+    const overrideOf = session => session.snapshotEvents().findLast(({ type }) => type === 'approval/policy')?.data.policy, preset = { sandbox: 'read-only', approval: 'ask' }
     ctx.provide('approval', { overrideOf })
     ctx.provide('sandboxPolicy', { resolve: () => ({ mode: preset.sandbox, workspaceRoot: own.path }) })
-    ctx.provide('permissionPresets', { resolve: () => preset, set() {}, current: session => overrideOf(session) === undefined ? 'full' : 'custom' })
+    ctx.provide('permissionPresets', { resolve: () => preset, set() {}, current: session => overrideOf(session) === undefined ? 'reading' : 'custom' })
   }
   ctx.provide('workspaceRegistry', { list: () => workspaces, get: id => workspaces.find(item => item.id === id), archivedSessionIds: archived, pinnedSessionIds: [],
     // As in dsh: one operation at a time, a refusal while something works, and with `stopActivity` first the archive and then the stop.

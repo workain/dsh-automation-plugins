@@ -78,13 +78,16 @@ export function createChildren(ctx, { operations, rowOf, recordOf, readTurnState
   /**
    * The permissions that a child of this session gets, and any other session that it creates with a task, or without a person if an agent
    * created this one: its creator's preset, and on an organization's Host approval `never`,
-   * because nobody can answer a question there.
+   * because nobody can answer a question there. Full access is never passed on: only a person turns it on, in each session
+   * for itself. The new session of one that has it gets `workspace-write`.
    * @param root the folder that the child's sandbox will have.
    */
   function permissionsFor(session, root, host) {
     const { presets, approval, sandbox } = permissionServices()
-    const { mode, workspaceRoot } = sandbox.resolve({ session })
-    let preset = presets.current(session), never = host === 'tenancy'
+    const { mode: own, workspaceRoot } = sandbox.resolve({ session }), full = own === 'danger-full-access', mode = full ? 'workspace-write' : own
+    // The Host may not know the name of a preset with full access here, so only the mode is read then.
+    let preset = full ? presets.names.find(name => presets.resolve(name).sandbox === mode) : presets.current(session), never = host === 'tenancy'
+    if (preset === undefined) fail('permissions-unavailable')
     if (preset === 'custom') {
       // A child itself has its creator's preset with `never`, which matches no preset. Its record has the name.
       const recorded = recordOf(session)?.permissionPreset

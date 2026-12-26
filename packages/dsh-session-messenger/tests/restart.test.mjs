@@ -116,10 +116,16 @@ test('a repeated call while the history of the recipient is compacted by hand: t
     await until(() => h.answers(b, SEND).length > before && b.status === 'idle'); return h.answers(b, SEND).at(-1)
   }
   // What dsh runs such a compaction in.
-  const compaction = a.runMaintenance(() => done.promise); await send()
-  const { waiting, note } = await send(); assert.deepEqual([a.status, waiting], ['idle', true])
-  assert.match(note, /If its history is just being compacted, dsh may start that turn by itself afterwards; if dsh was restarted, a person starts it\. In both cases it is not yours to start/)
-  done.resolve(); await compaction; await until(() => count(h, a, 'turn/end') === 1); await idle(a)
+  const compaction = a.runMaintenance(() => done.promise)
+  try {
+    await send()
+    const { waiting, note } = await send(); assert.deepEqual([a.status, waiting], ['idle', true])
+    assert.match(note, /If its history is just being compacted, dsh may start that turn by itself afterwards; if dsh was restarted, a person starts it\. In both cases it is not yours to start/)
+  } finally {
+    // Also when a check fails: the stop of the Host waits for an open compaction, and the failure would never be reported.
+    done.resolve()
+  }
+  await compaction; await until(() => count(h, a, 'turn/end') === 1); await idle(a)
   assert.deepEqual([taken(h, a).length, (await send()).waiting], [1, undefined], 'read without anybody doing something')
 })
 

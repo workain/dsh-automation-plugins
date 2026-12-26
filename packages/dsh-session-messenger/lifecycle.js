@@ -130,6 +130,8 @@ export function createLifecycleService(ctx, { table, access, children, tasks, re
     workspaceId: row.workspaceId, status: row.status === 'reserved' ? 'unknown' : row.status, duplicate,
     ...(row.origin?.child ? { child: true, depth: row.origin.depth } : {}),
     ...(row.origin?.taskMessageId ? { task: row.task ?? 'unknown', taskMessageId: row.origin.taskMessageId } : {}),
+    // Only a completed creation has confirmed them.
+    ...(row.origin?.sandbox && row.status !== 'rejected' ? { [row.status === 'completed' ? 'permissions' : 'plannedPermissions']: row.origin.sandbox } : {}),
     ...(row.agentPreset ? { agentPreset: row.agentPreset } : {}), ...(row.reason ? { reason: row.reason } : {}),
     ...(row.requestedTitle === undefined ? {} : {requestedTitle:row.requestedTitle,targetGroup:row.targetGroup}),
     ...(row.title === undefined ? {} : {title:row.title,titleEventSeq:row.titleEventSeq}),

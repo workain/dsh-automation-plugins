@@ -141,7 +141,7 @@ for (const tenancy of [false, true]) for (const [name, meanwhile] of Object.entr
     if (loaded) await h.session('a', true)
     const c = await h.session(id, true), a = h.agents.get('a') ?? await h.session('a', true)
     const sent = reason(await use(h, a, SEND, { sessionId: id, message: 'x' }, tenancy ? byPerson(member) : OWNER))
-    assert.deepEqual([sent, may(h, c), records(h, c)], meanwhile ? ['child-unfinished', ['workspace-write', 'ask'], 0] : ['accepted', ['danger-full-access', 'never'], 1], `creator loaded: ${loaded}`)
+    assert.deepEqual([sent, may(h, c), records(h, c)], meanwhile ? ['child-unfinished', ['workspace-write', 'ask'], 0] : ['accepted', ['workspace-write', tenancy ? 'never' : 'ask'], 1], `creator loaded: ${loaded}`)
     await h.stop()
   }
 })
