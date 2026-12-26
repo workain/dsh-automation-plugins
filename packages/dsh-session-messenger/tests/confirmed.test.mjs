@@ -36,6 +36,31 @@ function deny(h, subjectId, id, ...actions) {
     ? { kind: 'deny', reason: 'private' } : decide(request)
 }
 
+test('board previews require every participant to have live source-specific access', async t => {
+  const h = await ready(t)
+  const grants = new Set([ADMIN, MEMBER])
+  let calls = 0
+  h.ctx.provide('workainPeerTasks', { async read({ sessionId, authorize }) {
+    calls++
+    assert.equal(authorize(sessionId, 'board'), true)
+    assert.equal(authorize(sessionId, 'tracker'), false)
+    return { local: [], tracker: [] }
+  } })
+  h.turn(h.a, byPerson(member), byPerson(admin))
+  const list = async () => (await h.call(h.a, 'list', { includeTasks: true, limit: 1 })).sessions[0].tasks
+  assert.equal(await list(), null)
+  assert.equal(calls, 0)
+  const policy = { allows(principal, workspace, session, source) {
+    return workspace === h.own.id && session === h.a.id && source === 'board' && grants.has(principal.subjectId)
+  } }
+  if (h.ctx.get('workainPeerBoardAccess')) Object.assign(h.ctx.get('workainPeerBoardAccess'), policy)
+  else h.ctx.provide('workainPeerBoardAccess', policy)
+  assert.deepEqual(await list(), { local: [], tracker: null })
+  grants.delete(MEMBER)
+  assert.equal(await list(), null)
+  assert.equal(calls, 1)
+})
+
 test('one person and several people', async (t) => {
   const h = await ready(t)
   h.turn(h.a, byPerson(member)); assert.equal(await sent(h, h.a, h.b), YES)

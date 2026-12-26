@@ -190,10 +190,15 @@ export function createMessagingService(ctx, { table, createUserMessage, freezeMe
     const canRead = id => visible(id, true)
     const { page, titles, details, nextOffset } = await discover(ctx, exec, { ids, ...a, canRead, visible })
     const provider = a.includeTasks && ctx.get?.('workainPeerTasks')
-    const authorize = id => {
+    const authorize = (id, source) => {
       const rights = access.require(sender, 'list', { workspaceId: workspace.id }, false)
-      return rights.host === 'single-owner' && rights.confirmed === true && !rights.familyOnly
-        && rights.people.every(person => person.role === 'owner') && ctx.get?.('workainPeerTasks') === provider && canRead(id)
+      if (!rights.confirmed || rights.familyOnly || !rights.people.length || ctx.get?.('workainPeerTasks') !== provider || !canRead(id)) return false
+      const people = [...rights.people, ...rights.behind]
+      if (rights.host === 'single-owner') return people.every(person => person.role === 'owner')
+      if (rights.host !== 'tenancy') return false
+      const policy = ctx.get?.('workainPeerBoardAccess')
+      const grant = kind => people.every(({ principal }) => policy?.allows(principal, workspace.id, id, kind) === true)
+      return source === undefined ? grant('board') || grant('tracker') : grant(source)
     }
     if (provider) for (const [i, id] of page.entries()) {
       if (titles[i]?.status !== 'fulfilled' || titles[i].value.session?.id !== id || titles[i].value.session.origin === 'subagent' || !authorize(id)) continue
@@ -229,7 +234,11 @@ export function createMessagingService(ctx, { table, createUserMessage, freezeMe
       if (!fresh.sessionIds.includes(id) || ctx.workspaceRegistry.archivedSessionIds.includes(id) || !sees(id)) continue
       if (title?.status !== 'fulfilled' || title.value.session?.id !== id || title.value.session.origin === 'subagent') continue
       const detail = details[i]
-      if (detail.tasks && !authorize(id)) detail.tasks = null
+      if (detail.tasks) {
+        if (!authorize(id, 'board')) detail.tasks.local = null
+        if (!authorize(id, 'tracker')) detail.tasks.tracker = null
+        if (detail.tasks.local === null && detail.tasks.tracker === null) detail.tasks = null
+      }
       sessions.push({ sessionId: id, title: (title.value.title?.title ?? '').slice(0, 240),
         self: id === sender.id, status: ctx.agents.get(id)?.status ?? 'inactive', ...family(title.value.session),
         ...(detail.agentPreset === null && detail.goal === null && detail.todos === null && detail.tasks === null || canRead(id) ? detail : { agentPreset: null, goal: null, tasks: null, todos: null }) })
