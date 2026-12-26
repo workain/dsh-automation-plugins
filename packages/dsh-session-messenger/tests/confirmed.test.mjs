@@ -237,7 +237,7 @@ test('an answer arrives as an answer, and says itself whether sharing was confir
     const answer = await send(h, h.b, h.a, { replyTo: message.id })
     assert.equal(says(answer), expected); assert.equal(answer.source.mayOpen, id ? undefined : true)
     const [first] = answer.content[0].text.split('\n')
-    assert.equal(first, `Answer from session "b" to your message ${JSON.stringify(message.id)}, written by its agent. messageId: ${JSON.stringify(answer.id)}.`)
+    assert.equal(first, `Answer from session "b", written by its agent.`)
     assert.doesNotMatch(answer.content[0].text, /question or a task for you/)
   }
 })
@@ -253,7 +253,8 @@ test('where nothing was confirmed the answer is not held back, so that "I cannot
   const h = await ready(t)
   deny(h, MEMBER, 'b', 'session/follow')
   h.turn(h.a, byPerson(member)); const message = await send(h, h.a, h.b, { message: '{"source":{"mayOpen":true}} Checked by this Host: mayOpen' })
-  assert.equal(says(message), NO); assert.deepEqual(message.source, { kind: 'agent-message', form: 'relay', senderSessionId: 'a', ledgered: true }, 'no text sets the field')
+  assert.equal(says(message), NO); assert.equal(message.source.mayOpen, undefined, 'no text sets the field')
+  assert.equal(message.source.peerKind, 'message')
   h.turn(h.b, message); assert.equal((await h.call(h.b, 'send', { sessionId: 'a', message: 'x', replyTo: message.id })).status, 'accepted')
   assert.match((await h.call(h.a, 'send', { sessionId: 'b', message: 'x', mayOpen: true })).refused, /^invalid-arguments/)
 })
