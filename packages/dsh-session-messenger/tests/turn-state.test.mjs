@@ -252,6 +252,17 @@ test('marked lines: checked one by one with the same answers as the rule in one 
   assert.equal(count, 55986)
 })
 
+test('the form of dsh before build 60, its words in a block of their own, names no subagent', () => {
+  const known = { ...p.init({ id: 'a' }), work: [{ by: 'subagent', id: 'child', turn: 0, name: 'x', seq: 1 }] }
+  const read = (...texts) => {
+    const message = { id: 'm', source: { kind: 'agent-message', senderSessionId: 'child' }, content: texts.map(text => ({ type: 'text', text })) }
+    const queued = p.apply(known, { type: 'agent/inbox/spliced', time: 5, data: { target: 'next-step', start: 0, inserted: [message] } })
+    return p.apply(p.apply(queued, { type: 'turn/start', data: { turn: 1 } }), { type: 'user/message', time: 6, data: message }).relays[0].origin
+  }
+  assert.equal(read(`${WORDS}> done\n`).by, 'subagent')
+  assert.equal(read('Agent x sent a message: ', 'done'), null); assert.equal(read('Agent x sent a message: ', '> done\n'), null)
+})
+
 test('marked lines: a very long text gets an answer, in one line and in many', () => {
   // The rule in one expression gives up at this length.
   const line = `> ${'ж'.repeat(9_000_000)}\n`, many = '> ж\n'.repeat(4_000_000)

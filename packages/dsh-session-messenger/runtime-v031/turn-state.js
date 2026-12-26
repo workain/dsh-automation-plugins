@@ -333,7 +333,7 @@ function closeCall(state, test, isError, meta) {
 
 export const turnStateDefinition = {
   key: 'workspaceSessionMessengerTurn',
-  stateVersion: 9,
+  stateVersion: 10,
   init: (header, inherited = 0) => ({ ...idle, session: { id: header?.id ?? null, inherited }, work: [], queue: { 'next-turn': [], 'next-step': [] }, taken: [], removed: [], untraced: null, fired: [], kept: [],
     owner: { writer: null, local: false, webhook: null, via: null } }),
   apply(state, event) {
