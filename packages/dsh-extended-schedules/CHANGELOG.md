@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.4
+
+- Support for the core build with workain/deepseek-harness#127 (another dsh-subagent). Without this version no scheduled task runs on that build.
+
+Nothing else changes. It runs on the same core builds as 0.5.3 too. No stored format changes.
+
 ## 0.5.3
 
 - On a Host of an organization an agent creates, changes, starts, cancels or deletes a job only if everybody who wrote in its turn may do that on the page, in every session the job uses. The role of this moment counts (see the private tracker). After a restart, an agent can change jobs for a person only once that person has opened DSH again.
