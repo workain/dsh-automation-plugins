@@ -138,6 +138,33 @@ test('the provider repeats a call id: the job belongs to the turn where it was s
   assert.deepEqual(archived(h, a), [REFUSED])
 })
 
+test('quiet delivery waits for human input, then a reply routes by incoming id alone', async (t) => {
+  const h = await ready(t), a = await h.session('a'), b = await h.session('b')
+  const call = send('b', 'What changed?')
+  call[1].wake = false
+  h.play('a', [call], 'sent', 'received')
+  say(a, member); await turns(h, a, 1)
+  const [receipt] = h.answers(a, 'send_session_message')
+  assert.equal(receipt.status, 'accepted')
+  assert.equal(receipt.wakeRequested, false)
+  assert.equal(b.status, 'idle')
+  assert.equal(h.events(b, 'turn/start').length, 0)
+  h.play('b', [['send_session_message', { replyTo: receipt.messageId, operationId: 'quiet-answer', message: 'A new test.' }]], 'done')
+  say(b, member); await turns(h, b, 1); await turns(h, a, 2)
+  const [answer] = h.answers(b, 'send_session_message')
+  assert.equal(answer.status, 'accepted')
+  assert.equal(answer.targetSessionId, a.id)
+  const [question] = from(h, b, 'agent-message')
+  assert.equal(question.data.source.senderSessionId, a.id)
+  assert.equal(question.data.source.peerKind, 'message')
+  assert.equal(question.data.id, receipt.messageId)
+  assert.equal(from(h, b, 'agent-message').length, 1)
+  const [reply] = from(h, a, 'agent-message')
+  assert.equal(reply.data.source.peerKind, 'reply')
+  assert.equal(reply.data.source.replyTo, receipt.messageId)
+  assert.equal(reply.data.source.senderSessionId, b.id)
+})
+
 test('real agents that answer each other forever stop after 5 messages', async (t) => {
   const h = await ready(t), a = await h.session('a'), b = await h.session('b')
   for (let i = 0; i < 5; i++) { h.play('a', [send('b')], 'done'); h.play('b', [send('a')], 'done') }
