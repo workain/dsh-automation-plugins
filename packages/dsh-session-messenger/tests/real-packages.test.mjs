@@ -183,7 +183,7 @@ for (const lost of [false, true]) test(`a message waits while the Host stops: it
   first.play('a', [send('b')], 'done'); say(a, member); await turns(first, a, 1)
   await until(() => b.inbox.nextTurn.length === 1)
   const [{ id, source }] = b.inbox.nextTurn
-  assert.deepEqual(source, { kind: 'agent-message', form: 'relay', senderSessionId: 'a', ledgered: true, mayOpen: true })
+  assert.deepEqual(source, { kind: 'agent-message', form: 'relay', senderSessionId: 'a', ledgered: true, mayOpen: true, peerKind: 'message', sentAt: source.sentAt, preview: source.preview, bodyOffset: source.bodyOffset })
   const h = await ready(t, { home: await crash(first, a, b) }), access = h.ctx.remoteAccess, decide = access.decide.bind(access)
   if (lost) access.decide = request => request.action === 'session/follow' && request.resources[0].id === 'b' ? { kind: 'deny', reason: 'gone' } : decide(request)
   await h.session('a', true)

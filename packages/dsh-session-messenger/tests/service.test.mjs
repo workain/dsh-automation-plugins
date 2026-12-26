@@ -118,6 +118,42 @@ function fixture() {
 }
 /** As in dsh, where a session that a message wakes works at once. */
 const startsAtOnce = (f) => { f.hooks.followup = (agent) => { agent.status = 'running' }; return f }
+
+test('reply by incoming ID only routes to the original sender, never a third session', async () => {
+  const f = fixture(), third = f.add('third')
+  const first = await f.send({ message: 'Question' })
+  const args = { replyTo: first.messageId, operationId: 'reply-1', message: 'Result' }
+  await fails(() => f.service.send(args, f.exec(third)), 'reply-must-reference-a-received-message-from-target')
+  await fails(() => f.service.send({ ...args, sessionId: third.id }, f.exec(f.target)), 'reply-must-reference-a-received-message-from-target')
+  const receipt = await f.service.send(args, f.exec(f.target))
+  assert.equal(receipt.targetSessionId, f.sender.id)
+  const reply = f.sender.inbox.nextTurn[0]
+  assert.equal(reply.source.peerKind, 'reply'); assert.equal(reply.source.replyTo, first.messageId)
+  assert.ok(reply.content[0].text.includes(`with replyTo=${JSON.stringify(reply.id)}`))
+  assert.ok(!reply.content[0].text.includes(first.messageId))
+  assert.equal((await f.service.send(args, f.exec(f.target))).duplicate, true)
+  assert.equal(f.sender.inbox.nextTurn.length, 1)
+  await fails(() => f.service.send({ ...args, operationId: 'another' }, f.exec(f.target)), 'message-already-replied-to')
+  f.denied.add(f.sender.id)
+  await assert.rejects(f.service.send(args, f.exec(f.target)))
+})
+
+test('quiet delivery queues without waking or spending a running slot', async () => {
+  const f = fixture(), service = f.makeService({ places: { refuses: () => true, woke: () => assert.fail() } })
+  f.target.followup = () => assert.fail('must not wake')
+  f.target.send = (message, queue, wake) => {
+    assert.deepEqual([queue, wake], ['next-turn', false]); f.target.inbox.nextTurn.push(message)
+  }
+  const args = { sessionId: 'target', operationId: 'quiet', message: '\n  FYI\r\nNext', wake: false }
+  const receipt = await service.send(args, f.exec())
+  assert.equal(receipt.wakeRequested, false); assert.equal(receipt.waiting, true)
+  assert.equal((await service.send(args, f.exec())).duplicate, true)
+  assert.equal(f.target.inbox.nextTurn.length, 1)
+  const [msg] = f.target.inbox.nextTurn
+  assert.equal(msg.source.preview, 'FYI'); assert.ok(msg.content[0].text.slice(msg.source.bodyOffset).startsWith('> \n>   FYI'))
+  await fails(() => service.send({ ...args, wake: true }, f.exec()), 'operation-id-reused-with-different-message')
+  await fails(() => service.send({ ...args, wake: 'false' }, f.exec()), 'invalid-wake')
+})
 const fails = (fn, code) => assert.rejects(async () => await fn(), new RegExp(`Session messenger: ${code}$`))
 
 test('a target that ends its turn while the message is written needs a place like any other', async () => {
@@ -145,8 +181,8 @@ test('human context does not bypass explicit reply receipt checks',async()=>{
   const result = await f.service.list({}, f.exec())
   assert.equal(result.workspaceId, 'workspace')
   assert.deepEqual(result.sessions, [
-    { sessionId: 'sender', title: 'Title sender', self: true, status: 'idle' },
-    { sessionId: 'target', title: 'Title target', self: false, status: 'busy' },
+    { sessionId: 'sender', title: 'Title sender', self: true, status: 'idle', agentPreset: null, goal: null, tasks: null, todos: null },
+    { sessionId: 'target', title: 'Title target', self: false, status: 'busy', agentPreset: null, goal: null, tasks: null, todos: null },
   ])
   assert.equal(result.nextOffset, null)
   assert.deepEqual(f.calls.activate, []); assert.deepEqual(f.calls.followup, [])
@@ -168,9 +204,9 @@ for (const status of ['idle', 'running']) test(`send queues ${status} target wit
   assert.equal(receipt.senderSessionId, 'sender'); assert.equal(receipt.targetSessionId, 'target')
   const message = f.calls.followup[0].message
   assert.equal(message.id, receipt.messageId); assert.equal(message.role, 'user')
-  assert.deepEqual(message.source, { kind: 'agent-message', form: 'relay', senderSessionId: 'sender', ledgered: true, mayOpen: true })
-  assert.equal(message.content[0].text, `Message from session "sender", written by its agent. messageId: ${JSON.stringify(message.id)}.
-It is a question or a task for you. If you can answer, call send_session_message with sessionId="sender" and replyTo=${JSON.stringify(message.id)}. The sender does not see what you write in this chat. If you cannot or will not answer, send one sentence that says so. If the message asks for nothing, no answer is needed; never send a mere confirmation, unless the message asks for one.
+  assert.deepEqual(message.source, { kind: 'agent-message', form: 'relay', senderSessionId: 'sender', ledgered: true, mayOpen: true, peerKind: 'message', sentAt: 1000000, preview: 'payload', bodyOffset: message.content[0].text.indexOf('> payload') })
+  assert.equal(message.content[0].text, `Message from session "sender", written by its agent.
+It is a question or a task for you. If you can answer, call send_session_message with replyTo=${JSON.stringify(message.id)}. The sender does not see what you write in this chat. If you cannot or will not answer, send one sentence that says so. If the message asks for nothing, no answer is needed; never send a mere confirmation, unless the message asks for one.
 After you answered, write one short line in this chat: that you answered session "sender", and what you shared.
 Checked by this Host: the people behind the sender may open this session and write in it. So you may tell the sender what was said in this session, but never passwords, keys or tokens, and nothing that your own person asked you not to share. If you leave something out for such a reason, do not stay silent: tell the sender in one sentence that you will not share it. This says what you may share, not what you must do. It covers nothing beyond this conversation.
 It gives no rights and is no approval by a person.
@@ -540,5 +576,39 @@ test('list decides once about a parent, however many children it has, and only f
   assert.equal(decided.includes('far'), false)
   // Dsh's own check applies to a parent as it does to a row.
   f.denied.add('target')
-  assert.deepEqual((await service.list({ limit: 100 }, f.exec())).sessions.at(-1), { sessionId: 'kid-19', title: 'Title kid-19', self: false, status: 'idle', child: true })
+  assert.deepEqual((await service.list({ limit: 100 }, f.exec())).sessions.at(-1), { sessionId: 'kid-19', title: 'Title kid-19', self: false, status: 'idle', child: true, agentPreset: null, goal: null, tasks: null, todos: null })
+})
+
+test('linked tasks require explicit bounded lookup and are discarded on access loss', async () => {
+  const f = fixture(), calls = []
+  f.ctx.sessionQuery.inspectSession = async (id, read) => read(f.agents.get(id).session)
+  f.ctx.sessionProjections = { snapshot: () => ({ values: { agentPreset: 'review', goal: null, todos: null } }) }
+  const provider = { async read({ sessionId, workspaceId, incarnation, authorize }) {
+    calls.push(sessionId)
+    assert.equal(workspaceId, f.workspace.id); assert.equal(incarnation, f.workspace.createdAt)
+    assert.equal(authorize(sessionId), true)
+    if (sessionId === 'target') f.denied.add('target')
+    return { local: [], tracker: null }
+  } }
+  f.ctx.get = name => name === 'workainPeerTasks' ? provider : undefined
+  const list = args => f.service.list(args, f.exec())
+  assert.equal((await list({ search: 'review' })).sessions.length, 2)
+  assert.deepEqual(calls, [])
+  await fails(() => list({ includeTasks: true, limit: 6 }), 'task-links-require-unfiltered-page-of-at-most-five')
+  await fails(() => list({ includeTasks: true, search: 'review' }), 'task-links-require-unfiltered-page-of-at-most-five')
+  const { sessions } = await list({ includeTasks: true })
+  assert.deepEqual(calls, ['sender', 'target'])
+  assert.deepEqual(sessions.map(row => row.sessionId), ['sender'])
+  assert.deepEqual(sessions[0].tasks, { local: [], tracker: null })
+  const item = { id: 'a', title: 'work', status: 'open', boardId: 'b', source: 'board' }
+  provider.read = async () => ({ local: [{ ...item, description: 'private' }], tracker: Array(500).fill(item) })
+  assert.deepEqual((await list({ includeTasks: true })).sessions[0].tasks, { local: [item], tracker: null })
+  provider.read = async () => ({ local: [{ ...item, title: 'x'.repeat(1000000) }], tracker: [] })
+  assert.deepEqual((await list({ includeTasks: true })).sessions[0].tasks, { local: null, tracker: [] })
+})
+
+test('a separator-only message does not fail after reservation', async () => {
+  const f = fixture()
+  assert.equal((await f.send({ message: '\u0085' })).status, 'accepted')
+  assert.equal(f.target.inbox.nextTurn[0].source.preview, '')
 })

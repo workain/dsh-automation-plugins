@@ -183,7 +183,7 @@ test('only the affected message is withheld; the order, the others and their sou
   assert.deepEqual(out.map(({ id }) => id), ['one', 'two', 'person', 'three'])
   assert.deepEqual([out[0], out[2]], [messages[0], person])
   assert.match(out[1].content[0].text, WITHHELD); assert.match(out[3].content[0].text, UNCHECKED)
-  assert.deepEqual(out[1].source, { kind: 'agent-message', senderSessionId: 'b', ledgered: true })
+  assert.deepEqual(out[1].source, { kind: 'agent-message', senderSessionId: 'b', ledgered: true, withheld: true })
   assert.deepEqual(l.refused, ['two', 'three']); assert.ok(!JSON.stringify(l.logs).includes('SECRET'))
   const before = l.asked.length; await l.run([person]); assert.equal(l.asked.length, before, 'nothing is looked up for a person')
 })

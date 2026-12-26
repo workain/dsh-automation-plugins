@@ -5,7 +5,7 @@ import assert from 'node:assert/strict'
 import { startRealHost, until } from './real-host.mjs'
 import { ADMIN, admin, byPerson, createUserMessage, MEMBER, member, ORG } from './workain-host.mjs'
 
-const LIST = 'list_workspace_sessions', BY = byPerson(member), KEYS = ['self', 'sessionId', 'status', 'title']
+const LIST = 'list_workspace_sessions', BY = byPerson(member), KEYS = ['agentPreset', 'goal', 'self', 'sessionId', 'status', 'tasks', 'title', 'todos']
 let operations = 0
 async function use(h, agent, tool, args = {}, source = BY) {
   const before = h.answers(agent, tool).length
@@ -31,7 +31,7 @@ async function family(t) {
   return { h, a, b, c, g }
 }
 /** The rows by session, reduced to what they say about a parent. */
-const relations = ({ sessions, refused }) => Object.fromEntries((sessions ?? assert.fail(refused)).map(({ sessionId, title, self, status, ...rest }) => [sessionId, rest]))
+const relations = ({ sessions, refused }) => Object.fromEntries((sessions ?? assert.fail(refused)).map(({ sessionId, title, self, status, agentPreset, goal, tasks, todos, ...rest }) => [sessionId, rest]))
 /** Stand-in: these people may not see this session. Today everyone in an organization sees the same ones. Answers the ids that were asked about. */
 function hide(h, id, ...people) {
   const access = h.ctx.remoteAccess, decide = access.decide.bind(access), asked = []
