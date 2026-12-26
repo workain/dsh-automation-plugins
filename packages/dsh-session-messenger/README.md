@@ -1,6 +1,6 @@
 # Переписка сессий / Session messaging
 
-Host-only плагин DSH 0.2.2-rc.5, сборка 60 или новее (версия 0.6.2). Отдельные сессии одного зарегистрированного воркспейса переписываются через тулы, без HTTP/cookies и без выдачи чужого текста за поручение пользователя.
+Host-only плагин DSH 0.2.2-rc.5, сборка 60 или новее (версия 0.6.3). Отдельные сессии одного зарегистрированного воркспейса переписываются через тулы, без HTTP/cookies и без выдачи чужого текста за поручение пользователя.
 
 ## Тулы
 
@@ -443,9 +443,9 @@ dsh позволяет агенту менять любое задание хо�
 - Ждущих расписаний без `setBy`, которые поставила в очередь сборка до 53-й, помнится 256. Более старое считается уведомлением об изменении, и людей за ним никто не проверяет.
 - **Известный пробел: расписание другой сессии, изменённое из хода расписания.** Если владелец сессии остановлен, удалён или не был дольше `absentDays`, тулы этого плагина в ней отказывают. В форке, где никто не писал, они дают только список. Но ход, который начали там только расписания, всё ещё может поставить, изменить или запустить расписание, которое срабатывает в другой сессии. Потом оно отправляет, создаёт и архивирует уже оттуда: с нынешними правами владельца той сессии, не выше участника, если тем, кто записан в расписании, действовать можно. Самими тулами dsh агент раньше мог только изменить такое расписание; с 0.5.1 плагин это в таком ходе запрещает («Задания по расписанию»). Тула для запуска нет, а новое расписание он ставит лишь для своей или новой сессии. Владельца первой сессии в записи нет, поэтому его не проверяют; о форке запись тоже не говорит. Причина в самом dsh: такой ход записывает только тех, кто поставил начавшие его расписания, но не себя. Исправление в dsh ведётся в [harness-control#2878](https://github.com/workain/harness-control/issues/2878); до него эту версию на рабочие хосты не ставить.
 
-## Release 0.6.2
+## Release 0.6.3
 
-The host supplies a sender ID, message kind, reply reference, timestamp and bounded preview. Reply with the incoming ID in `replyTo` and a fresh `operationId`; a supplied recipient must match. `wake: false` queues without waking an idle session. A running session may consume its queue in the next turn. Keep the same arguments for receipt recovery. Do not downgrade to an older strict receipt reader after quiet sends.
+The host supplies a sender ID, message kind, reply reference, timestamp and bounded preview. Reply with the incoming ID in `replyTo` and a fresh `operationId`; a supplied recipient must match. `wake: false` queues without waking an idle session. A running session may consume its queue in the next turn. Keep the same arguments for receipt recovery. Quiet delivery is part of the operation signature, not a new ledger field. The version 4 receipt schema is unchanged. Earlier experimental builds that persisted a wake field are not supported.
 
 `search` matches titles, current presets, goal previews and native todo previews. Missing or inaccessible projections are null. `includeTasks: true` requests linked task summaries on a separate unfiltered page of up to five sessions. It requires the optional board service. In organizations all participants must have current workspace, session and source-specific board access through org-scope. Previews cover up to ten local tasks and two Tracker issues. Unavailable sources return null, not an empty list. No session is started by listing.
 

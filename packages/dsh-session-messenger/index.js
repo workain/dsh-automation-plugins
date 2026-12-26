@@ -24,7 +24,7 @@ const receiptSchema = z.object({
   signature: z.string().regex(/^[a-f0-9]{64}$/), sender: id, target: id, workspaceId: id,
   incarnation: z.string().min(1).max(128), messageId: id,
   status: z.enum(['reserved', 'accepted', 'rejected', 'unknown']), createdAt: z.number().int().nonnegative(),
-  depth: z.number().int().nonnegative(), replyTo: id.optional(), wake: z.literal(false).optional(),
+  depth: z.number().int().nonnegative(), replyTo: id.optional(),
   reason: z.enum(['admission-changed-before-enqueue', 'delivery-or-persistence-not-confirmed']).optional(), ...addedFields(z),
 }).strict()
 export const domainSpec = { name: 'workspace_session_messenger', version: LEDGER_VERSION, compatibleVersions: [1, 2, 3], tables: { receipts: { valueSchema: receiptSchema } } }

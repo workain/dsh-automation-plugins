@@ -148,6 +148,8 @@ test('quiet delivery queues without waking or spending a running slot', async ()
   const receipt = await service.send(args, f.exec())
   assert.equal(receipt.wakeRequested, false); assert.equal(receipt.waiting, true)
   assert.equal((await service.send(args, f.exec())).duplicate, true)
+  assert.equal((await service.send(args, f.exec())).wakeRequested, false)
+  assert.equal(Object.hasOwn([...f.rows.values()][0], 'wake'), false)
   assert.equal(f.target.inbox.nextTurn.length, 1)
   const [msg] = f.target.inbox.nextTurn
   assert.equal(msg.source.preview, 'FYI'); assert.ok(msg.content[0].text.slice(msg.source.bodyOffset).startsWith('> \n>   FYI'))

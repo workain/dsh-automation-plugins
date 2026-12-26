@@ -95,9 +95,9 @@ export function createMessagingService(ctx, { table, createUserMessage, freezeMe
   const wakesNow = (target, acting, sender) => wakes(target, { id: sender.id, person: acting.person, above: aboveOf(target.id) })
   const lies = (queue, row) => queue.some(({ id }) => id === row.messageId)
   /** `stopped` if this message lies unread in a session that somebody stopped. Asked anew for every receipt. */
-  function waitsStopped(row) {
+  function waitsStopped(row, quiet) {
     const target = ctx.agents.get(row.target)
-    if (row.wake === false && target?.status === 'idle' && lies(target.inbox.nextTurn, row)) return 'idle'
+    if (quiet && target?.status === 'idle' && lies(target.inbox.nextTurn, row)) return 'idle'
     return target?.status === 'idle' && lies(target.inbox.nextTurn, row) && stoppedBy(target.session) !== undefined ? 'stopped' : undefined
   }
   /**
@@ -153,12 +153,12 @@ export function createMessagingService(ctx, { table, createUserMessage, freezeMe
     return { sender, workspace: { id: w.id, createdAt: w.createdAt, sessionIds: [...w.sessionIds] } }
   }
 
-  function receipt(row, duplicate = false, waits = row.status === 'accepted' ? waitsStopped(row) : undefined) {
+  function receipt(row, quiet, duplicate = false, waits = row.status === 'accepted' ? waitsStopped(row, quiet) : undefined) {
     return { messageId: row.messageId, senderSessionId: row.sender, targetSessionId: row.target,
       workspaceId: row.workspaceId, status: row.status === 'reserved' ? 'unknown' : row.status,
-      duplicate, depth: row.depth, ...(row.wake === false ? { wakeRequested: false } : {}), ...(row.replyTo ? { replyTo: row.replyTo } : {}),
+      duplicate, depth: row.depth, ...(quiet ? { wakeRequested: false } : {}), ...(row.replyTo ? { replyTo: row.replyTo } : {}),
       ...(row.reason ? { reason: row.reason } : {}), ...(waits ? { waiting: true } : {}),
-      note: row.wake === false && row.status === 'accepted' ? 'Queued without requesting a wake. A running session may read it next turn. Not proof of reading.' : waits === 'idle' ? 'Durably accepted, but the recipient has not read this yet, and no turn runs there now. The message waits there and is read when the next turn starts in that session. If its history is just being compacted, dsh may start that turn by itself afterwards; if dsh was restarted, a person starts it. In both cases it is not yours to start: do not send it again, send nothing else to wake that session, and do not wait for an answer; if you need one, say so to a person.' : waits ? 'Durably accepted, but somebody stopped the recipient, so this did not start it. The message waits there, normally until a person writes in that session. Do not send it again and do not wait for an answer; if you need one, say so to a person.' : row.status === 'accepted' ? 'Durably accepted by the target inbox; not proof of reading or an answer. An answer would arrive as a new message.' : row.status === 'rejected' ? 'The recipient did not get this message, because something changed before it was read. If it still makes sense, send it once more with a new operationId.' : 'Do not resend with a new operationId. The outcome may be unknown; reuse this operationId only to read its receipt.' }
+      note: quiet && row.status === 'accepted' ? 'Queued without requesting a wake. A running session may read it next turn. Not proof of reading.' : waits === 'idle' ? 'Durably accepted, but the recipient has not read this yet, and no turn runs there now. The message waits there and is read when the next turn starts in that session. If its history is just being compacted, dsh may start that turn by itself afterwards; if dsh was restarted, a person starts it. In both cases it is not yours to start: do not send it again, send nothing else to wake that session, and do not wait for an answer; if you need one, say so to a person.' : waits ? 'Durably accepted, but somebody stopped the recipient, so this did not start it. The message waits there, normally until a person writes in that session. Do not send it again and do not wait for an answer; if you need one, say so to a person.' : row.status === 'accepted' ? 'Durably accepted by the target inbox; not proof of reading or an answer. An answer would arrive as a new message.' : row.status === 'rejected' ? 'The recipient did not get this message, because something changed before it was read. If it still makes sense, send it once more with a new operationId.' : 'Do not resend with a new operationId. The outcome may be unknown; reuse this operationId only to read its receipt.' }
   }
 
   async function save(key, row) {
@@ -272,7 +272,7 @@ export function createMessagingService(ctx, { table, createUserMessage, freezeMe
       // Reading the log of a session that is not loaded takes a moment. The answer is only for somebody who may still have it.
       access.require(sender, 'send', subject, false)
       scope(exec, workspace, a.sessionId)
-      return receipt(previous, true, waits)
+      return receipt(previous, a.wake === false, true, waits)
     }
     try { await prune(acting.policy.limits.receiptDays, now()) }
     catch { poisoned = true; fail('storage-uncertain-reload-required') }
@@ -329,7 +329,7 @@ export function createMessagingService(ctx, { table, createUserMessage, freezeMe
       if (a.wake !== false && wakesNow(target, reserving, sender)) requirePlace(reserving, sender.id, target.id)
       const reserved = { signature, sender: sender.id, target: target.id, workspaceId: workspace.id,
         incarnation: workspace.createdAt, messageId: delivered.id, status: 'reserved', createdAt: time, depth,
-        ...(a.replyTo ? { replyTo: a.replyTo } : {}), ...(a.wake === false ? { wake: false } : {}), ...recordOfMessage(reserving) }
+        ...(a.replyTo ? { replyTo: a.replyTo } : {}), ...recordOfMessage(reserving) }
       await save(key, reserved)
       let message, wake
       try {
@@ -346,17 +346,17 @@ export function createMessagingService(ctx, { table, createUserMessage, freezeMe
       try { if (wake) { target.followup(message); places?.woke(target, delivered.id) } else target.send(message, 'next-turn', false) } catch { return { ...reserved, status: 'unknown', reason: 'delivery-or-persistence-not-confirmed' } }
       return reserved
     })
-    if (row.status !== 'reserved') { await save(key, row); return receipt(row) }
+    if (row.status !== 'reserved') { await save(key, row); return receipt(row, a.wake === false) }
     try {
       if (!await ctx.sessions.flush(target.session)) throw Error('persistence did not acknowledge inbox')
       const accepted = { ...row, status: 'accepted' }
       await save(key, accepted)
-      return receipt(accepted)
+      return receipt(accepted, a.wake === false)
     } catch {
       if (poisoned) fail('storage-uncertain-reload-required')
       const uncertain = { ...row, status: 'unknown', reason: 'delivery-or-persistence-not-confirmed' }
       await save(key, uncertain)
-      return receipt(uncertain)
+      return receipt(uncertain, a.wake === false)
     }
   }
 
