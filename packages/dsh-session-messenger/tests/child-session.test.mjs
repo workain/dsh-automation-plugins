@@ -140,6 +140,14 @@ for (const more of [{ child: true }, { child: false, task: 'Write the file.' }])
   assert.equal(h.events(c, 'sandbox/mode').some(({ data }) => data.mode === 'danger-full-access'), false, 'it never had more')
 })
 
+test('an ordinary session of a person’s session with full access gets the defaults of the Host, and its receipt names no permissions', async (t) => {
+  const h = await organization(t), a = await h.session('a')
+  h.ctx.permissionPresets.set(a.session, 'danger-full-access'); onlyByPerson(h, a.session)
+  const made = await use(h, a, CREATE, {}, byPerson(member)), c = h.agents.get(made.sessionId)
+  assert.deepEqual([made.status, 'permissions' in made, 'plannedPermissions' in made], ['completed', false, false], made.refused)
+  assert.deepEqual([may(h, c), records(h, c)[0].permissionPreset], [['workspace-write', 'workspace-write', 'ask'], null])
+})
+
 test('full access that ends while the new session is created changes nothing for it; read-only stops it', async (t) => {
   let change
   const h = await start(t, { mount: (ctx) => { ctx.on('agent/created', ({ agent }) => { if (agent.id !== 'a') change?.() }) } }), a = await h.session('a')
@@ -147,7 +155,7 @@ test('full access that ends while the new session is created changes nothing for
     h.ctx.permissionPresets.set(a.session, 'danger-full-access')
     change = () => h.ctx.permissionPresets.set(a.session, then)
     const made = await child(h, a); change = undefined
-    assert.deepEqual([made.status, made.reason, made.permissions], [status, reasonIs, status === 'completed' ? 'workspace-write' : undefined], then)
+    assert.deepEqual([made.status, made.reason, made.permissions, made.plannedPermissions], [status, reasonIs, ...status === 'completed' ? ['workspace-write', undefined] : [undefined, 'workspace-write']], then)
     assert.equal(may(h, h.agents.get(made.sessionId))[0], 'workspace-write')
   }
 })
