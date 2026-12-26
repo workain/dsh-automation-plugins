@@ -86,15 +86,14 @@ test('neither the record nor the list row names people', async (t) => {
 })
 
 for (const tenancy of [false, true]) for (const preset of ['read-only', 'workspace-write', 'danger-full-access']) {
-  test(`${tenancy ? 'on an organization’s Host' : 'on a single-owner Host'} the child of a ${preset} session is ${preset}`, async (t) => {
+  test(`${tenancy ? 'on an organization’s Host' : 'on a single-owner Host'} the child of a ${preset} session is ${preset === 'danger-full-access' ? 'workspace-write' : preset}`, async (t) => {
     const h = tenancy ? await organization(t) : await start(t), a = await h.session('a'), source = tenancy ? byPerson(member) : OWNER
     h.ctx.permissionPresets.set(a.session, preset)
     const made = await child(h, a, {}, source)
     assert.equal(made.status, 'completed', made.refused)
-    const [sandbox, current, approval] = may(h, h.agents.get(made.sessionId))
-    assert.equal(sandbox, preset)
-    const [, , own] = may(h, a)
-    assert.deepEqual([current, approval], tenancy && preset !== 'danger-full-access' ? ['custom', 'never'] : [preset, tenancy ? 'never' : own], 'nobody can answer a question on an organization’s Host')
+    const expected = preset === 'danger-full-access' ? 'workspace-write' : preset
+    assert.deepEqual(may(h, h.agents.get(made.sessionId)), [expected, ...tenancy ? ['custom', 'never'] : [expected, 'ask']], 'nobody can answer a question on an organization’s Host')
+    assert.deepEqual([made.permissions, may(h, a)[0]], [expected, preset], 'the creator is told, and keeps its own')
   })
 }
 
@@ -118,6 +117,39 @@ test('no argument chooses permissions, people, the parent or an agent preset', a
   }
   assert.match((await use(h, a, CREATE, { child: true })).refused, /child-needs-title/)
   assert.equal(h.calls.create.length, 0)
+})
+
+/** As on an organization's Host where a person turned on full access in this session: no plugin can set it, and its preset has no entry. */
+function onlyByPerson(h, creator) {
+  const presets = h.ctx.permissionPresets, { set, resolve, current } = presets, names = [...presets.names].filter(name => name !== 'danger-full-access')
+  const known = (name) => { if (!names.includes(name)) throw Error(`permission: unknown preset "${name}" (known: ${names.join(', ')})`) }
+  Object.defineProperty(presets, 'names', { value: names, configurable: true })
+  presets.resolve = name => { known(name); return resolve.call(presets, name) }
+  presets.set = (session, name) => { known(name); set.call(presets, session, name) }
+  presets.current = session => session === creator ? 'danger-full-access' : current.call(presets, session)
+}
+
+for (const more of [{ child: true }, { child: false, task: 'Write the file.' }]) test(`where only a person turns on full access, a session that has it creates a ${more.child ? 'child' : 'session with a task'} with workspace-write`, async (t) => {
+  const h = await organization(t), a = await h.session('a')
+  h.ctx.permissionPresets.set(a.session, 'danger-full-access'); onlyByPerson(h, a.session)
+  const made = await child(h, a, more, byPerson(member)), c = h.agents.get(made.sessionId)
+  assert.deepEqual([made.status, made.permissions, made.task], ['completed', 'workspace-write', more.task && 'sent'], made.refused)
+  assert.equal(records(h, c)[0].permissionPreset, 'workspace-write')
+  if (more.task) await until(() => h.events(c, 'turn/end').length === 1 && c.status === 'idle', 'the end of its task')
+  assert.deepEqual([may(h, c)[0], may(h, c)[2], may(h, a)[0]], ['workspace-write', 'never', 'danger-full-access'])
+  assert.equal(h.events(c, 'sandbox/mode').some(({ data }) => data.mode === 'danger-full-access'), false, 'it never had more')
+})
+
+test('full access that ends while the new session is created changes nothing for it; read-only stops it', async (t) => {
+  let change
+  const h = await start(t, { mount: (ctx) => { ctx.on('agent/created', ({ agent }) => { if (agent.id !== 'a') change?.() }) } }), a = await h.session('a')
+  for (const [then, status, reasonIs] of [['workspace-write', 'completed', undefined], ['read-only', 'unknown', 'permissions-changed']]) {
+    h.ctx.permissionPresets.set(a.session, 'danger-full-access')
+    change = () => h.ctx.permissionPresets.set(a.session, then)
+    const made = await child(h, a); change = undefined
+    assert.deepEqual([made.status, made.reason, made.permissions], [status, reasonIs, status === 'completed' ? 'workspace-write' : undefined], then)
+    assert.equal(may(h, h.agents.get(made.sessionId))[0], 'workspace-write')
+  }
 })
 
 test('permission settings that match no preset cannot be passed on', async (t) => {
@@ -146,6 +178,8 @@ test('a child cannot get another sandbox folder than its creator has', async (t)
   const { agent: a } = await h.ctx.agents.create({ sessionId: 'elsewhere', agentOptions: { provider: 'played', model: 'played' }, meta: { cwd: h.root } })
   h.own.sessionIds.push(a.id); h.model.roots.add(a.id)
   assert.equal(reason(await child(h, a)), 'sandbox-root-differs')
+  h.ctx.permissionPresets.set(a.session, 'danger-full-access')
+  assert.equal(reason(await child(h, a)), 'sandbox-root-differs', 'the new session would have workspace-write')
   h.ctx.permissionPresets.set(a.session, 'read-only')
   assert.equal((await child(h, a)).status, 'completed', 'one that may write nowhere has no folder')
 })
