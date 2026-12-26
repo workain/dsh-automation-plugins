@@ -114,3 +114,11 @@ test('lost list visibility removes both title and private matches before paginat
   const result = await run({ search: 'hit', limit: 1 })
   assert.deepEqual(result.page, ['c']); assert.equal(result.nextOffset, null)
 })
+
+test('oversized native projections stay bounded', async () => {
+  const huge = 'x'.repeat(1_000_000)
+  const { run } = fixture({ a: { preset: huge, values: { goal: { goal: { objective: huge, phase: huge } }, todos: [{ content: huge, status: huge }] } } })
+  const [detail] = (await run()).details
+  assert.equal(detail.agentPreset.length, 128)
+  assert.ok(JSON.stringify(detail).length < 800)
+})

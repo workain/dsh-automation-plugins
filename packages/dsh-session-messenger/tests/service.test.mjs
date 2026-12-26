@@ -594,6 +594,11 @@ test('linked tasks require explicit bounded lookup and are discarded on access l
   assert.deepEqual(calls, ['sender', 'target'])
   assert.deepEqual(sessions.map(row => row.sessionId), ['sender'])
   assert.deepEqual(sessions[0].tasks, { local: [], tracker: null })
+  const item = { id: 'a', title: 'work', status: 'open', boardId: 'b', source: 'board' }
+  provider.read = async () => ({ local: [{ ...item, description: 'private' }], tracker: Array(500).fill(item) })
+  assert.deepEqual((await list({ includeTasks: true })).sessions[0].tasks, { local: [item], tracker: null })
+  provider.read = async () => ({ local: [{ ...item, title: 'x'.repeat(1000000) }], tracker: [] })
+  assert.deepEqual((await list({ includeTasks: true })).sessions[0].tasks, { local: null, tracker: [] })
 })
 
 test('a separator-only message does not fail after reservation', async () => {

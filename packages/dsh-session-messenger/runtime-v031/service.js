@@ -17,6 +17,21 @@ export const LIMITS = {
 const textId = value => typeof value === 'string' && ID.test(value)
 const clone = value => structuredClone(value)
 
+function taskSummaries(value) {
+  const select = (items, source, max) => {
+    if (!Array.isArray(items) || items.length > max) return null
+    const result = []
+    for (const item of items) {
+      if (item?.source !== source || !['id', 'boardId', 'title', 'status'].every(key => typeof item[key] === 'string')) return null
+      const { id, boardId, title, status } = item
+      if (id.length > 256 || boardId.length > 256 || title.length > 200 || status.length > 100) return null
+      result.push({ id, boardId, title, status, source })
+    }
+    return result
+  }
+  return { local: select(value?.local, 'board', 10), tracker: select(value?.tracker, 'tracker', 2) }
+}
+
 function argumentsOf(args, sending) {
   const allowed = sending ? ['sessionId', 'message', 'operationId', 'replyTo', 'wake'] : ['offset', 'limit', 'search', 'includeTasks']
   if (!args || typeof args !== 'object' || Array.isArray(args) || Object.keys(args).some(k => !allowed.includes(k))) fail('invalid-arguments')
@@ -184,7 +199,7 @@ export function createMessagingService(ctx, { table, createUserMessage, freezeMe
       if (titles[i]?.status !== 'fulfilled' || titles[i].value.session?.id !== id || titles[i].value.session.origin === 'subagent' || !authorize(id)) continue
       try {
         const tasks = await provider.read({ workspaceId: workspace.id, incarnation: workspace.createdAt, sessionId: id, signal: exec.signal, authorize })
-        if (authorize(id)) details[i].tasks = tasks
+        if (authorize(id)) details[i].tasks = taskSummaries(tasks)
       } catch (error) {
         exec.signal.throwIfAborted()
         if (error?.name === 'Refusal') throw error

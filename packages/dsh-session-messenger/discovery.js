@@ -8,16 +8,16 @@ function describe(ctx, session) {
   // Read only the three native work projections, not the log, prompts, or unrelated plugins.
   const values = ctx.sessionProjections?.snapshot(session, ['agentPreset', 'goal', 'todos'])?.values
   if (values?.agentPreset === null) details.agentPreset = 'none'
-  else if (typeof values?.agentPreset === 'string') details.agentPreset = values.agentPreset
+  else if (typeof values?.agentPreset === 'string') details.agentPreset = values.agentPreset.slice(0, 128)
   const goal = values?.goal?.goal
   if (values?.goal === null) details.goal = 'none'
   else if (typeof goal?.objective === 'string' && typeof goal.phase === 'string') {
-    details.goal = { objective: goal.objective.slice(0, 240), phase: goal.phase, ...(goal.objective.length > 240 ? { truncated: true } : {}) }
+    details.goal = { objective: goal.objective.slice(0, 240), phase: goal.phase.slice(0, 32), ...(goal.objective.length > 240 ? { truncated: true } : {}) }
   }
   const todos = values?.todos
   if (todos === null) details.todos = []
   else if (Array.isArray(todos) && todos.every(item => typeof item?.content === 'string' && typeof item.status === 'string')) {
-    details.todos = todos.slice(0, 5).map(({ content, status }) => ({ content: content.slice(0, 160), status, ...(content.length > 160 ? { truncated: true } : {}) }))
+    details.todos = todos.slice(0, 5).map(({ content, status }) => ({ content: content.slice(0, 160), status: status.slice(0, 32), ...(content.length > 160 ? { truncated: true } : {}) }))
     if (todos.length > 5) details.moreTodos = true
   }
   return details
