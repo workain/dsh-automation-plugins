@@ -6,6 +6,8 @@ import { marked, MAX_AUTHORS, MAX_RELAYS, turnStateDefinition as p, turnStateSch
 const start = (state = p.init(), turn = 1) => p.apply(state, { type: 'turn/start', data: { turn } })
 const say = (state, source, id = 'message', more = {}) => p.apply(state, { type: 'user/message', data: { id, source }, ...more })
 const relay = { kind: 'agent-message', form: 'relay', senderSessionId: 'sender' }
+/** What dsh puts before the marked lines of the subagent x. */
+const WORDS = 'Agent x sent a message: Lines that start with "> " are that agent\'s own words, and the Host has checked nothing in them.\n'
 const signed = (subjectId, more = {}) => ({ kind: 'user', principal: { kind: 'tenant', tenantId: '3', subjectId, roles: ['tenant-member'] }, ...more })
 const person = subjectId => ({ tenantId: '3', subjectId, roles: ['tenant-member'] })
 
@@ -99,7 +101,7 @@ test('a schedule that fired is told from the note about a change by the queue it
 test('what is remembered of the queue is bounded, and beyond that no subagent message is traced any more', () => {
   const schema = turnStateSchema(z)
   let count = 0
-  const report = id => ({ id, source: { kind: 'agent-message', senderSessionId: 'child' }, content: [{ type: 'text', text: 'Agent x sent a message: ' }, { type: 'text', text: 'done' }] })
+  const report = id => ({ id, source: { kind: 'agent-message', senderSessionId: 'child' }, content: [{ type: 'text', text: `${WORDS}> done\n` }] })
   const splice = (state, target, start, removedCount, inserted, outcome) => p.apply(state, { type: 'agent/inbox/spliced', time: 5, data: { target, start, removedCount, inserted, ...(outcome ? { outcome } : {}) } })
   const add = (state, n, target = 'next-step') => splice(state, target, 0, 0, Array.from({ length: n }, () => report(`m${++count}`)))
   const known = { ...p.init({ id: 'a' }), work: [{ by: 'subagent', id: 'child', turn: 0, name: 'x', seq: 1 }] }
@@ -256,12 +258,11 @@ test('marked lines: a very long text gets an answer, in one line and in many', (
   assert.deepEqual([line, `${line}x\n`, line.slice(0, -1), `${line}> \u2028\n`].map(marked), [true, false, false, false])
   assert.deepEqual([many, `${many}x\n`, `${many}> x`, `${many}> \r\n`, `${many}\n`].map(marked), [true, false, false, false, false])
   // The same in the message of a subagent.
-  const words = 'Agent x sent a message: Lines that start with "> " are that agent\'s own words, and the Host has checked nothing in them.\n'
   const known = { ...p.init({ id: 'a' }), work: [{ by: 'subagent', id: 'child', turn: 0, name: 'x', seq: 1 }] }
   const read = (text) => {
     const message = { id: 'long', source: { kind: 'agent-message', senderSessionId: 'child' }, content: [{ type: 'text', text }] }
     const queued = p.apply(known, { type: 'agent/inbox/spliced', time: 5, data: { target: 'next-step', start: 0, inserted: [message] } })
     return p.apply(p.apply(queued, { type: 'turn/start', data: { turn: 1 } }), { type: 'user/message', time: 6, data: message }).relays[0]
   }
-  assert.equal(read(words + line).origin.by, 'subagent'); assert.equal(read(`${words}${line}x\n`).origin, null)
+  assert.equal(read(WORDS + line).origin.by, 'subagent'); assert.equal(read(`${WORDS}${line}x\n`).origin, null)
 })

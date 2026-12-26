@@ -10,11 +10,11 @@ const boot = createRequire(dshInstallAnchor()).resolve('@deepseek-ai/dsh-app-boo
 const { evaluatePluginCompatibility } = await import(pathToFileURL(boot).href);
 const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
 
-test('engines.dsh admits DSH 0.2.2-rc.5 and our 0.2.2-rc.5-workain.N build, not 0.2.3 prereleases', () => {
-  for (const runtime of ['0.2.2-rc.5', '0.2.2-rc.5-workain.1', '0.2.2-rc.5-workain.17']) {
+test('engines.dsh admits our builds of DSH from 0.2.2-rc.5-workain.60 on, not older ones and not 0.2.3 prereleases', () => {
+  for (const runtime of ['0.2.2-rc.5-workain.60', '0.2.2-rc.5-workain.61', '0.2.2-rc.5-workain.100']) {
     assert.equal(evaluatePluginCompatibility(manifest, {}, runtime), undefined, runtime);
   }
-  for (const runtime of ['0.2.2-rc.4', '0.2.3-alpha.3', '0.2.3']) {
+  for (const runtime of ['0.2.2-rc.4', '0.2.2-rc.5', '0.2.2-rc.5-workain.58', '0.2.2-rc.5-workain.59', '0.2.3-alpha.3', '0.2.3']) {
     assert.ok(evaluatePluginCompatibility(manifest, {}, runtime)?.requirements?.['engines.dsh'], runtime);
   }
 });
