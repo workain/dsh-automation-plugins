@@ -1,18 +1,18 @@
 # Переписка сессий / Session messaging
 
-Host-only плагин DSH 0.2.2-rc.5, сборка 60 или новее (версия 0.5.10). Отдельные сессии одного зарегистрированного воркспейса переписываются через тулы, без HTTP/cookies и без выдачи чужого текста за поручение пользователя.
+Host-only плагин DSH 0.2.2-rc.5, сборка 60 или новее (версия 0.6.4). Отдельные сессии одного зарегистрированного воркспейса переписываются через тулы, без HTTP/cookies и без выдачи чужого текста за поручение пользователя.
 
 ## Тулы
 
-- `list_workspace_sessions({offset?,limit?})`: точные ID, короткие названия и живой статус; страницы до 100 записей; у дочерних — [родитель](#родитель-в-списке--the-parent-in-the-list). Не запускает сессии. Названия — недоверенные данные.
-- `send_session_message({sessionId,message,operationId,replyTo?})`: до 8000 символов / 24000 UTF-8 байт. `operationId` — обязательный уникальный ключ отправителя; повтор с идентичными аргументами читает прежний результат, но не отправляет заново.
+- `list_workspace_sessions({offset?,limit?,search?,includeTasks?})`: точные ID, короткие названия и живой статус; страницы до 100 записей; у дочерних — [родитель](#родитель-в-списке--the-parent-in-the-list). Не запускает сессии. Названия — недоверенные данные.
+- `send_session_message({sessionId?,message,operationId,replyTo?,wake?})`: до 8000 символов / 24000 UTF-8 байт. `operationId` — обязательный уникальный ключ отправителя; повтор с идентичными аргументами читает прежний результат, но не отправляет заново.
 - `create_workspace_session({operationId,title?,targetGroup?,inheritGroup?,child?,task?})`: создаёт новую независимую сессию в текущем воркспейсе. Не переиспользует существующие диалоги, без `task` не отправляет промпт и не запускает модель. Пресет и права — обычные пользовательские настройки новой сессии, как в GUI; они не копируются у отправителя и не повышаются тулом. С `child:true` или `task`, а также без человека в сессии, созданной агентом, — иначе, см. [Дочерние сессии](#дочерние-сессии--child-sessions). Возвращает точный ID.
 - `archive_workspace_session({sessionId,operationId,stopChildren?})`: штатно архивирует выбранную сессию вместе со всеми сессиями под ней, без удаления истории. Отказывает для самой вызывающей сессии и сессии над ней, субагентов, чужого воркспейса, а также если сама выбранная сессия работает или в ней есть непрочитанное. Если работают сессии под ней, сначала только перечисляет их, см. [Остановка и архив](#остановка-и-архив--stopping-and-archiving). Архивация штатно снимает закрепление (pin).
 - `stop_workspace_session({sessionId,withChildren?})`: останавливает текущий ход другой сессии, как кнопка на странице. Дочерние продолжают работать, если не указать `withChildren:true`.
 
 Пример: сначала получить ID через список, затем `send_session_message({sessionId:"session-…",message:"Какие проверки уже выполнены?",operationId:"checks-question-1"})`.
 
-Получатель видит реальный ID отправителя и `replyTo`. Агент должен ответить, если может, а если не может или не хочет — сказать об этом одной фразой ([Ответы](#ответы-между-сессиями--answers)). Ответ: `send_session_message({sessionId:"session-отправителя",message:"…",operationId:"checks-answer-1",replyTo:"полученный-messageId"})`.
+Получатель видит реальный ID отправителя и `replyTo`. Агент должен ответить, если может, а если не может или не хочет — сказать об этом одной фразой ([Ответы](#ответы-между-сессиями--answers)). Ответ: `send_session_message({message:"…",operationId:"checks-answer-1",replyTo:"полученный-messageId"})`.
 
 For a new message, omit `replyTo` or pass `null` if the provider requires the field. Blank strings are treated as omission. `replyTo` is never required: a turn that a session message started may also send new messages, within the limits below.
 
@@ -443,6 +443,12 @@ dsh позволяет агенту менять любое задание хо�
 - **Известный пробел: обычный ответ остановленного человека.** Пока агент ждёт ответа, остановленный, удалённый или давно не появлявшийся человек может ответить, и ход продолжится с правами того, за кого он идёт. Причина в dsh: результат тула не называет ответившего. Через браузер на хосте организации так пока не ответить: dsh принимает обычные ответы только от владельца хоста, а там им никто не считается. Остаётся плагин или другой код в хосте, который отвечает сам. Запись ответившего и ответы участников делает [harness-control#2865](https://github.com/workain/harness-control/issues/2865).
 - Ждущих расписаний без `setBy`, которые поставила в очередь сборка до 53-й, помнится 256. Более старое считается уведомлением об изменении, и людей за ним никто не проверяет.
 - **Известный пробел: расписание другой сессии, изменённое из хода расписания.** Если владелец сессии остановлен, удалён или не был дольше `absentDays`, тулы этого плагина в ней отказывают. В форке, где никто не писал, они дают только список. Но ход, который начали там только расписания, всё ещё может поставить, изменить или запустить расписание, которое срабатывает в другой сессии. Потом оно отправляет, создаёт и архивирует уже оттуда: с нынешними правами владельца той сессии, не выше участника, если тем, кто записан в расписании, действовать можно. Самими тулами dsh агент раньше мог только изменить такое расписание; с 0.5.1 плагин это в таком ходе запрещает («Задания по расписанию»). Тула для запуска нет, а новое расписание он ставит лишь для своей или новой сессии. Владельца первой сессии в записи нет, поэтому его не проверяют; о форке запись тоже не говорит. Причина в самом dsh: такой ход записывает только тех, кто поставил начавшие его расписания, но не себя. Исправление в dsh ведётся в [harness-control#2878](https://github.com/workain/harness-control/issues/2878); до него эту версию на рабочие хосты не ставить.
+
+## Release 0.6.4
+
+The host supplies a sender ID, message kind, reply reference, timestamp and bounded preview. Reply with the incoming ID in `replyTo` and a fresh `operationId`; a supplied recipient must match. `wake: false` queues without waking an idle session. A running session may consume its queue in the next turn. Keep the same arguments for receipt recovery. Quiet delivery is part of the operation signature, not a new ledger field. The version 4 receipt schema is unchanged. Earlier experimental builds that persisted a wake field are not supported.
+
+`search` matches titles, current presets, goal previews and native todo previews. Missing or inaccessible projections are null. `includeTasks: true` requests linked task summaries on a separate unfiltered page of up to five sessions. It requires the optional board service. In organizations all participants must have current workspace, session and source-specific board access through org-scope. Previews cover up to ten local tasks and two Tracker issues. Unavailable sources return null, not an empty list. No session is started by listing.
 
 ## Выпуск 0.5.10
 

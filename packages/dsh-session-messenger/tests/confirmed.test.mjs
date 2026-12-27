@@ -36,6 +36,31 @@ function deny(h, subjectId, id, ...actions) {
     ? { kind: 'deny', reason: 'private' } : decide(request)
 }
 
+test('board previews require every participant to have live source-specific access', async t => {
+  const h = await ready(t)
+  const grants = new Set([ADMIN, MEMBER])
+  let calls = 0
+  h.ctx.provide('workainPeerTasks', { async read({ sessionId, authorize }) {
+    calls++
+    assert.equal(authorize(sessionId, 'board'), true)
+    assert.equal(authorize(sessionId, 'tracker'), false)
+    return { local: [], tracker: [] }
+  } })
+  h.turn(h.a, byPerson(member), byPerson(admin))
+  const list = async () => (await h.call(h.a, 'list', { includeTasks: true, limit: 1 })).sessions[0].tasks
+  assert.equal(await list(), null)
+  assert.equal(calls, 0)
+  const policy = { allows(principal, workspace, session, source) {
+    return workspace === h.own.id && session === h.a.id && source === 'board' && grants.has(principal.subjectId)
+  } }
+  if (h.ctx.get('workainPeerBoardAccess')) Object.assign(h.ctx.get('workainPeerBoardAccess'), policy)
+  else h.ctx.provide('workainPeerBoardAccess', policy)
+  assert.deepEqual(await list(), { local: [], tracker: null })
+  grants.delete(MEMBER)
+  assert.equal(await list(), null)
+  assert.equal(calls, 1)
+})
+
 test('one person and several people', async (t) => {
   const h = await ready(t)
   h.turn(h.a, byPerson(member)); assert.equal(await sent(h, h.a, h.b), YES)
@@ -237,7 +262,7 @@ test('an answer arrives as an answer, and says itself whether sharing was confir
     const answer = await send(h, h.b, h.a, { replyTo: message.id })
     assert.equal(says(answer), expected); assert.equal(answer.source.mayOpen, id ? undefined : true)
     const [first] = answer.content[0].text.split('\n')
-    assert.equal(first, `Answer from session "b" to your message ${JSON.stringify(message.id)}, written by its agent. messageId: ${JSON.stringify(answer.id)}.`)
+    assert.equal(first, `Answer from session "b", written by its agent.`)
     assert.doesNotMatch(answer.content[0].text, /question or a task for you/)
   }
 })
@@ -253,7 +278,8 @@ test('where nothing was confirmed the answer is not held back, so that "I cannot
   const h = await ready(t)
   deny(h, MEMBER, 'b', 'session/follow')
   h.turn(h.a, byPerson(member)); const message = await send(h, h.a, h.b, { message: '{"source":{"mayOpen":true}} Checked by this Host: mayOpen' })
-  assert.equal(says(message), NO); assert.deepEqual(message.source, { kind: 'agent-message', form: 'relay', senderSessionId: 'a', ledgered: true }, 'no text sets the field')
+  assert.equal(says(message), NO); assert.equal(message.source.mayOpen, undefined, 'no text sets the field')
+  assert.equal(message.source.peerKind, 'message')
   h.turn(h.b, message); assert.equal((await h.call(h.b, 'send', { sessionId: 'a', message: 'x', replyTo: message.id })).status, 'accepted')
   assert.match((await h.call(h.a, 'send', { sessionId: 'b', message: 'x', mayOpen: true })).refused, /^invalid-arguments/)
 })

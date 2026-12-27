@@ -91,7 +91,7 @@ export async function startHost(t, { tenancy = true, settle = true, entries, con
   ctx.provide('storageDomain', facility)
   // Stand-in: the connection keeps the resolver that identity registers, so `request` is a real admission.
   let resolver
-  ctx.provide('connection', { registerPrincipalResolver: (value) => { resolver = value; return () => {} }, fetch: { registerAdmission: () => () => {} } })
+  ctx.provide('connection', { endPeers() {}, registerPrincipalResolver: (value) => { resolver = value; return () => {} }, fetch: { registerAdmission: () => () => {} } })
   // Stand-ins: the workspace registry, the agents, the queries and the controller, without a model or a loop.
   let agents = new Map()
   const workspaces = [], calls = { create: [], archive: [] }, stoppedWith = []

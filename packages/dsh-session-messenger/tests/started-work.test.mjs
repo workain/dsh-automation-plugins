@@ -949,7 +949,10 @@ for (const [name, reason, change] of [['stopped', 'person-stopped', { stoppedPeo
     assert.deepEqual([before.list, before.send, short(before).create], ['ok', 'ok', create], 'before')
     h.policy({ ...BOTH, absentDays: 10, ...change })
     assert.deepEqual(short(await outcomes(h, agent, h.old)), reason ? { list: reason, send: reason, create: reason, archive: reason } : { list: 'ok', send: 'ok', create, archive: REFUSED })
-    h.turn(agent, byPerson(admin)); assert.deepEqual(await outcomes(h, agent, h.old), { list: 'ok', send: 'ok', create: 'ok', archive: 'ok' }, 'Bob writes there himself')
+    // A new submission counts as presence, unlike a message taken from history.
+    const written = text('text', byPerson(admin))
+    agent.session.append('agent/inbox/spliced', { target: 'next-turn', start: 0, inserted: [written] })
+    h.turn(agent, written); assert.deepEqual(await outcomes(h, agent, h.old), { list: 'ok', send: 'ok', create: 'ok', archive: 'ok' }, 'Bob writes there himself')
   })
 }
 

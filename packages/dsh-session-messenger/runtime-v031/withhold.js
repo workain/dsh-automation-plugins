@@ -75,9 +75,9 @@ export function withholdMessages(ctx, { access, freezeMessage, refused, wait = W
     if (withheld.size === 0) return decision
     return { ...decision, messages: decision.messages.map((message) => {
       if (!withheld.has(message.id)) return message
-      const { mayOpen, ...source } = message.source
+      const { mayOpen, preview, bodyOffset, peerKind, replyTo, ...source } = message.source
       // The same message with another text, so that the turn still acts for the same people and is refused what they may not do.
-      return freezeMessage({ ...message, source, content: [{ type: 'text', text: LINES[withheld.get(message.id)](source.senderSessionId) }] })
+      return freezeMessage({ ...message, source: { ...source, withheld: true }, content: [{ type: 'text', text: LINES[withheld.get(message.id)](source.senderSessionId) }] })
     }) }
   })
   return () => { unloaded = true; stop() }

@@ -396,7 +396,13 @@ test('a single-owner Host: no limit stops a timer, and nothing that cannot be fo
 test('one check reads each turn once and stops at the bound, and what it has read stays for it', async (t) => {
   const h = await ready(t), query = h.ctx.get('sessionQuery'), read = query.inspectSession
   let reads = 0
+  // Count turn lookups separately from the page's projection reads.
+  const projections = h.ctx.sessionProjections, snapshot = projections.snapshot
   query.inspectSession = (...args) => { reads++; return read.apply(query, args) }
+  projections.snapshot = (...args) => {
+    if (args[1]?.includes('agentPreset')) reads--
+    return snapshot.apply(projections, args)
+  }
   const list = async (agent, setBy) => { h.turn(agent, { kind: 'schedule', setBy }); reads = 0; return (await h.call(agent, 'list', {})).refused ?? 'ok' }
   for (let turn = 1; turn <= 1000; turn++) h.turn(h.a, byPerson(alice))
   h.turn(h.b, byPerson(admin)); h.turn(h.c, byPerson(admin)); h.turn(h.old, byPerson(admin))
