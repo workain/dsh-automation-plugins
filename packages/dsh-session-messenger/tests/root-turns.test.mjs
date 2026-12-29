@@ -53,6 +53,49 @@ for (const [name, reply] of [['new messages', () => false], ['replies', count =>
   })
 }
 
+/** A child needs a title, and this host has no titles of its own: stand-ins for them. */
+function titles(h) {
+  const stored = new Map()
+  h.ctx.provide('sessionTitle', {})
+  h.ctx.sessionController.rename = async ({ sessionId, title }) => { stored.set(sessionId, { title, source: { kind: 'user' }, eventSeq: 1 }); return { title, seq: 1 } }
+  h.ctx.sessionQuery.readTitleSnapshot = async sessionId => ({ title: stored.get(sessionId) })
+}
+/** A session that `parent` creates, in the turn that it is in. */
+async function made(h, parent, args = {}) {
+  const { sessionId, refused } = await h.call(parent, 'create', args)
+  return h.agents.get(sessionId) ?? assert.fail(refused)
+}
+const CHILD = { child: true, title: 'A child' }
+
+test('a parent and its child: 40 after the first, whichever of them starts', async (t) => {
+  const h = await ready(t); titles(h)
+  h.turn(h.a, byPerson(member))
+  const child = await made(h, h.a, CHILD)
+  for (const agents of [[h.a, child], [child, h.a]]) {
+    h.turn(agents[0], byPerson(member))
+    assert.deepEqual(await round(h, agents), [41, 'pair-message-limit'])
+  }
+})
+
+test('every other pair stays at 4: an ordinary created session, two children, a grandchild with the first parent', async (t) => {
+  const h = await ready(t); titles(h)
+  h.turn(h.a, byPerson(member))
+  const ordinary = await made(h, h.a), first = await made(h, h.a, CHILD), second = await made(h, h.a, CHILD)
+  h.turn(first, byPerson(member))
+  const grandchild = await made(h, first, CHILD)
+  for (const agents of [[h.a, ordinary], [first, second], [h.a, grandchild]]) {
+    h.turn(agents[0], byPerson(member))
+    assert.deepEqual(await round(h, agents), [5, 'pair-message-limit'])
+  }
+})
+
+test('the total of one request also stops a parent and its child', async (t) => {
+  const h = await ready(t, { limits: { messagesPerRootTurn: 20 } }); titles(h)
+  h.turn(h.a, byPerson(member))
+  const child = await made(h, h.a, CHILD)
+  assert.deepEqual(await round(h, [h.a, child]), [21, 'message-budget'])
+})
+
 test('a ring of three: 13, or what the total allows', async (t) => {
   const h = await ready(t)
   h.turn(h.a, byPerson(member))

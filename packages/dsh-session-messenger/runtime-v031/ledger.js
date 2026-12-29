@@ -35,12 +35,21 @@ export const recordOfMessage = acting => ({ ...record(acting, acting.messageRoot
 
 /** How many counted messages one root turn allows between two sessions, both directions together (design 3.6). */
 export const MESSAGES_PER_PAIR = 4
+/** The same between a session and the child that it created, so that normal supervision is not cut off. */
+export const MESSAGES_PER_PARENT_AND_CHILD = 40
+
+/** Whether one of the two created the other one with `child`, by the ledger of created sessions. */
+const parentAndChild = (rowOf, a, b) => [[a, b], [b, a]].some(([parent, child]) => {
+  const row = rowOf(child)
+  return row?.origin?.child === true && row.sender === parent
+})
 
 /**
  * Why this turn may not send to that session any more. A turn that a person, a timer or a webhook started is never
  * limited here. Rows whose outcome is unknown count, refused ones do not.
+ * @param rowOf reads the ledger row of the call that created a session.
  */
-export function messageLimit(table, acting, from, to) {
+export function messageLimit(table, acting, from, to, rowOf = () => undefined) {
   if (!acting.counted) return undefined
   const total = new Map(acting.messageRoots.map(root => [root, 0])), pair = new Map(total)
   for (const [, row] of table.entries()) {
@@ -51,7 +60,7 @@ export function messageLimit(table, acting, from, to) {
       if (between) pair.set(root, pair.get(root) + 1)
     }
   }
-  if (Math.max(...pair.values()) >= MESSAGES_PER_PAIR) return 'pair-message-limit'
+  if (Math.max(...pair.values()) >= (parentAndChild(rowOf, from, to) ? MESSAGES_PER_PARENT_AND_CHILD : MESSAGES_PER_PAIR)) return 'pair-message-limit'
   return Math.max(...total.values()) >= acting.policy.limits.messagesPerRootTurn ? 'message-budget' : undefined
 }
 

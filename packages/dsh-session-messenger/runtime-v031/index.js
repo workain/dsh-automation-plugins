@@ -70,7 +70,7 @@ export async function apply(ctx, config) {
   const access = createAccess(ctx, { hostType, policies: { tenancy: filePolicy, 'single-owner': () => settings }, readTurnState, recordsSetters,
     receivedBy: sessionId => new Map([...receipts.entries()].filter(([, row]) => row.target === sessionId).map(([, row]) => [row.messageId, row])),
     originOf: rowOf, recorded: session => recordOf(session) !== null })
-  const service = createMessagingService(ctx, { table: receipts, createUserMessage, freezeMessage, access, unfinished: children.unfinished, aboveOf: children.above, parentOf: children.parentOf, places: children.places, reserve })
+  const service = createMessagingService(ctx, { table: receipts, createUserMessage, freezeMessage, access, unfinished: children.unfinished, aboveOf: children.above, parentOf: children.parentOf, places: children.places, rowOf, reserve })
   const lifecycle = createLifecycleService(ctx, { table: operations, access, children, tasks, reserve })
   ctx.on('agent/created', children.finishOpened)
   // Sessions that are open already when the plugin is loaded again.
