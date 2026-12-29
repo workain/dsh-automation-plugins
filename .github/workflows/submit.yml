@@ -1,23 +1,23 @@
-# harness-control#3287: a merge to main packs each plugin and puts its version into the plugin store, where an admin
+# harness-control#3287: a merge to the default branch packs each plugin and puts its version into the plugin store, where an admin
 # rolls it out. The package tests need a dsh installation and the private dsh-workain-plugins, so they are not run
 # here: they run before the merge, as the README says.
 name: submit
 
+# This repository has no `main`: the job follows whatever the default branch is.
 on:
   push:
-    branches: [main]
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: submit
+  group: submit-${{ github.ref }}
 
 jobs:
   submit:
     name: Pack and submit to the plugin store
-    if: github.ref == 'refs/heads/main'
+    if: github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
