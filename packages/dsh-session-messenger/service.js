@@ -58,7 +58,7 @@ export const validText = text => typeof text === 'string' && text.trim() !== '' 
  * @param reserve runs one reservation at a time, also those of created sessions with a task, which count in the same ledger.
  * Live runtime dependencies are injected so tests use the exact service without a second implementation.
  */
-export function createMessagingService(ctx, { table, createUserMessage, freezeMessage, access, unfinished = () => false, aboveOf = () => [], parentOf = () => null, places, reserve = run => run(), now = Date.now }) {
+export function createMessagingService(ctx, { table, createUserMessage, freezeMessage, access, unfinished = () => false, aboveOf = () => [], parentOf = () => null, places, rowOf, reserve = run => run(), now = Date.now }) {
   if (typeof access?.require !== 'function') fail('access-check-required')
   const prune = createPruning(table)
   /** Refuse a message that would start one more session than may work on this Host. Nothing is written, so the same call works later. */
@@ -224,7 +224,7 @@ export function createMessagingService(ctx, { table, createUserMessage, freezeMe
       return turn
     }
     const requireRoom = (turn) => {
-      const limit = messageLimit(table, turn, sender.id, a.sessionId)
+      const limit = messageLimit(table, turn, sender.id, a.sessionId, rowOf)
       if (limit) fail(LIMITS[limit])
     }
     requireRoom(acting)
