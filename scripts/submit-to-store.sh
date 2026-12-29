@@ -14,6 +14,10 @@ if [ -z "${HC_PLUGIN_STORE_URL:-}" ] || [ -z "${HC_PLUGIN_STORE_KEY:-}" ]; then
   echo "::warning::nothing submitted: set the variable HC_PLUGIN_STORE_URL and the secret HC_PLUGIN_STORE_KEY"
   exit 0
 fi
+case "$HC_PLUGIN_STORE_URL" in
+  https://* | http://127.0.0.1:* | http://localhost:*) ;;
+  *) echo "::error::HC_PLUGIN_STORE_URL must be https: the key is sent to it"; exit 1 ;;
+esac
 
 # Did this push change what the package ships? Tests and Markdown alone do not need a new version.
 changed() {
