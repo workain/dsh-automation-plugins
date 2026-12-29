@@ -1,0 +1,45 @@
+# harness-control#3287: a merge to main packs each plugin and puts its version into the plugin store, where an admin
+# rolls it out. The package tests need a dsh installation and the private dsh-workain-plugins, so they are not run
+# here: they run before the merge, as the README says.
+name: submit
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: submit
+
+jobs:
+  submit:
+    name: Pack and submit to the plugin store
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: '24.22.1'
+          package-manager-cache: false
+      - name: Pack
+        run: |
+          set -euo pipefail
+          for dir in packages/*/; do
+            p="$(basename "$dir")"
+            mkdir -p "$RUNNER_TEMP/packages/$p"
+            npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP/packages/$p" "./packages/$p"
+          done
+      - name: Upload
+        env:
+          HC_PLUGIN_STORE_URL: ${{ vars.HC_PLUGIN_STORE_URL }}
+          HC_PLUGIN_STORE_KEY: ${{ secrets.HC_PLUGIN_STORE_KEY }}
+          BEFORE: ${{ github.event.before }}
+        run: scripts/submit-to-store.sh "$RUNNER_TEMP/packages"
