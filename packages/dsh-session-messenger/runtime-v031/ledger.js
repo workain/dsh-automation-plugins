@@ -93,6 +93,30 @@ export function createLock() {
 }
 
 const SETTLED = new Set(['accepted', 'completed', 'rejected'])
+
+/** How many receipts of messages the ledger holds: this many between parents and their children, and this many of all others. */
+export const MAX_RECEIPTS = 10000
+/** More messages than can wait for one session, and be in its running turn, together (16 each). */
+const MAY_BE_NEEDED = 32
+/**
+ * Whether there is a receipt free for a message between these two. Parents and children have receipts of their own, so they never use
+ * up those of others. When theirs are used up, the oldest settled ones go, a tenth at a time. The newest ones of each recipient go
+ * last, because its turn acts for the people in them. One without a sure outcome never goes.
+ */
+export async function receiptFree(table, related, from, to) {
+  const own = related(from, to), rows = [...table.entries()].filter(([, row]) => related(row.sender, row.target) === own)
+  if (rows.length < MAX_RECEIPTS || !own) return rows.length < MAX_RECEIPTS
+  const newer = new Map(), first = [], last = []
+  for (const [key, row] of rows.filter(([, row]) => SETTLED.has(row.status)).sort(([, a], [, b]) => b.createdAt - a.createdAt)) {
+    const count = newer.get(row.target) ?? 0
+    newer.set(row.target, count + 1)
+    ;(count < MAY_BE_NEEDED ? last : first).unshift(key)
+  }
+  const old = [...first, ...last].slice(0, rows.length - MAX_RECEIPTS * 0.9)
+  if (old.length > 0) await table.deleteMany(old)
+  return rows.length - old.length < MAX_RECEIPTS
+}
+
 const EVERY = 60 * 60 * 1000
 /**
  * Remove settled receipts that are older than the policy keeps them, at most once an hour.

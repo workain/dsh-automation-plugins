@@ -366,3 +366,18 @@ test('a session whose creation has an unknown outcome counts: it may exist', asy
     later(); assert.equal(code(await h.call(h.a, 'create')), 'create-limit', status)
   }
 })
+
+test('the record of an archived child stays as long as the messages between it and its parent', async (t) => {
+  // People who were not here for days may do nothing, so this starts without the days of the tests before.
+  ahead = 0
+  const h = await ready(t, { limits: { receiptDays: 2 } }); titles(h)
+  const day = 24 * 60 * 60 * 1000, created = id => [...h.table('operations').entries()].some(([, row]) => row.kind === 'create' && row.sessionId === id)
+  h.turn(h.a, byPerson(member))
+  const child = await made(h, h.a, CHILD), silent = await made(h, h.a, CHILD)
+  later(1.5 * day); assert.equal(await pass(h, h.a, child, { open: false }), 'accepted')
+  h.archived.push(child.id, silent.id)
+  later(day); await made(h, h.a)
+  assert.deepEqual([created(child.id), created(silent.id)], [true, false])
+  later(2 * day); assert.equal(await pass(h, h.a, h.b, { open: false }), 'accepted'); await made(h, h.a)
+  assert.equal(created(child.id), false, 'the message is gone, and so is the record')
+})

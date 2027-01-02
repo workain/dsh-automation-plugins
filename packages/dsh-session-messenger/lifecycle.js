@@ -82,7 +82,8 @@ export function createLifecycleService(ctx, { table, access, children, tasks, re
   }
 
   // The row of a created session says whom its creator acted for, so it stays as long as the session is in use.
-  const prune = createPruning(table, row => row.kind === 'create' && inUse(ctx.workspaceRegistry, row))
+  // The row of a child also stays as long as messages between it and its parent: without it they would count as those of others.
+  const prune = createPruning(table, row => row.kind === 'create' && (inUse(ctx.workspaceRegistry, row) || (row.origin?.child === true && tasks?.wrote(row.sender, row.sessionId))))
 
   function scope(exec, expected, targetId) {
     if (closed || poisoned) fail(closed ? 'plugin-unloaded' : 'storage-uncertain-reload-required')

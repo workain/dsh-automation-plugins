@@ -1,8 +1,7 @@
 import { createHash } from 'node:crypto'
-import { messageLimit, recordOfMessage } from './ledger.js'
+import { MAX_RECEIPTS, messageLimit, recordOfMessage } from './ledger.js'
 import { composeMessage, LIMITS } from './service.js'
 
-const MAX_RECORDS = 10000
 const fail = code => { throw new Error(`Session lifecycle: ${code}`) }
 const keyOf = id => createHash('sha256').update(`task\0${id}`).digest('hex')
 
@@ -17,10 +16,14 @@ export function createTasks({ receipts, relations = () => () => false, createUse
     compose: (senderId, text) => composeMessage({ createUserMessage, freezeMessage }, senderId, text, { task: true }),
     /** Refuse a message that this request may not send any more. The task of a new `child` has no limit; the ledger does not name it yet. */
     requireRoom(acting, from, to, child) {
-      if (receipts.size >= MAX_RECORDS) fail('durable-ledger-full')
-      const limit = child ? undefined : messageLimit(receipts, acting, from, to, relations())
+      if (child) return
+      const related = relations()
+      if ([...receipts.entries()].filter(([, row]) => !related(row.sender, row.target)).length >= MAX_RECEIPTS) fail('durable-ledger-full')
+      const limit = messageLimit(receipts, acting, from, to, related)
       if (limit) fail(LIMITS[limit])
     },
+    /** Whether there are receipts of messages between these two. */
+    wrote: (a, b) => [...receipts.entries()].some(([, { sender, target }]) => (sender === a && target === b) || (sender === b && target === a)),
     reserve: (acting, { signature, sender, sessionId, workspaceId, incarnation, createdAt }, messageId) => receipts.put(keyOf(messageId), { signature, sender, target: sessionId,
       workspaceId, incarnation, messageId, status: 'reserved', createdAt, depth: 0, ...recordOfMessage(acting) }),
     /** Note what became of it. A refused one is given back to the limits, one with an unknown outcome is not. */

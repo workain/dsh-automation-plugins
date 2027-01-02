@@ -71,6 +71,7 @@ function fixture() {
     get: key => rows.has(key) ? structuredClone(rows.get(key)) : undefined,
     entries: () => [...rows].map(([key, row]) => [key, structuredClone(row)]),
     get size() { return rows.size },
+    async deleteMany(keys) { for (const key of keys) rows.delete(key) },
     async put(key, row) {
       calls.puts.push(structuredClone(row))
       await hooks.put?.(key, row)
@@ -450,6 +451,29 @@ test('per-pair limit is four per minute, resets at exact minute boundary', async
   for (let n = 0; n < 4; n++) await f.send()
   await fails(() => f.send(), 'conversation-rate-limit')
   f.tick(60000); assert.equal((await f.send()).status, 'accepted')
+})
+
+test('messages between a parent and its child and all others have receipts of their own; the oldest of a parent and its child make room', async () => {
+  const f = fixture(), svc = f.makeService({ relations: () => (a, b) => [a, b].sort().join() === 'sender,target' }); f.add('other')
+  const fill = (name, row, count) => { for (let n = 0; n < count; n++) f.rows.set(`${name}-${n}`, { messageId: `${name}-${n}`, status: 'accepted', createdAt: 900000 + n, ...row }) }
+  const left = name => [...f.rows.keys()].filter(key => key.startsWith(`${name}-`)).length
+  const related = { sender: 'sender', target: 'target' }
+  // The oldest: one without a sure outcome, and the last 40 that reached the parent.
+  fill('unsure', { ...related, status: 'unknown', createdAt: 1 }, 1)
+  fill('parent', { sender: 'target', target: 'sender' }, 40); for (const [key, row] of f.rows) if (key.startsWith('parent-')) row.createdAt -= 800000
+  fill('child', related, 9959)
+  assert.equal((await f.send({ sessionId: 'other' }, f.sender, svc)).status, 'accepted', 'the others have room')
+  assert.equal(f.rows.size, 10001, 'and nothing went for them')
+  assert.equal((await f.send({}, f.sender, svc)).status, 'accepted')
+  assert.deepEqual([left('unsure'), left('parent'), left('child')], [1, 32, 8967], 'a thousand went')
+  assert.deepEqual([f.rows.has('parent-7'), f.rows.has('parent-8'), f.rows.has('child-991'), f.rows.has('child-992')], [false, true, false, true], 'the oldest ones')
+  // The others have used up theirs: only they are refused, and nothing of theirs goes.
+  fill('filler', { sender: 'x', target: 'y' }, 9999)
+  await fails(() => f.send({ sessionId: 'other' }, f.sender, svc), 'durable-ledger-full')
+  assert.equal((await f.send({}, f.sender, svc)).status, 'accepted'); assert.equal(left('filler'), 9999)
+  // Nothing may go: then the parent and its child are refused, and the ledger does not grow.
+  f.rows.clear(); fill('unsure', { ...related, status: 'unknown' }, 10000)
+  await fails(() => f.send({}, f.sender, svc), 'durable-ledger-full'); assert.equal(f.rows.size, 10000)
 })
 
 test('sender limit is twelve per minute across targets', async () => {

@@ -1,17 +1,16 @@
 import { createHash } from 'node:crypto'
 import { frame } from './frame.js'
-import { createPruning, messageLimit, recordOfMessage } from './ledger.js'
+import { createPruning, messageLimit, receiptFree, recordOfMessage } from './ledger.js'
 import { stoppedBy, wakes } from './stopped.js'
 
 const ID = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/
-const MAX_RECORDS = 10000
 const MAX_WORKSPACE_SESSIONS = 5000
 const MAX_PER_MINUTE = 12
 const hash = value => createHash('sha256').update(value).digest('hex')
 const fail = code => { throw new Error(`Session messenger: ${code}`) }
 export const LIMITS = {
   'pair-message-limit': 'pair-message-limit: these two sessions have used up their messages for this request. Stop, do not retry and do not go through another session; say so and wait for a person.',
-  'message-budget': 'message-budget: the messages for this request are used up in all sessions together. Stop, do not retry; say so and wait for a person.',
+  'message-budget': 'message-budget: the messages for this request are used up in all sessions together; only messages between a parent and its child session still go. Stop, do not retry; say so and wait for a person.',
 }
 const textId = value => typeof value === 'string' && ID.test(value)
 const clone = value => structuredClone(value)
@@ -205,9 +204,12 @@ export function createMessagingService(ctx, { table, createUserMessage, freezeMe
       scope(exec, workspace, a.sessionId)
       return receipt(previous, true, waits)
     }
-    try { await prune(acting.policy.limits.receiptDays, now()) }
-    catch { poisoned = true; fail('storage-uncertain-reload-required') }
-    if (table.size >= MAX_RECORDS) fail('durable-ledger-full')
+    let free
+    try {
+      await prune(acting.policy.limits.receiptDays, now())
+      free = await receiptFree(table, relations(), sender.id, a.sessionId)
+    } catch { poisoned = true; fail('storage-uncertain-reload-required') }
+    if (!free) fail('durable-ledger-full')
     const records = [...table.entries()].map(([, row]) => row)
     let depth = 0
     if (a.replyTo) {
