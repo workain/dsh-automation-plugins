@@ -424,7 +424,7 @@ test('after a stop of the Host a waiting message holds no place until something 
   assert.equal(reason(await child(h, a, {}, byPerson(member))), 'running-limit', 'now it works')
 })
 
-const withTask = [CREATE, { child: true, title: 'x', task: TASK }]
+const withTask = [CREATE, { title: 'x', task: TASK }]
 
 test('a task counts as a message of the request', async (t) => {
   const h = await organization(t, { limits: { messagesPerRootTurn: 1 } }), a = await h.session('a'), b = await h.session('b'); await h.session('c')
@@ -437,6 +437,15 @@ test('a task counts as a message of the request', async (t) => {
     assert.deepEqual(steps.map(([tool]) => reason(h.answers(b, tool)[before[tool]])), expected)
   }
   assert.equal(h.calls.create.length, 1, 'the second one was refused before anything was created')
+})
+
+test('the task of a child counts for nothing', async (t) => {
+  const h = await organization(t, { limits: { messagesPerRootTurn: 1 } }), a = await h.session('a'), b = await h.session('b'); await h.session('c')
+  const toChild = [CREATE, { ...withTask[1], child: true }], other = [SEND, { sessionId: 'c', message: 'x' }]
+  h.play('b', ...[toChild, other, toChild, other].map(([tool, args]) => [[tool, { operationId: `op-${++operations}`, ...args }]]), 'done')
+  assert.equal((await use(h, a, SEND, { sessionId: 'b', message: 'x' }, byPerson(member))).status, 'accepted')
+  await until(() => h.answers(b, SEND).length === 2 && b.status === 'idle')
+  assert.deepEqual([h.answers(b, CREATE).map(({ task }) => task), h.answers(b, SEND).map(reason)], [['sent', 'sent'], ['accepted', 'message-budget']])
 })
 
 test('a message of another session of the same request cannot slip in while the task is being reserved', async (t) => {

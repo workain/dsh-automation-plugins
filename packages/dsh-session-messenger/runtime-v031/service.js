@@ -1,17 +1,16 @@
 import { createHash } from 'node:crypto'
 import { frame } from './frame.js'
-import { createPruning, messageLimit, recordOfMessage } from './ledger.js'
+import { createPruning, messageLimit, receiptFree, recordOfMessage } from './ledger.js'
 import { stoppedBy, wakes } from './stopped.js'
 
 const ID = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/
-const MAX_RECORDS = 10000
 const MAX_WORKSPACE_SESSIONS = 5000
 const MAX_PER_MINUTE = 12
 const hash = value => createHash('sha256').update(value).digest('hex')
 const fail = code => { throw new Error(`Session messenger: ${code}`) }
 export const LIMITS = {
   'pair-message-limit': 'pair-message-limit: these two sessions have used up their messages for this request. Stop, do not retry and do not go through another session; say so and wait for a person.',
-  'message-budget': 'message-budget: the messages for this request are used up in all sessions together. Stop, do not retry; say so and wait for a person.',
+  'message-budget': 'message-budget: the messages for this request are used up in all sessions together; only messages between a parent and its child session still go. Stop, do not retry; say so and wait for a person.',
 }
 const textId = value => typeof value === 'string' && ID.test(value)
 const clone = value => structuredClone(value)
@@ -55,10 +54,11 @@ export const validText = text => typeof text === 'string' && text.trim() !== '' 
 /**
  * @param aboveOf reads the ids of the sessions above another one (children.js).
  * @param parentOf reads the parent and the depth of a child from the header of a session (children.js).
+ * @param relations reads who is parent and child now (parentsAndChildren in ledger.js).
  * @param reserve runs one reservation at a time, also those of created sessions with a task, which count in the same ledger.
  * Live runtime dependencies are injected so tests use the exact service without a second implementation.
  */
-export function createMessagingService(ctx, { table, createUserMessage, freezeMessage, access, unfinished = () => false, aboveOf = () => [], parentOf = () => null, places, rowOf, reserve = run => run(), now = Date.now }) {
+export function createMessagingService(ctx, { table, createUserMessage, freezeMessage, access, unfinished = () => false, aboveOf = () => [], parentOf = () => null, places, relations = () => () => false, reserve = run => run(), now = Date.now }) {
   if (typeof access?.require !== 'function') fail('access-check-required')
   const prune = createPruning(table)
   /** Refuse a message that would start one more session than may work on this Host. Nothing is written, so the same call works later. */
@@ -204,9 +204,12 @@ export function createMessagingService(ctx, { table, createUserMessage, freezeMe
       scope(exec, workspace, a.sessionId)
       return receipt(previous, true, waits)
     }
-    try { await prune(acting.policy.limits.receiptDays, now()) }
-    catch { poisoned = true; fail('storage-uncertain-reload-required') }
-    if (table.size >= MAX_RECORDS) fail('durable-ledger-full')
+    let free
+    try {
+      await prune(acting.policy.limits.receiptDays, now())
+      free = await receiptFree(table, relations(), sender.id, a.sessionId)
+    } catch { poisoned = true; fail('storage-uncertain-reload-required') }
+    if (!free) fail('durable-ledger-full')
     const records = [...table.entries()].map(([, row]) => row)
     let depth = 0
     if (a.replyTo) {
@@ -224,7 +227,7 @@ export function createMessagingService(ctx, { table, createUserMessage, freezeMe
       return turn
     }
     const requireRoom = (turn) => {
-      const limit = messageLimit(table, turn, sender.id, a.sessionId, rowOf)
+      const limit = messageLimit(table, turn, sender.id, a.sessionId, relations())
       if (limit) fail(LIMITS[limit])
     }
     requireRoom(acting)
@@ -233,10 +236,13 @@ export function createMessagingService(ctx, { table, createUserMessage, freezeMe
     const open = ctx.agents.get(a.sessionId)
     if (!open || wakesNow(open, acting, sender)) requirePlace(acting, sender.id, a.sessionId)
     const time = now()
-    const recent = records.filter(row => time - row.createdAt < 60000)
-    if (recent.filter(row => row.sender === sender.id).length >= MAX_PER_MINUTE) fail('sender-rate-limit')
-    if (recent.filter(row => row.sender === sender.id && row.target === a.sessionId).length >= 4) fail('conversation-rate-limit')
-    if (recent.filter(row => row.target === a.sessionId).length >= 24) fail('target-rate-limit')
+    const related = relations()
+    if (!related(sender.id, a.sessionId)) {
+      const recent = records.filter(row => time - row.createdAt < 60000 && !related(row.sender, row.target))
+      if (recent.filter(row => row.sender === sender.id).length >= MAX_PER_MINUTE) fail('sender-rate-limit')
+      if (recent.filter(row => row.sender === sender.id && row.target === a.sessionId).length >= 4) fail('conversation-rate-limit')
+      if (recent.filter(row => row.target === a.sessionId).length >= 24) fail('target-rate-limit')
+    }
     // Metadata lookup is cold/read-only; reject subagent and migration targets before activation.
     const found = await ctx.sessionQuery.filterSessions([{ kind: 'id', values: [a.sessionId] }], exec.signal)
     if (found.length !== 1 || found[0].header.id !== a.sessionId || found[0].header.origin === 'subagent'

@@ -67,14 +67,50 @@ async function made(h, parent, args = {}) {
 }
 const CHILD = { child: true, title: 'A child' }
 
-test('a parent and its child: 40 after the first, whichever of them starts', async (t) => {
-  const h = await ready(t); titles(h)
+/** One message after the other within the same minute, each in the turn that the last one started. */
+async function quickly(h, agents, times) {
+  for (let count = 0; count < times; count++) assert.equal(await pass(h, agents[count % agents.length], agents[(count + 1) % agents.length], { wait: false }), 'accepted', `message ${count + 1}`)
+}
+
+test('a parent and its child: no limit per request or per minute, whichever of them starts', async (t) => {
+  const h = await ready(t, { limits: { messagesPerRootTurn: 3 } }); titles(h)
   h.turn(h.a, byPerson(member))
   const child = await made(h, h.a, CHILD)
   for (const agents of [[h.a, child], [child, h.a]]) {
-    h.turn(agents[0], byPerson(member))
-    assert.deepEqual(await round(h, agents), [41, 'pair-message-limit'])
+    later(); h.turn(agents[0], byPerson(member))
+    await quickly(h, agents, 210)
   }
+  // Many in one direction, as from a parent that gives its child one instruction after the other.
+  later(); h.turn(h.a, byPerson(member))
+  for (let i = 0; i < 30; i++) assert.equal(await pass(h, h.a, child, { open: false, wait: false }), 'accepted')
+})
+
+test('messages between a parent and its child use up nothing of the others, and the others keep their limits', async (t) => {
+  const h = await ready(t, { limits: { messagesPerRootTurn: 2 } }); titles(h)
+  h.turn(h.a, byPerson(member))
+  const child = await made(h, h.a, CHILD)
+  later(); await quickly(h, [h.a, child], 60)
+  // `a` is in a turn of the same request. In this minute it has sent 30 messages and received 30.
+  assert.equal(await pass(h, h.a, h.b, { wait: false }), 'accepted')
+  assert.equal(await pass(h, h.b, h.a, { wait: false }), 'accepted')
+  assert.equal(await pass(h, h.a, h.b, { wait: false }), 'message-budget')
+  assert.equal(await pass(h, h.a, child, { wait: false }), 'accepted', 'the budget of the others stops no message to the child')
+  later(); h.turn(h.a, byPerson(member))
+  for (const expected of [...Array(4).fill('accepted'), 'conversation-rate-limit']) assert.equal(await pass(h, h.a, h.b, { open: false, wait: false }), expected)
+  assert.equal(await pass(h, h.a, child, { open: false, wait: false }), 'accepted')
+})
+
+test('a child has no limit to its parent when others have used up what may reach the parent in a minute', async (t) => {
+  const senders = Array.from({ length: 7 }, (_, index) => `s${index}`)
+  const h = await ready(t, { sessions: ['a', ...senders] }); titles(h)
+  h.turn(h.a, byPerson(member))
+  const child = await made(h, h.a, CHILD)
+  later(); h.turn(child, byPerson(member))
+  for (let i = 0; i < 30; i++) assert.equal(await pass(h, child, h.a, { open: false, wait: false }), 'accepted')
+  for (const id of senders) h.turn(h[id], byPerson(member))
+  for (let i = 0; i < 24; i++) assert.equal(await pass(h, h[senders[i % 6]], h.a, { open: false, wait: false }), 'accepted')
+  assert.equal(await pass(h, h.s6, h.a, { open: false, wait: false }), 'target-rate-limit')
+  assert.equal(await pass(h, child, h.a, { open: false, wait: false }), 'accepted')
 })
 
 test('every other pair stays at 4: an ordinary created session, two children, a grandchild with the first parent', async (t) => {
@@ -87,13 +123,6 @@ test('every other pair stays at 4: an ordinary created session, two children, a 
     h.turn(agents[0], byPerson(member))
     assert.deepEqual(await round(h, agents), [5, 'pair-message-limit'])
   }
-})
-
-test('the total of one request also stops a parent and its child', async (t) => {
-  const h = await ready(t, { limits: { messagesPerRootTurn: 20 } }); titles(h)
-  h.turn(h.a, byPerson(member))
-  const child = await made(h, h.a, CHILD)
-  assert.deepEqual(await round(h, [h.a, child]), [21, 'message-budget'])
 })
 
 test('a ring of three: 13, or what the total allows', async (t) => {
@@ -336,4 +365,19 @@ test('a session whose creation has an unknown outcome counts: it may exist', asy
     for (const [key, row] of h.table('operations').entries()) await h.table('operations').put(key, { ...row, status })
     later(); assert.equal(code(await h.call(h.a, 'create')), 'create-limit', status)
   }
+})
+
+test('the record of an archived child stays as long as the messages between it and its parent', async (t) => {
+  // People who were not here for days may do nothing, so this starts without the days of the tests before.
+  ahead = 0
+  const h = await ready(t, { limits: { receiptDays: 2 } }); titles(h)
+  const day = 24 * 60 * 60 * 1000, created = id => [...h.table('operations').entries()].some(([, row]) => row.kind === 'create' && row.sessionId === id)
+  h.turn(h.a, byPerson(member))
+  const child = await made(h, h.a, CHILD), silent = await made(h, h.a, CHILD)
+  later(1.5 * day); assert.equal(await pass(h, h.a, child, { open: false }), 'accepted')
+  h.archived.push(child.id, silent.id)
+  later(day); await made(h, h.a)
+  assert.deepEqual([created(child.id), created(silent.id)], [true, false])
+  later(2 * day); assert.equal(await pass(h, h.a, h.b, { open: false }), 'accepted'); await made(h, h.a)
+  assert.equal(created(child.id), false, 'the message is gone, and so is the record')
 })

@@ -35,32 +35,33 @@ export const recordOfMessage = acting => ({ ...record(acting, acting.messageRoot
 
 /** How many counted messages one root turn allows between two sessions, both directions together (design 3.6). */
 export const MESSAGES_PER_PAIR = 4
-/** The same between a session and the child that it created, so that normal supervision is not cut off. */
-export const MESSAGES_PER_PARENT_AND_CHILD = 40
-
-/** Whether one of the two created the other one with `child`, by the ledger of created sessions. */
-const parentAndChild = (rowOf, a, b) => [[a, b], [b, a]].some(([parent, child]) => {
-  const row = rowOf(child)
-  return row?.origin?.child === true && row.sender === parent
-})
+/**
+ * Tells of two sessions whether one created the other one with `child`, by the ledger of created sessions as it is now.
+ * Messages between such two have no limit on their number: none per request, none per minute, and they count for nobody else either.
+ */
+export function parentsAndChildren(operations) {
+  const parents = new Map([...operations.entries()].filter(([, row]) => row.kind === 'create' && row.origin?.child === true && row.status !== 'rejected')
+    .map(([, row]) => [row.sessionId, row.sender]))
+  return (a, b) => parents.get(a) === b || parents.get(b) === a
+}
 
 /**
  * Why this turn may not send to that session any more. A turn that a person, a timer or a webhook started is never
- * limited here. Rows whose outcome is unknown count, refused ones do not.
- * @param rowOf reads the ledger row of the call that created a session.
+ * limited here. Rows whose outcome is unknown count, refused ones and those between a parent and its child do not.
+ * @param related see parentsAndChildren.
  */
-export function messageLimit(table, acting, from, to, rowOf = () => undefined) {
-  if (!acting.counted) return undefined
+export function messageLimit(table, acting, from, to, related = () => false) {
+  if (!acting.counted || related(from, to)) return undefined
   const total = new Map(acting.messageRoots.map(root => [root, 0])), pair = new Map(total)
   for (const [, row] of table.entries()) {
-    if (!row.counted || row.status === 'rejected') continue
+    if (!row.counted || row.status === 'rejected' || related(row.sender, row.target)) continue
     const between = (row.sender === from && row.target === to) || (row.sender === to && row.target === from)
     for (const root of row.rootTurns) if (total.has(root)) {
       total.set(root, total.get(root) + 1)
       if (between) pair.set(root, pair.get(root) + 1)
     }
   }
-  if (Math.max(...pair.values()) >= (parentAndChild(rowOf, from, to) ? MESSAGES_PER_PARENT_AND_CHILD : MESSAGES_PER_PAIR)) return 'pair-message-limit'
+  if (Math.max(...pair.values()) >= MESSAGES_PER_PAIR) return 'pair-message-limit'
   return Math.max(...total.values()) >= acting.policy.limits.messagesPerRootTurn ? 'message-budget' : undefined
 }
 
@@ -92,6 +93,30 @@ export function createLock() {
 }
 
 const SETTLED = new Set(['accepted', 'completed', 'rejected'])
+
+/** How many receipts of messages the ledger holds: this many between parents and their children, and this many of all others. */
+export const MAX_RECEIPTS = 10000
+/** More messages than can wait for one session, and be in its running turn, together (16 each). */
+const MAY_BE_NEEDED = 32
+/**
+ * Whether there is a receipt free for a message between these two. Parents and children have receipts of their own, so they never use
+ * up those of others. When theirs are used up, the oldest settled ones go, a tenth at a time. The newest ones of each recipient go
+ * last, because its turn acts for the people in them. One without a sure outcome never goes.
+ */
+export async function receiptFree(table, related, from, to) {
+  const own = related(from, to), rows = [...table.entries()].filter(([, row]) => related(row.sender, row.target) === own)
+  if (rows.length < MAX_RECEIPTS || !own) return rows.length < MAX_RECEIPTS
+  const newer = new Map(), first = [], last = []
+  for (const [key, row] of rows.filter(([, row]) => SETTLED.has(row.status)).sort(([, a], [, b]) => b.createdAt - a.createdAt)) {
+    const count = newer.get(row.target) ?? 0
+    newer.set(row.target, count + 1)
+    ;(count < MAY_BE_NEEDED ? last : first).unshift(key)
+  }
+  const old = [...first, ...last].slice(0, rows.length - MAX_RECEIPTS * 0.9)
+  if (old.length > 0) await table.deleteMany(old)
+  return rows.length - old.length < MAX_RECEIPTS
+}
+
 const EVERY = 60 * 60 * 1000
 /**
  * Remove settled receipts that are older than the policy keeps them, at most once an hour.
