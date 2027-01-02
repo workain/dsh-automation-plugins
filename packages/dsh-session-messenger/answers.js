@@ -12,8 +12,9 @@ export function noticeAnswers(ctx, { isAnswer, createUserMessage }) {
     const decision = await next()
     // Before the first step the turn has not done anything yet, and the queue is what the turns after it are for.
     if (decision.kind === 'reject' || step === 1) return decision
-    if (told.get(agent)?.turn !== turn) told.set(agent, { turn, ids: new Set() })
-    const { ids } = told.get(agent)
+    let seen = told.get(agent)
+    if (!seen || seen.turn !== turn) told.set(agent, seen = { turn, ids: new Set() })
+    const { ids } = seen
     const fresh = agent.inbox.nextTurn.filter(({ id }) => !ids.has(id) && isAnswer(id))
     if (fresh.length === 0) return decision
     for (const { id } of fresh) ids.add(id)
