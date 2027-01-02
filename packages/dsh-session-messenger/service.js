@@ -125,12 +125,13 @@ export function createMessagingService(ctx, { table, createUserMessage, freezeMe
     return { sender, workspace: { id: w.id, createdAt: w.createdAt, sessionIds: [...w.sessionIds] } }
   }
 
-  function receipt(row, duplicate = false, waits = row.status === 'accepted' ? waitsStopped(row) : undefined) {
+  /** @param busy whether the recipient was in the middle of a turn when this message went into its queue. */
+  function receipt(row, duplicate = false, waits = row.status === 'accepted' ? waitsStopped(row) : undefined, busy = false) {
     return { messageId: row.messageId, senderSessionId: row.sender, targetSessionId: row.target,
       workspaceId: row.workspaceId, status: row.status === 'reserved' ? 'unknown' : row.status,
       duplicate, depth: row.depth, ...(row.replyTo ? { replyTo: row.replyTo } : {}),
-      ...(row.reason ? { reason: row.reason } : {}), ...(waits ? { waiting: true } : {}),
-      note: waits === 'idle' ? 'Durably accepted, but the recipient has not read this yet, and no turn runs there now. The message waits there and is read when the next turn starts in that session. If its history is just being compacted, dsh may start that turn by itself afterwards; if dsh was restarted, a person starts it. In both cases it is not yours to start: do not send it again, send nothing else to wake that session, and do not wait for an answer; if you need one, say so to a person.' : waits ? 'Durably accepted, but somebody stopped the recipient, so this did not start it. The message waits there, normally until a person writes in that session. Do not send it again and do not wait for an answer; if you need one, say so to a person.' : row.status === 'accepted' ? 'Durably accepted by the target inbox; not proof of reading or an answer. An answer would arrive as a new message, and only after your turn ends: do not wait or check for it, finish what does not depend on it and end your turn.' : row.status === 'rejected' ? 'The recipient did not get this message, because something changed before it was read. If it still makes sense, send it once more with a new operationId.' : 'Do not resend with a new operationId. The outcome may be unknown; reuse this operationId only to read its receipt.' }
+      ...(row.reason ? { reason: row.reason } : {}), ...(waits ? { waiting: true } : busy ? { busy: true } : {}),
+      note: waits === 'idle' ? 'Durably accepted, but the recipient has not read this yet, and no turn runs there now. The message waits there and is read when the next turn starts in that session. If its history is just being compacted, dsh may start that turn by itself afterwards; if dsh was restarted, a person starts it. In both cases it is not yours to start: do not send it again, send nothing else to wake that session, and do not wait for an answer; if you need one, say so to a person.' : waits ? 'Durably accepted, but somebody stopped the recipient, so this did not start it. The message waits there, normally until a person writes in that session. Do not send it again and do not wait for an answer; if you need one, say so to a person.' : row.status === 'accepted' ? `Durably accepted by the target inbox; not proof of reading or an answer. ${busy ? 'The recipient is in the middle of a turn and reads this only after it, which can take long; if a person waits for this, say so to them. ' : ''}An answer would arrive as a new message, and only after your turn ends: do not wait or check for it, finish what does not depend on it and end your turn.` : row.status === 'rejected' ? 'The recipient did not get this message, because something changed before it was read. If it still makes sense, send it once more with a new operationId.' : 'Do not resend with a new operationId. The outcome may be unknown; reuse this operationId only to read its receipt.' }
   }
 
   async function save(key, row) {
@@ -257,6 +258,7 @@ export function createMessagingService(ctx, { table, createUserMessage, freezeMe
     if (target.inbox.nextTurn.length + target.inbox.nextStep.length >= 16) fail('target-inbox-full')
     const delivered = composeMessage({ createUserMessage, freezeMessage }, sender.id, a.message, { replyTo: a.replyTo })
     // Persist the reservation BEFORE inbox mutation. Crashes never auto-redeliver an uncertain operation.
+    let busy = false
     const row = await reserve(async () => {
       // This check decides; the one above is only an early answer. Nothing may be awaited between here and the reservation.
       const reserving = requireOpen(access.require(sender, 'send', subject, false))
@@ -278,6 +280,7 @@ export function createMessagingService(ctx, { table, createUserMessage, freezeMe
         if (ctx.agents.get(target.id) !== target || target.inbox.nextTurn.length + target.inbox.nextStep.length >= 16) fail('target-admission-changed')
       }
       catch { return { ...reserved, status: 'rejected', reason: 'admission-changed-before-enqueue' } }
+      busy = target.status !== 'idle'
       // Still in the lock: the next check of the places must see that this session starts.
       try { if (wake) { target.followup(message); places?.woke(target, delivered.id) } else target.send(message, 'next-turn', false) } catch { return { ...reserved, status: 'unknown', reason: 'delivery-or-persistence-not-confirmed' } }
       return reserved
@@ -287,7 +290,7 @@ export function createMessagingService(ctx, { table, createUserMessage, freezeMe
       if (!await ctx.sessions.flush(target.session)) throw Error('persistence did not acknowledge inbox')
       const accepted = { ...row, status: 'accepted' }
       await save(key, accepted)
-      return receipt(accepted)
+      return receipt(accepted, false, undefined, busy)
     } catch {
       if (poisoned) fail('storage-uncertain-reload-required')
       const uncertain = { ...row, status: 'unknown', reason: 'delivery-or-persistence-not-confirmed' }
