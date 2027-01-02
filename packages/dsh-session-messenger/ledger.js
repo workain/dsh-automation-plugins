@@ -35,32 +35,33 @@ export const recordOfMessage = acting => ({ ...record(acting, acting.messageRoot
 
 /** How many counted messages one root turn allows between two sessions, both directions together (design 3.6). */
 export const MESSAGES_PER_PAIR = 4
-/** The same between a session and the child that it created, so that normal supervision is not cut off. */
-export const MESSAGES_PER_PARENT_AND_CHILD = 40
-
-/** Whether one of the two created the other one with `child`, by the ledger of created sessions. */
-const parentAndChild = (rowOf, a, b) => [[a, b], [b, a]].some(([parent, child]) => {
-  const row = rowOf(child)
-  return row?.origin?.child === true && row.sender === parent
-})
+/**
+ * Tells of two sessions whether one created the other one with `child`, by the ledger of created sessions as it is now.
+ * Messages between such two have no limit on their number: none per request, none per minute, and they count for nobody else either.
+ */
+export function parentsAndChildren(operations) {
+  const parents = new Map([...operations.entries()].filter(([, row]) => row.kind === 'create' && row.origin?.child === true && row.status !== 'rejected')
+    .map(([, row]) => [row.sessionId, row.sender]))
+  return (a, b) => parents.get(a) === b || parents.get(b) === a
+}
 
 /**
  * Why this turn may not send to that session any more. A turn that a person, a timer or a webhook started is never
- * limited here. Rows whose outcome is unknown count, refused ones do not.
- * @param rowOf reads the ledger row of the call that created a session.
+ * limited here. Rows whose outcome is unknown count, refused ones and those between a parent and its child do not.
+ * @param related see parentsAndChildren.
  */
-export function messageLimit(table, acting, from, to, rowOf = () => undefined) {
-  if (!acting.counted) return undefined
+export function messageLimit(table, acting, from, to, related = () => false) {
+  if (!acting.counted || related(from, to)) return undefined
   const total = new Map(acting.messageRoots.map(root => [root, 0])), pair = new Map(total)
   for (const [, row] of table.entries()) {
-    if (!row.counted || row.status === 'rejected') continue
+    if (!row.counted || row.status === 'rejected' || related(row.sender, row.target)) continue
     const between = (row.sender === from && row.target === to) || (row.sender === to && row.target === from)
     for (const root of row.rootTurns) if (total.has(root)) {
       total.set(root, total.get(root) + 1)
       if (between) pair.set(root, pair.get(root) + 1)
     }
   }
-  if (Math.max(...pair.values()) >= (parentAndChild(rowOf, from, to) ? MESSAGES_PER_PARENT_AND_CHILD : MESSAGES_PER_PAIR)) return 'pair-message-limit'
+  if (Math.max(...pair.values()) >= MESSAGES_PER_PAIR) return 'pair-message-limit'
   return Math.max(...total.values()) >= acting.policy.limits.messagesPerRootTurn ? 'message-budget' : undefined
 }
 

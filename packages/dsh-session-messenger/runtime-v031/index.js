@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { createAccess } from './access.js'
 import { createHostType } from './host-type.js'
 import { createChildren, madeSchema, originDefinition } from './children.js'
-import { addedFields, createLock, LEDGER_VERSION } from './ledger.js'
+import { addedFields, createLock, LEDGER_VERSION, parentsAndChildren } from './ledger.js'
 import { POLICY_FILE, policyFileReader, policyFromSettings } from './policy-file.js'
 import { createTasks } from './tasks.js'
 import { createMessagingService } from './service.js'
@@ -64,13 +64,14 @@ export async function apply(ctx, config) {
   const recordsSetters = () => ctx.get('schedule')?.recordsSetters === true
   const receipts = domain.table('receipts'), operations = lifecycleDomain.table('operations')
   const rowOf = sessionId => [...operations.entries()].find(([, row]) => row.kind === 'create' && row.sessionId === sessionId && row.status !== 'rejected')?.[1]
+  const relations = () => parentsAndChildren(operations)
   const recordOf = session => originProjection.stateOf(session).record
-  const tasks = createTasks({ receipts, createUserMessage, freezeMessage }), reserve = createLock()
+  const tasks = createTasks({ receipts, relations, createUserMessage, freezeMessage }), reserve = createLock()
   const children = createChildren(ctx, { operations, tasks, rowOf, recordOf, readTurnState, hostType })
   const access = createAccess(ctx, { hostType, policies: { tenancy: filePolicy, 'single-owner': () => settings }, readTurnState, recordsSetters,
     receivedBy: sessionId => new Map([...receipts.entries()].filter(([, row]) => row.target === sessionId).map(([, row]) => [row.messageId, row])),
     originOf: rowOf, recorded: session => recordOf(session) !== null })
-  const service = createMessagingService(ctx, { table: receipts, createUserMessage, freezeMessage, access, unfinished: children.unfinished, aboveOf: children.above, parentOf: children.parentOf, places: children.places, rowOf, reserve })
+  const service = createMessagingService(ctx, { table: receipts, createUserMessage, freezeMessage, access, unfinished: children.unfinished, aboveOf: children.above, parentOf: children.parentOf, places: children.places, relations, reserve })
   const lifecycle = createLifecycleService(ctx, { table: operations, access, children, tasks, reserve })
   ctx.on('agent/created', children.finishOpened)
   // Sessions that are open already when the plugin is loaded again.

@@ -409,7 +409,7 @@ export function createLifecycleService(ctx, { table, access, children, tasks, re
         requireRoom(reserving)
         origin = { ...place(sender, reserving, child, withTask, childless), operationId: args.operationId, ...permissions(reserving), ...(message ? { taskMessageId: message.id } : {}) }
       }
-      if (message) { tasks.requireRoom(reserving, sender.id, sessionId); cleanup.push(children.places.hold(sessionId)) }
+      if (message) { tasks.requireRoom(reserving, sender.id, sessionId, child); cleanup.push(children.places.hold(sessionId)) }
       row = { kind, sender: sender.id, sessionId, workspaceId: workspace.id, incarnation: workspace.createdAt,
         signature, createdAt: now(), status: 'reserved', ...(naming ?? {}), ...(origin ? { origin } : {}), ...recordOfOperation(reserving) }
       await save(key, row)
